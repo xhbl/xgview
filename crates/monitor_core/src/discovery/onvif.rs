@@ -87,6 +87,38 @@ pub struct ResolvedDevice {
     pub sub_profile: Option<String>,
 }
 
+/// The wall clock an ONVIF device reports for itself.
+///
+/// Only `LocalDateTime` is used. Several cameras in the field report a
+/// `UTCDateTime` an hour behind the real one while their `LocalDateTime` is
+/// right, and their `TZ` strings carry daylight-saving rules that do not hold;
+/// the local fields are the ones that agree with the time printed on the
+/// picture. They are kept as raw fields rather than turned into a timestamp:
+/// there is no zone to turn them into one with, and none is needed - the wall
+/// clock is a set of numbers to copy, not an instant to place on a timeline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OnvifWallClock {
+    pub year: i32,
+    pub month: u32,
+    pub day: u32,
+    pub hour: u32,
+    pub minute: u32,
+    pub second: u32,
+}
+
+impl OnvifWallClock {
+    /// The wall clock read as if it were UTC, in seconds since the epoch.
+    ///
+    /// This is not the device's idea of UTC - it is a way of carrying the six
+    /// fields as one number so a client can hold the difference between them
+    /// and its own UTC clock and let that clock advance the picture afterwards.
+    pub fn as_utc_seconds(&self) -> Option<i64> {
+        let date = chrono::NaiveDate::from_ymd_opt(self.year, self.month, self.day)?;
+        let at = date.and_hms_opt(self.hour, self.minute, self.second)?;
+        Some(at.and_utc().timestamp())
+    }
+}
+
 /// Picks the main and sub stream profiles out of a device's media profiles.
 ///
 /// The main stream is the largest profile. The sub stream is the smallest one
@@ -306,6 +338,21 @@ impl OnvifClient {
             serial_number: find_text(&document, "SerialNumber"),
             hardware_id: find_text(&document, "HardwareId"),
         })
+    }
+
+    /// `tds:GetSystemDateAndTime` - the device's own wall clock.
+    ///
+    /// This is a device-service call, so it goes to the endpoint the client was
+    /// built with rather than the media one. A device that answers the call but
+    /// omits `LocalDateTime` counts as having no clock: those fields are the
+    /// only ones trusted here.
+    pub async fn get_local_time(&self) -> Result<OnvifWallClock> {
+        let body = "<tds:GetSystemDateAndTime/>";
+        let response = self
+            .call("http://www.onvif.org/ver10/device/wsdl/GetSystemDateAndTime", body)
+            .await?;
+        let document = Document::parse(&response).map_err(|err| CoreError::xml(err.to_string()))?;
+        parse_local_clock(&document)
     }
 
     /// `trt:GetProfiles`
@@ -656,6 +703,42 @@ fn find_text(document: &Document, name: &str) -> Option<String> {
         .filter(|text| !text.is_empty())
 }
 
+/// First direct child element with the given local name.
+fn child_node<'a, 'b>(node: roxmltree::Node<'a, 'b>, name: &str) -> Option<roxmltree::Node<'a, 'b>> {
+    node.children()
+        .find(|child| child.is_element() && child.tag_name().name() == name)
+}
+
+/// The `LocalDateTime` fields out of a `GetSystemDateAndTime` reply.
+///
+/// Kept apart from the network call so the parsing can be tested against a
+/// recorded reply. Nothing here looks at `UTCDateTime` or `TZ`: those are the
+/// fields the cameras in the field get wrong.
+fn parse_local_clock(document: &Document) -> Result<OnvifWallClock> {
+    let local = document
+        .descendants()
+        .find(|node| node.is_element() && node.tag_name().name() == "LocalDateTime")
+        .ok_or_else(|| CoreError::parse("GetSystemDateAndTime has no LocalDateTime"))?;
+    let time = child_node(local, "Time")
+        .ok_or_else(|| CoreError::parse("LocalDateTime has no Time"))?;
+    let date = child_node(local, "Date")
+        .ok_or_else(|| CoreError::parse("LocalDateTime has no Date"))?;
+    let number = |node: roxmltree::Node<'_, '_>, name: &str| -> Result<u32> {
+        let text = child_text(node, name)
+            .ok_or_else(|| CoreError::parse(format!("LocalDateTime has no {name}")))?;
+        text.parse()
+            .map_err(|_| CoreError::parse(format!("LocalDateTime has an invalid {name}")))
+    };
+    Ok(OnvifWallClock {
+        year: number(date, "Year")? as i32,
+        month: number(date, "Month")?,
+        day: number(date, "Day")?,
+        hour: number(time, "Hour")?,
+        minute: number(time, "Minute")?,
+        second: number(time, "Second")?,
+    })
+}
+
 /// Text of the first direct child element with the given local name.
 fn child_text(node: roxmltree::Node<'_, '_>, name: &str) -> Option<String> {
     node.children()
@@ -676,6 +759,106 @@ mod tests {
         let timestamp = utc_timestamp();
         assert!(timestamp.ends_with('Z'));
         assert_eq!(timestamp.len(), 20);
+    }
+
+    /// A recorded reply in the shape the field cameras send: the UTC fields
+    /// are wrong (they still carry summer time in winter) while the local ones
+    /// match the picture. `hour` and `minute` stand for the local values.
+    fn clock_reply(year: i32, month: u32, day: u32, hour: u32, minute: u32) -> String {
+        format!(
+            r#"<?xml version="1.0"?>
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
+  <s:Body>
+    <tds:GetSystemDateAndTimeResponse xmlns:tds="http://www.onvif.org/ver10/device/wsdl">
+      <tds:SystemDateAndTime>
+        <tt:DateTimeType xmlns:tt="http://www.onvif.org/ver10/schema">Manual</tt:DateTimeType>
+        <tt:UTCDateTime xmlns:tt="http://www.onvif.org/ver10/schema">
+          <tt:Time><tt:Hour>{}</tt:Hour><tt:Minute>{}</tt:Minute><tt:Second>31</tt:Second></tt:Time>
+          <tt:Date><tt:Year>{year}</tt:Year><tt:Month>{month}</tt:Month><tt:Day>{day}</tt:Day></tt:Date>
+        </tt:UTCDateTime>
+        <tt:LocalDateTime xmlns:tt="http://www.onvif.org/ver10/schema">
+          <tt:Time><tt:Hour>{hour}</tt:Hour><tt:Minute>{minute}</tt:Minute><tt:Second>31</tt:Second></tt:Time>
+          <tt:Date><tt:Year>{year}</tt:Year><tt:Month>{month}</tt:Month><tt:Day>{day}</tt:Day></tt:Date>
+        </tt:LocalDateTime>
+      </tds:SystemDateAndTime>
+    </tds:GetSystemDateAndTimeResponse>
+  </s:Body>
+</s:Envelope>"#,
+            (hour + 7) % 24, // UTC field deliberately an hour ahead of local
+            minute,
+        )
+    }
+
+    #[test]
+    fn parses_local_clock_not_the_untrustworthy_utc_one() {
+        // The local fields say 07:29 while the UTC fields say 14:29 - a camera
+        // whose summer time never ended. Only LocalDateTime may be read.
+        let xml = clock_reply(2026, 11, 30, 7, 29);
+        let document = Document::parse(&xml).expect("the clock reply is XML");
+        let clock = parse_local_clock(&document).expect("a local clock");
+        assert_eq!(clock.hour, 7, "the printed time, not the wrong UTC one");
+        let as_utc = clock.as_utc_seconds().expect("a valid civil date");
+        let back = chrono::DateTime::from_timestamp(as_utc, 0).expect("in range");
+        assert_eq!(back.format("%Y-%m-%d %H:%M:%S").to_string(), "2026-11-30 07:29:31");
+    }
+
+    #[test]
+    fn a_reply_with_no_local_clock_is_refused() {
+        // One camera in the field omits LocalDateTime altogether; it must be
+        // refused rather than falling back to its hour-behind UTCDateTime.
+        let xml = r#"<?xml version="1.0"?>
+<s:Envelope xmlns:s="http://www.w3.org/2003/05/soap-envelope">
+  <s:Body>
+    <tds:GetSystemDateAndTimeResponse xmlns:tds="http://www.onvif.org/ver10/device/wsdl">
+      <tds:SystemDateAndTime>
+        <tt:UTCDateTime xmlns:tt="http://www.onvif.org/ver10/schema">
+          <tt:Time><tt:Hour>15</tt:Hour><tt:Minute>29</tt:Minute><tt:Second>31</tt:Second></tt:Time>
+          <tt:Date><tt:Year>2026</tt:Year><tt:Month>11</tt:Month><tt:Day>30</tt:Day></tt:Date>
+        </tt:UTCDateTime>
+      </tds:SystemDateAndTime>
+    </tds:GetSystemDateAndTimeResponse>
+  </s:Body>
+</s:Envelope>"#;
+        let document = Document::parse(xml).expect("the clock reply is XML");
+        assert!(parse_local_clock(&document).is_err());
+    }
+
+    #[test]
+    fn a_clock_carries_across_a_day_a_month_a_year_and_a_leap_day() {
+        // The six fields are read as a wall clock with no zone at all, so
+        // crossing a boundary is a question of the civil calendar only.
+        for (year, month, day, hour, minute, expected) in [
+            (2026, 11, 30, 23, 59, "2026-11-30 23:59:31"),
+            (2026, 12, 1, 0, 0, "2026-12-01 00:00:31"),
+            (2026, 12, 31, 23, 59, "2026-12-31 23:59:31"),
+            (2027, 1, 1, 0, 0, "2027-01-01 00:00:31"),
+            (2028, 2, 29, 12, 0, "2028-02-29 12:00:31"),
+        ] {
+            let xml = clock_reply(year, month, day, hour, minute);
+            let document = Document::parse(&xml).expect("the clock reply is XML");
+            let clock = parse_local_clock(&document).expect("a local clock");
+            let as_utc = clock.as_utc_seconds().expect("a valid civil date");
+            let back = chrono::DateTime::from_timestamp(as_utc, 0).expect("in range");
+            assert_eq!(back.format("%Y-%m-%d %H:%M:%S").to_string(), expected);
+        }
+        // A non-leap 29 February is not a clock; it must not be accepted.
+        assert!(OnvifWallClock { year: 2027, month: 2, day: 29, hour: 0, minute: 0, second: 0 }
+            .as_utc_seconds()
+            .is_none());
+    }
+
+    #[test]
+    fn rejects_an_incomplete_local_clock() {
+        let clock = OnvifWallClock {
+            year: 2026,
+            month: 11,
+            day: 30,
+            hour: 7,
+            minute: 29,
+            second: 31,
+        };
+        assert!(clock.as_utc_seconds().is_some());
+        assert!(OnvifWallClock { month: 0, ..clock }.as_utc_seconds().is_none());
     }
 
     #[test]

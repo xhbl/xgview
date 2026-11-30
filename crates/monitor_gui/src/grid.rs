@@ -13,7 +13,7 @@ use egui::epaint::{Mesh, Shape, TextShape, Vertex};
 use egui::{Align2, Color32, CornerRadius, FontId, Id, Rect, Response, Sense, Stroke, StrokeKind, Ui, Vec2, vec2};
 
 use monitor_core::model::{
-    CameraSource, ConnectionState, FrigateOrigin, Osd, OsdItem, StreamKind, TileAspect,
+    CameraOrigin, CameraSource, ConnectionState, FrigateOrigin, Osd, OsdItem, StreamKind, TileAspect,
 };
 use monitor_core::error::FailureKind;
 use monitor_core::pipeline::{Diagnostic, Failure};
@@ -832,11 +832,22 @@ fn osd_lines(item: OsdItem, tile: &Tile<'_>) -> Vec<OsdLine> {
             // The zone belongs to a Frigate box, so only a camera that came
             // from one reads its clock that way: the corner then agrees with
             // the camera's own printed time even from another timezone. A
-            // camera reached directly keeps the client's own clock. A frame
-            // being played is a Frigate recording whatever the tile says.
+            // camera reached over ONVIF carries its own wall clock instead,
+            // read once from the device and advanced with the client's UTC;
+            // other direct cameras keep the client's own clock. A frame being
+            // played is a Frigate recording whatever the tile says.
             let moment = match tile.clock {
                 Some(at) => monitor_core::blackout::recording_at(at as i64),
                 None if camera.frigate.is_some() => monitor_core::blackout::recording_now(),
+                None if camera.origin == CameraOrigin::Onvif => {
+                    // Until the device has answered once there is no wall
+                    // clock to show. A corner with the client's own time is
+                    // better than one with no time at all while the first
+                    // request is in flight; after that the camera's clock is
+                    // kept even when a later refresh fails.
+                    monitor_core::camera_clock::wall_now(&camera.id)
+                        .or_else(monitor_core::blackout::local_now)
+                }
                 None => monitor_core::blackout::local_now(),
             };
             let Some(now) = moment else {

@@ -6895,3 +6895,43 @@ stream, eight at four hundred. A window read while the lead is being narrowed
 shows more than that, because a narrowing moves the moments of the pictures
 already queued and not the pictures themselves; the depth settles over the
 following second or two.
+
+## 80. The camera that prints its own time
+
+A live tile's corner used to read the client's own clock. That agrees with the
+picture only while the client sits in the same zone as the device: take it to
+another one and the number in the corner and the number burned into the picture
+differ by a fixed number of hours, with no way to tell which is right.
+
+**Why not ask for a timezone.** ONVIF offers `GetSystemDateAndTime`, whose reply
+carries a `TZ` string and a UTC time alongside the local one. Neither can be
+trusted on the cameras in the field: the UTC fields run an hour behind in
+winter, and the `TZ` strings carry daylight-saving rules that do not hold. The
+local fields are the only ones that match the picture. They are six numbers,
+not a zone, so they are treated as six numbers.
+
+**What is stored.** Once at start and every half hour after, one SOAP call per
+ONVIF camera reads those fields and keeps the difference between them (read as
+UTC) and the client's UTC at the midpoint of the exchange. Drawing the corner
+adds that difference to the client's UTC now. The client's local timezone is
+never read, so travelling with the client cannot move the corner. The last
+answer is kept when a refresh fails: blanking the corner or dropping back to
+the client's zone would be a worse failure than a clock an hour or two old.
+
+**What the difference can and cannot follow.** It is a number of seconds on a
+UTC clock, so a day, a month or a year turning over needs nothing from it: the
+client's UTC carries the carry, and the six fields are read through the civil
+calendar on the way in. A leap day is accepted or refused by the calendar in
+the same way. Daylight saving is the one thing it does not follow. The device
+jumps its own wall clock by an hour at the switch; the difference was measured
+before that and stays fixed, so the corner reads an hour wrong until the next
+refresh puts the new difference in. That window is at most the refresh period.
+It is not worth a SOAP call per frame to close, and on these cameras the
+reported daylight-saving rules are wrong anyway. A client that travels carries
+no zone of its own into any of this: UTC is the same everywhere.
+
+**What is left alone.** Frigate cameras already use the recorder's zone from
+`ui.timezone`, and recordings are placed by their timestamp in that zone; both
+paths are unchanged. Direct cameras that are not ONVIF have no service to ask
+and keep the client's clock. The blackout schedule is the viewer's own, and
+stays in the viewer's own zone.

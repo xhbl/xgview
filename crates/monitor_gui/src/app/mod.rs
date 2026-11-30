@@ -18,8 +18,11 @@ use monitor_core::autostart::{self, AutostartStatus};
 use monitor_core::power::{self, PowerStatus};
 use monitor_core::reboot;
 use monitor_core::config::{AppConfig, Orientation, UI_ZOOM_MAX, UI_ZOOM_MIN};
+use monitor_core::discovery::onvif::{OnvifClient, OnvifCredentials};
 use monitor_core::layout::{GridLayout, NavigateOutcome};
-use monitor_core::model::{infer_sub_stream, ConnectionState, OsdItem, StreamKind, TileAspect};
+use monitor_core::model::{
+    infer_sub_stream, CameraOrigin, ConnectionState, OsdItem, StreamKind, TileAspect,
+};
 use monitor_core::pipeline::{CallFailure, ChannelManager, Diagnostic, StreamEvent, StreamStats};
 use monitor_core::scheduler::Scheduler;
 use monitor_core::talk::{TalkRoute, ToneFailure};
@@ -64,6 +67,13 @@ const LIVE_REPAINT: Duration = Duration::from_millis(40);
 /// Thirty seconds keeps a dozen cameras at well under one request a second
 /// between them and buys an answer that is never more than a segment old.
 const RECORDING_POLL: Duration = Duration::from_secs(30);
+
+/// How long to wait before trying an ONVIF camera whose wall clock has never
+/// been read. Start-up is the case that matters: the device may still be coming
+/// up on the first poll, and ten seconds is soon enough to catch it without
+/// turning the wall into a stream of SOAP requests. Once every camera has
+/// answered, `camera_clock::REFRESH` takes over.
+const CAMERA_CLOCK_RETRY: Duration = Duration::from_secs(10);
 
 /// The most pictures a view may show and still be painted on the stream's
 /// clock rather than on [`LIVE_REPAINT`].
@@ -1131,6 +1141,11 @@ pub struct XgViewApp {
     /// stale by nature, so a half-minute tick costs nothing and keeps the
     /// red square honest without a poll per frame.
     recording_poll_at: Instant,
+    /// When the next ONVIF camera wall-clock read is due. The devices print
+    /// their own local time on the picture; reading it once at start and then
+    /// every half hour lets the corner agree even on a client in another zone,
+    /// without a SOAP request per frame.
+    camera_clock_poll_at: Instant,
     /// The audio devices this machine offered when the viewer started.
     ///
     /// Read once, before the sink opens, and never again: opening a device makes
@@ -1936,17 +1951,15 @@ impl XgViewApp {
         if !config.frigate.host.is_empty() {
             let frigate = config.frigate.clone();
             handle.spawn(async move {
-                match monitor_core::discovery::frigate::FrigateClient::new(frigate) {
-                    Ok(mut client) => {
-                        if let Err(err) = client.config_json().await {
-                            tracing::debug!(
-                                target: "xgview::frigate",
-                                %err,
-                                "the recording timezone could not be read"
-                            );
-                        }
+                if let Ok(mut client) = monitor_core::discovery::frigate::FrigateClient::new(frigate)
+                {
+                    if let Err(err) = client.config_json().await {
+                        tracing::debug!(
+                            target: "xgview::frigate",
+                            %err,
+                            "the recording timezone could not be read"
+                        );
                     }
-                    Err(_) => {}
                 }
             });
         }
@@ -2028,6 +2041,7 @@ impl XgViewApp {
             channels: HashMap::new(),
             recording: HashMap::new(),
             recording_poll_at: Instant::now(),
+            camera_clock_poll_at: Instant::now(),
             audio_outputs,
             audio_inputs,
             talk_route: HashMap::new(),
@@ -4148,6 +4162,67 @@ impl XgViewApp {
         ctx.request_repaint_after(RECORDING_POLL);
     }
 
+    /// Ask each ONVIF camera for the wall clock it prints on the picture, one
+    /// task per camera. The answer is kept by id in the core's camera clock and
+    /// read by the tile's corner; no event is posted back, because nothing in
+    /// the application needs to change when a number arrives - the next frame
+    /// simply draws a different time.
+    ///
+    /// A read at start and every half hour afterwards keeps the corner in step
+    /// with a device that is set forward, without a request per frame. Cameras
+    /// of another origin are left alone: their clock is not the one on the wall.
+    ///
+    /// A camera that has never answered is tried again in a few seconds rather
+    /// than left on the client's clock for the whole half hour: at start the
+    /// device may still be coming up, and a wall with no clock yet is the case
+    /// where an answer matters most. Once every ONVIF camera has answered,
+    /// the slow cadence takes over.
+    fn poll_camera_clocks(&mut self, ctx: &egui::Context) {
+        let now = Instant::now();
+        if now < self.camera_clock_poll_at {
+            return;
+        }
+
+        let mut asked: HashSet<String> = HashSet::new();
+        let mut awaiting = false;
+        for camera in &self.config.cameras {
+            if !camera.enabled || camera.origin != CameraOrigin::Onvif {
+                continue;
+            }
+            if !asked.insert(camera.id.clone()) {
+                continue;
+            }
+            if monitor_core::camera_clock::difference_of(&camera.id).is_none() {
+                awaiting = true;
+            }
+            let host = camera.host.clone();
+            if host.is_empty() {
+                continue;
+            }
+            let port = camera.onvif_port;
+            let credentials = camera
+                .username
+                .clone()
+                .map(|user| OnvifCredentials::new(user, camera.password.clone().unwrap_or_default()));
+            let id = camera.id.clone();
+            let handle = self.handle.clone();
+            handle.spawn(async move {
+                let endpoint = format!("http://{host}:{port}/onvif/device_service");
+                let Ok(client) = OnvifClient::new(endpoint, credentials) else {
+                    return;
+                };
+                monitor_core::camera_clock::refresh(&id, &client).await;
+            });
+        }
+        let next = if awaiting {
+            CAMERA_CLOCK_RETRY
+        } else {
+            monitor_core::camera_clock::REFRESH
+        };
+        self.camera_clock_poll_at = now + next;
+        ctx.request_repaint_after(next);
+    }
+
     /// What the background jobs answered since the last frame, and the press in
     /// flight - both read before anything is drawn.
     ///
@@ -4179,6 +4254,7 @@ impl XgViewApp {
         }
 
         self.poll_recording_status(ctx);
+        self.poll_camera_clocks(ctx);
         self.poll_events(ctx);
         self.update_network_traffic();
         self.apply_recording();

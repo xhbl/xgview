@@ -40,6 +40,7 @@
 pub mod audio;
 pub mod autostart;
 pub mod blackout;
+pub mod camera_clock;
 pub mod config;
 pub mod digest;
 pub mod display_off;
