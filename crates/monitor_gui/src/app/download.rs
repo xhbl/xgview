@@ -674,9 +674,10 @@ pub(super) struct DownloadChoice {
     dir: String,
 }
 
-/// The wall clock as the panel spells it: `2026-11-14 16:10:30`.
+/// The wall clock as the panel spells it: `2026-11-14 16:10:30`, in the zone
+/// the recordings belong to once Frigate has named one.
 fn stamp(at: i64) -> String {
-    match monitor_core::blackout::local_at(at) {
+    match monitor_core::blackout::recording_at(at) {
         Some(t) => format!(
             "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
             t.year, t.month, t.day, t.hour, t.minute, t.second

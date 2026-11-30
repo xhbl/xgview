@@ -12,7 +12,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::grid::Recording;
 use crate::tilebar;
-use monitor_core::blackout::{LocalTime, local_at};
+use monitor_core::blackout::{LocalTime, recording_at};
 use monitor_core::config::FrigateConfig;
 use monitor_core::discovery::frigate::{FrigateClient, Segment, VodPlaylist, stretches, window_at};
 use monitor_core::model::FrigateOrigin;
@@ -2884,7 +2884,7 @@ impl XgViewApp {
             return;
         };
         let recorded: HashSet<String> = days.into_iter().collect();
-        playback.days = calendar(&local_at, epoch_now(), &recorded);
+        playback.days = calendar(&recording_at, epoch_now(), &recorded);
     }
 
     /// Goes to a day the calendar shows.
@@ -2910,7 +2910,7 @@ impl XgViewApp {
             return;
         }
         let now = self.centre_of(playback);
-        let Some(at) = day_target(&local_at, &playback.days, now, day) else {
+        let Some(at) = day_target(&recording_at, &playback.days, now, day) else {
             // The date already showing: back to the strip, with nothing asked of
             // the box and nothing moved.
             tracing::debug!(target: "xgview::app", index, "the day already showing");
@@ -4534,14 +4534,14 @@ fn clock_text(local: LocalTime, seconds: bool) -> String {
     }
 }
 
-/// The clock's name for a moment, on the viewer's own clock.
+/// The clock's name for a moment, in the zone the recordings belong to.
 fn clock_of(at: i64, seconds: bool) -> Option<String> {
-    local_at(at).map(|local| clock_text(local, seconds))
+    recording_at(at).map(|local| clock_text(local, seconds))
 }
 
-/// The whole of a moment, to the second, on the viewer's own clock.
+/// The whole of a moment, to the second, in the recordings' zone.
 fn stamp_of(at: i64) -> Option<String> {
-    local_at(at).map(|local| {
+    recording_at(at).map(|local| {
         format!(
             "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
             local.year, local.month, local.day, local.hour, local.minute, local.second
@@ -5312,29 +5312,39 @@ fn start_days(handle: &Handle, events: &Sender<BackgroundEvent>, index: usize, s
         let started = std::time::Instant::now();
         let (user, pass) = source.credentials.clone().unwrap_or_default();
         let config = FrigateConfig::at(&source.origin.base_url, &user, &pass);
-        // The days are counted in the viewer's zone: the box answers in UTC
-        // otherwise, and a recording made in the evening of one day is the next
-        // day to a UTC box - so the calendar starts a day late. See
-        // `blackout::zone_name`.
-        let zone = monitor_core::blackout::zone_name();
+        // The days are counted in the recorder's zone: the box answers in UTC
+        // when none is named, and a recording made in the evening of one day is
+        // the next day to a UTC box. Reading its config first adopts the zone it
+        // draws its own UI in; if the box says none, the viewer's own clock is
+        // still what the strip is drawn in. See `blackout::recording_at`.
         // A read that fails is a calendar with nothing to draw rather than a
         // camera that recorded nothing, and the two look the same on screen -
         // so it is said here, where a run that keeps missing its days can be
         // told apart from a box that has none.
         let days = match FrigateClient::new(config) {
-            Ok(mut client) => match client.recorded_days(&source.origin.camera, zone.as_deref()).await
-            {
-                Ok(days) => Some(days),
-                Err(err) => {
+            Ok(mut client) => {
+                if let Err(err) = client.config_json().await {
                     tracing::debug!(
                         target: "xgview::app",
                         index,
                         %err,
-                        "the recorded days could not be read"
+                        "the recording timezone could not be read"
                     );
-                    None
                 }
-            },
+                let zone = monitor_core::blackout::recording_zone_name();
+                match client.recorded_days(&source.origin.camera, zone.as_deref()).await {
+                    Ok(days) => Some(days),
+                    Err(err) => {
+                        tracing::debug!(
+                            target: "xgview::app",
+                            index,
+                            %err,
+                            "the recorded days could not be read"
+                        );
+                        None
+                    }
+                }
+            }
             Err(_) => None,
         };
         // What the date row costs before it can be drawn. It is normally tens of

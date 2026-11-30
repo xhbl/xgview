@@ -829,8 +829,14 @@ fn osd_lines(item: OsdItem, tile: &Tile<'_>) -> Vec<OsdLine> {
             // stream that is now. For a recording it is the moment its frame
             // is of - or the moment being fetched, until a frame arrives, so
             // that a seek does not read as "now" for the second it takes.
+            // The zone belongs to a Frigate box, so only a camera that came
+            // from one reads its clock that way: the corner then agrees with
+            // the camera's own printed time even from another timezone. A
+            // camera reached directly keeps the client's own clock. A frame
+            // being played is a Frigate recording whatever the tile says.
             let moment = match tile.clock {
-                Some(at) => monitor_core::blackout::local_at(at as i64),
+                Some(at) => monitor_core::blackout::recording_at(at as i64),
+                None if camera.frigate.is_some() => monitor_core::blackout::recording_now(),
                 None => monitor_core::blackout::local_now(),
             };
             let Some(now) = moment else {

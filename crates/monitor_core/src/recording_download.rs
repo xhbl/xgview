@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use crate::blackout::local_at;
+use crate::blackout::recording_at;
 use crate::discovery::frigate::Segment;
 use crate::error::{CoreError, Result};
 
@@ -147,15 +147,16 @@ pub fn clamp_window(stretches: &[Segment], cursor: i64, wanted: i64) -> ClipWind
 ///
 /// `from` is the start that was really asked for after clamping, and `seconds`
 /// is the real length, so a shortened stretch is not named as if it held five
-/// minutes. The stamp is the machine's own local clock - the clock the timeline
-/// is drawn in - and its fixed width means a directory sorts in time order.
+/// minutes. The stamp is the clock the timeline is drawn in: the recorder's
+/// zone once Frigate has named one, otherwise the machine's own. Its fixed
+/// width means a directory sorts in time order.
 ///
 /// `fallback` is Frigate's own name for the camera: a viewer's label may be
 /// empty or made entirely of characters a file cannot carry, and the origin's
 /// name is the one stable, ASCII spelling of it.
 pub fn clip_file_name(camera: &str, fallback: &str, from: i64, seconds: i64) -> String {
     let name = clean_camera_name(camera, fallback);
-    let stamp = match local_at(from) {
+    let stamp = match recording_at(from) {
         Some(at) => format!(
             "{:04}{:02}{:02}-{:02}{:02}{:02}",
             at.year, at.month, at.day, at.hour, at.minute, at.second
@@ -1352,7 +1353,7 @@ mod tests {
         assert_eq!(stamp.as_bytes()[8], b'-');
         assert!(stamp.bytes().enumerate().all(|(i, b)| i == 8 || b.is_ascii_digit()));
         // And the stamp is the same clock the timeline is drawn in.
-        let at = local_at(from).expect("a local clock on this build");
+        let at = recording_at(from).expect("a clock on this build");
         assert_eq!(stamp, format!("{:04}{:02}{:02}-{:02}{:02}{:02}", at.year, at.month, at.day, at.hour, at.minute, at.second));
     }
 

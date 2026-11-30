@@ -444,8 +444,20 @@ impl FrigateClient {
         if !status.is_success() {
             return Err(CoreError::network(format!("Frigate /api/config answered {status}")));
         }
-        serde_json::from_str(&text)
-            .map_err(|err| CoreError::parse(format!("Frigate config is not JSON: {err}")))
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|err| CoreError::parse(format!("Frigate config is not JSON: {err}")))?;
+        // A box that says which zone it draws its own UI in is also the box
+        // whose recordings we are about to show. Adopt it here, where the
+        // config is already being read, so every surface - the timeline, the
+        // corner clock, the calendar and a saved clip's name - uses one zone.
+        // A missing or unknown name clears it, which is the old client-local
+        // behaviour rather than a stale zone from another box.
+        let timezone = value
+            .get("ui")
+            .and_then(|ui| ui.get("timezone"))
+            .and_then(Value::as_str);
+        crate::blackout::set_recording_timezone(timezone);
+        Ok(value)
     }
 
     /// The segments a camera recorded between two moments.
@@ -580,10 +592,10 @@ impl FrigateClient {
     /// calendar's business - see `calendar` in the interface.
     ///
     /// `timezone` is the zone the days are counted in, and it has to be the
-    /// viewer's: the box answers in **UTC** when it is given none, and a day is
-    /// not the same day in UTC. A recording made at 17:00 on the 31st at UTC-8
-    /// is 01:00 on the 1st to a box answering in UTC, so the calendar loses the
-    /// day it was made on. See `blackout::zone_name`.
+    /// recorder's: the box answers in **UTC** when it is given none, and a day
+    /// is not the same day in UTC. A recording made at 17:00 on the 31st at
+    /// UTC-8 is 01:00 on the 1st to a box answering in UTC, so the calendar
+    /// loses the day it was made on. See `blackout::recording_zone_name`.
     pub async fn recorded_days(
         &mut self,
         camera: &str,

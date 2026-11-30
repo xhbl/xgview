@@ -1927,6 +1927,29 @@ impl XgViewApp {
         download::cleanup_on_start();
         let (events_tx, events_rx) = unbounded();
         let (media_tx, media_rx) = unbounded();
+        // A Frigate box can say which zone its UI - and therefore its
+        // recordings - belong to. Read it before the first clock is drawn, so
+        // a client that has travelled to another zone still shows the time the
+        // camera's own picture shows. `config_json` adopts the zone when it
+        // succeeds and clears it when the box stops naming one; no answer here
+        // simply leaves the client's own clock in force.
+        if !config.frigate.host.is_empty() {
+            let frigate = config.frigate.clone();
+            handle.spawn(async move {
+                match monitor_core::discovery::frigate::FrigateClient::new(frigate) {
+                    Ok(mut client) => {
+                        if let Err(err) = client.config_json().await {
+                            tracing::debug!(
+                                target: "xgview::frigate",
+                                %err,
+                                "the recording timezone could not be read"
+                            );
+                        }
+                    }
+                    Err(_) => {}
+                }
+            });
+        }
         #[cfg(target_os = "linux")]
         crate::media_evdev::spawn(egui_ctx.clone(), media_tx.clone());
         #[cfg(target_os = "android")]

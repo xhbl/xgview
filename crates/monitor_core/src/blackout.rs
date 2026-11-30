@@ -4,12 +4,18 @@
 //! about - reading the local clock, and answering the one question the wall
 //! asks: is one of its periods in force right now.
 //!
-//! The clock is read through each platform's own API rather than through a
-//! date/time crate, which this workspace does not carry. It has to be the local
-//! clock and not an offset worked out once: a period that says 22:00 has to
-//! mean the 22:00 of the person who wrote it, and where daylight saving is
-//! observed that is a different offset for half the year. `GetLocalTime` and
-//! `localtime_r` both apply the rules currently in effect.
+//! The schedule's clock is read through each platform's own API. It has to be
+//! the local clock and not an offset worked out once: a period that says 22:00
+//! has to mean the 22:00 of the person who wrote it, and where daylight saving
+//! is observed that is a different offset for half the year. `GetLocalTime` and
+//! `localtime_r` both apply the rules currently in effect. The separate clock
+//! used for recordings can follow a Frigate box's IANA zone instead; that one
+//! is applied through `chrono-tz`, and never changes the schedule's clock.
+
+use std::sync::{OnceLock, RwLock};
+
+use chrono::{DateTime, Datelike, TimeZone, Timelike, Utc};
+use chrono_tz::Tz;
 
 use crate::config::{Blackout, BlackoutWindow, MINUTES_PER_WEEK};
 
@@ -42,11 +48,95 @@ pub fn local_now() -> Option<LocalTime> {
 /// The wall clock at a moment that is not now.
 ///
 /// `unix` is seconds since 1970-01-01 UTC, and the answer is in the machine's
-/// own zone with daylight saving applied - the same clock [`local_now`] reads,
-/// which is what a recording's timeline is drawn in. `None` on a platform this
-/// build has no clock for, and for a moment no calendar can hold.
+/// own zone with daylight saving applied - the same clock [`local_now`] reads.
+/// A recording's timeline uses this only until a Frigate box names a zone;
+/// see [`recording_at`]. `None` on a platform this build has no clock for, and
+/// for a moment no calendar can hold.
 pub fn local_at(unix: i64) -> Option<LocalTime> {
     imp::at(unix)
+}
+
+/// The zone recordings are read in, once a Frigate box has told us which one it
+/// uses. `None` until then, which is the old behaviour: the client's own clock.
+/// One box per wall is assumed, matching the application's global Frigate
+/// setting; a later answer from another box would replace this one.
+static RECORDING_ZONE: OnceLock<RwLock<Option<Tz>>> = OnceLock::new();
+
+fn recording_zone() -> Option<Tz> {
+    RECORDING_ZONE
+        .get()
+        .and_then(|lock| lock.read().ok())
+        .and_then(|zone| *zone)
+}
+
+/// Adopts the timezone a Frigate box reported in `ui.timezone`.
+///
+/// A present but unrecognised name is ignored and the zone already adopted is
+/// left alone: a config written by a newer Frigate must not spoil the viewer's
+/// clock in this one. Passing `None` clears it, which is what a box that stops
+/// reporting a zone at all asks for.
+pub fn set_recording_timezone(name: Option<&str>) -> bool {
+    let lock = RECORDING_ZONE.get_or_init(|| RwLock::new(None));
+    let Some(name) = name else {
+        if let Ok(mut stored) = lock.write() {
+            *stored = None;
+        }
+        return false;
+    };
+    let Ok(zone) = name.trim().parse::<Tz>() else {
+        return false;
+    };
+    match lock.write() {
+        Ok(mut stored) => {
+            *stored = Some(zone);
+            true
+        }
+        Err(_) => false,
+    }
+}
+
+fn at_in_zone(unix: i64, zone: Tz) -> Option<LocalTime> {
+    let utc: DateTime<Utc> = Utc.timestamp_opt(unix, 0).single()?;
+    let local = utc.with_timezone(&zone);
+    Some(LocalTime {
+        year: local.year() as u16,
+        month: local.month() as u8,
+        day: local.day() as u8,
+        weekday: local.weekday().num_days_from_monday() as u8,
+        hour: local.hour() as u8,
+        minute: local.minute() as u8,
+        second: local.second() as u8,
+    })
+}
+
+/// The wall clock moment a recording's timestamp names, in the recorder's zone.
+///
+/// Falls back to [`local_at`] until a zone has been adopted, so a client that
+/// never reaches a Frigate box keeps showing its own time exactly as before.
+pub fn recording_at(unix: i64) -> Option<LocalTime> {
+    match recording_zone() {
+        Some(zone) => at_in_zone(unix, zone),
+        None => local_at(unix),
+    }
+}
+
+/// The same, for the moment the wall is showing now.
+pub fn recording_now() -> Option<LocalTime> {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_secs() as i64;
+    recording_at(now)
+}
+
+/// The recorder's zone as an API name, for Frigate's own day bucketing.
+///
+/// Before one has been adopted this is the client's offset, the way the
+/// calendar was named before Frigate published `ui.timezone`.
+pub fn recording_zone_name() -> Option<String> {
+    recording_zone()
+        .map(|zone| zone.name().to_string())
+        .or_else(zone_name)
 }
 
 /// The viewer's clock as a name an API understands: `Etc/GMT-8` for UTC+8.
@@ -54,12 +144,14 @@ pub fn local_at(unix: i64) -> Option<LocalTime> {
 /// Frigate buckets its recordings by day in whatever zone it is told, and
 /// answers in **UTC** when it is told none - which is not the viewer's day. A
 /// recording made at 17:00 on the 31st is 01:00 on the 1st to a box answering in
-/// UTC, and the calendar loses the day it was made on: the strip's own times are
-/// drawn in the viewer's clock (`local_at`), so the two disagree.
+/// UTC, and the calendar loses the day it was made on. Before a box has named
+/// a zone the strip's own times are drawn in the viewer's clock (`local_at`),
+/// so the two disagree; once it has, [`recording_zone_name`] is used instead.
 ///
-/// The name is built from the offset rather than looked up, because this
-/// workspace carries no date/time crate and the platform APIs hand out an offset
-/// or a Windows zone name, not an IANA one. `None` on a platform with no clock,
+/// This fallback name is built from the current offset rather than looked up,
+/// because the platform APIs hand out an offset or a Windows zone name, not an
+/// IANA one. A Frigate box that names its own zone gives the better answer,
+/// which [`recording_zone_name`] prefers. `None` on a platform with no clock,
 /// which asks the question the way it was asked before - in UTC.
 pub fn zone_name() -> Option<String> {
     let local = local_now()?;
@@ -324,6 +416,26 @@ mod tests {
         assert_eq!(zone_name_of(5 * 3600 + 1800), "Etc/GMT-6");
         assert_eq!(zone_name_of(20 * 3600), "Etc/GMT-14");
         assert_eq!(zone_name_of(-20 * 3600), "Etc/GMT+12");
+    }
+
+    /// A recorder's zone is not an offset saved once: the same UTC moment is a
+    /// different wall clock in winter and in summer where daylight saving is
+    /// observed. The name comes from Frigate, so the zone library does the rule.
+    #[test]
+    fn a_recording_moment_uses_the_recorders_zone_and_dst() {
+        let zone: Tz = "America/Los_Angeles".parse().unwrap();
+        let winter = Utc.with_ymd_and_hms(2026, 1, 1, 8, 0, 0).single().unwrap().timestamp();
+        let winter = at_in_zone(winter, zone).unwrap();
+        assert_eq!(
+            (winter.year, winter.month, winter.day, winter.hour, winter.weekday),
+            (2026, 1, 1, 0, 3)
+        );
+        let summer = Utc.with_ymd_and_hms(2026, 7, 1, 7, 0, 0).single().unwrap().timestamp();
+        let summer = at_in_zone(summer, zone).unwrap();
+        assert_eq!(
+            (summer.year, summer.month, summer.day, summer.hour, summer.weekday),
+            (2026, 7, 1, 0, 2)
+        );
     }
 
     /// The day arithmetic the offset is measured with, against two dates whose
