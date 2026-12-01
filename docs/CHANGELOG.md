@@ -3,6 +3,23 @@
 What each release changed, newest first. Releases before 1.2.98 are in the git
 history.
 
+## 2.3.69
+
+Changes since 2.3.66.
+
+- **Recordings are read on the recorder's clock.** Frigate's `ui.timezone` now times
+  everything a recording names: the timeline, the days the calendar asks for, the corner
+  clock of a playing clip and the name a saved clip gets. Daylight saving follows the date
+  shown. A box that names no zone keeps the client's clock, and the blackout schedule
+  stays local.
+- **A directly connected camera is timed by its own clock.** ONVIF's
+  `GetSystemDateAndTime` supplies the offset - read once at start and every half hour - so
+  a tile shows the camera's time rather than the client's once the two are in different
+  zones. A camera that has not answered yet still shows the client's time, and a failed
+  refresh keeps the last offset.
+- **Fixed:** an unknown zone name no longer replaces one already adopted, and a first clock
+  request that fails during start-up is retried in seconds.
+
 ## 2.3.66
 
 Changes since 2.3.53.
