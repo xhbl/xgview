@@ -17,7 +17,7 @@ use tokio::runtime::Handle;
 use monitor_core::autostart::{self, AutostartStatus};
 use monitor_core::power::{self, PowerStatus};
 use monitor_core::reboot;
-use monitor_core::config::{AppConfig, Orientation, UI_ZOOM_MAX, UI_ZOOM_MIN};
+use monitor_core::config::{AppConfig, LayoutScope, Orientation, UI_ZOOM_MAX, UI_ZOOM_MIN};
 use monitor_core::discovery::onvif::{OnvifClient, OnvifCredentials};
 use monitor_core::layout::{GridLayout, NavigateOutcome};
 use monitor_core::model::{
@@ -1917,8 +1917,12 @@ impl XgViewApp {
             Orientation::Landscape
         };
         let (start_layout, start_page, start_focus) = config.group().view(orientation.is_portrait());
-        let scheduler =
+        let mut scheduler =
             Scheduler::new(start_layout, start_page, start_focus, config.enabled_count());
+        // The advanced layout mode is a setting the planner has to know about
+        // from the first frame: it decides whether a page reads its own grid or
+        // the group's.
+        scheduler.set_page_layouts_enabled(config.workspace);
         let manager = ChannelManager::spawn(
             &handle,
             config.reconnect.clone(),

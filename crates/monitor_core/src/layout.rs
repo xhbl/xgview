@@ -620,6 +620,20 @@ impl GridLayout {
         self.cells().len()
     }
 
+    /// Whether the grid can actually be drawn.
+    ///
+    /// Every built-in layout can. A custom one only while its dimensions and
+    /// cells still tile a rectangle, which a hand-edited file or a bad merge
+    /// can break; the same check the configuration already runs on the grids it
+    /// draws is offered here so a per-page grid can be validated before it is
+    /// stored.
+    pub fn is_valid(self) -> bool {
+        match self {
+            GridLayout::Custom(grid) => grid.is_valid(),
+            _ => true,
+        }
+    }
+
     /// Whether this is one of the four square layouts with its own button.
     pub fn is_standard(self) -> bool {
         matches!(

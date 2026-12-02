@@ -639,6 +639,10 @@ impl XgViewApp {
             self.config.normalize();
             let (layout, page, focus) = self.config.group().view(self.orientation.is_portrait());
             self.scheduler = Scheduler::new(layout, page, focus, self.config.enabled_count());
+            // The document being imported carries its own advanced layout mode;
+            // the planner has to hear about it before the first schedule, the
+            // same way it does at start-up.
+            self.scheduler.set_page_layouts_enabled(self.config.workspace);
             // Cameras no longer on the wall's plan. A scheduler built from
             // scratch remembers no plan, so the first `refresh` can only say
             // what to start: a channel that is on the new page is activated and

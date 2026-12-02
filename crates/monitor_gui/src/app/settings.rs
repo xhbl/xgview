@@ -203,6 +203,49 @@ impl XgViewApp {
             }
         });
         ui.add_space(theme::space::S);
+        // Desktop: the advanced layout mode - a grid per page, and later a wall
+        // split across several windows. One switch for both, because a second
+        // window shows a page together with its own grid. Off is what almost
+        // everyone has, and off leaves the toolbar, the interaction and the
+        // configuration file as they were.
+        #[cfg(not(target_os = "android"))]
+        {
+            let mut workspace = self.config.workspace;
+            let response = self
+                .nav
+                .tracked(ui.checkbox(&mut workspace, monitor_i18n::tr("settings-workspace")));
+            if response.changed() {
+                self.config.workspace = workspace;
+                self.scheduler.set_page_layouts_enabled(workspace);
+                dirty = true;
+            }
+            ui.label(
+                RichText::new(monitor_i18n::tr("settings-workspace-hint"))
+                    .small()
+                    .color(theme::TEXT_DIM),
+            );
+            if self.config.workspace {
+                ui.horizontal(|ui| {
+                    ui.label(monitor_i18n::tr("settings-workspace-scope"));
+                    let options = [LayoutScope::ThisPage, LayoutScope::AllPages];
+                    let label = |scope: &LayoutScope| match scope {
+                        LayoutScope::ThisPage => monitor_i18n::tr("settings-workspace-scope-page"),
+                        LayoutScope::AllPages => monitor_i18n::tr("settings-workspace-scope-all"),
+                    };
+                    let button = controls::cycle_button(
+                        &mut self.nav,
+                        ui,
+                        &options,
+                        &mut self.config.workspace_scope,
+                        label,
+                    );
+                    if button.changed() {
+                        dirty = true;
+                    }
+                });
+            }
+        }
+        ui.add_space(theme::space::S);
         ui.label(RichText::new(monitor_i18n::tr("settings-osd")).strong());
         ui.label(
             RichText::new(monitor_i18n::tr("settings-osd-hint"))

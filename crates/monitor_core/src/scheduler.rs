@@ -236,6 +236,18 @@ impl ScheduleChange {
 #[derive(Debug, Clone)]
 pub struct Scheduler {
     layout: GridLayout,
+    /// One grid per page, once the viewer has given a page its own.
+    ///
+    /// `None` is a page that was never set apart and draws `layout`. Empty is
+    /// what a wall that never opened the advanced layout mode has, and it never
+    /// grows there: see [`Self::page_layouts_enabled`].
+    page_layouts: Vec<Option<GridLayout>>,
+    /// Whether the per-page grids above are in force.
+    ///
+    /// Mirrors `AppConfig::workspace`. `false` makes every method below behave
+    /// as it did before pages could have grids of their own, including the one
+    /// that would otherwise read a list left over from a time the mode was on.
+    page_layouts_enabled: bool,
     page: usize,
     focus: Option<usize>,
     zoom: Option<usize>,
@@ -266,6 +278,8 @@ impl Scheduler {
     ) -> Self {
         let mut scheduler = Self {
             layout,
+            page_layouts: Vec::new(),
+            page_layouts_enabled: false,
             page,
             focus,
             zoom: None,
@@ -280,7 +294,52 @@ impl Scheduler {
     }
 
     pub fn layout(&self) -> GridLayout {
-        self.layout
+        self.layout_at(self.page)
+    }
+
+    /// The grid page `page` is drawn in.
+    ///
+    /// While the per-page grids are off this is the group's own grid, whatever
+    /// the list beside it happens to hold - a configuration that once turned
+    /// the mode on and later off must not draw the grids it kept. While they are
+    /// on, a page without one falls back to the group's grid as well.
+    pub fn layout_at(&self, page: usize) -> GridLayout {
+        if !self.page_layouts_enabled {
+            return self.layout;
+        }
+        self.page_layouts
+            .get(page)
+            .copied()
+            .flatten()
+            .unwrap_or(self.layout)
+    }
+
+    /// The per-page grids as stored, for parking them in the configuration.
+    pub fn layouts(&self) -> &[Option<GridLayout>] {
+        &self.page_layouts
+    }
+
+    /// Whether layouts are per page, mirroring `AppConfig::workspace`.
+    pub fn page_layouts_enabled(&self) -> bool {
+        self.page_layouts_enabled
+    }
+
+    /// Turns the per-page grids on or off, the way the settings switch does.
+    ///
+    /// Off does not forget the grids: they are left where they are for the day
+    /// the switch goes back on, and [`Self::layout_at`] stops reading them.
+    pub fn set_page_layouts_enabled(&mut self, enabled: bool) {
+        if self.page_layouts_enabled == enabled {
+            return;
+        }
+        self.page_layouts_enabled = enabled;
+        self.normalize();
+    }
+
+    /// Puts the grids a configuration kept back, as they were stored.
+    pub fn restore_layouts(&mut self, layouts: Vec<Option<GridLayout>>) {
+        self.page_layouts = layouts;
+        self.normalize();
     }
 
     pub fn page(&self) -> usize {
@@ -1017,5 +1076,27 @@ mod tests {
         assert!(scheduler.next_page());
         let changes = scheduler.refresh(&cameras);
         assert_eq!(changes.len(), 8);
+    }
+
+    /// Turning the per-page grids off hides the ones a configuration kept:
+    /// every page reads the group's grid, whatever the list still holds. That
+    /// is what makes "off" the same wall it was before pages could have grids.
+    #[test]
+    fn per_page_grids_are_ignored_while_the_mode_is_off() {
+        let mut scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), 10);
+        assert!(!scheduler.page_layouts_enabled());
+        scheduler.restore_layouts(vec![Some(GridLayout::G3x3)]);
+        assert_eq!(scheduler.layout_at(0), GridLayout::G2x2);
+        assert_eq!(scheduler.layout(), GridLayout::G2x2);
+
+        scheduler.set_page_layouts_enabled(true);
+        assert_eq!(scheduler.layout_at(0), GridLayout::G3x3);
+        // A page nobody set apart follows the group.
+        assert_eq!(scheduler.layout_at(1), GridLayout::G2x2);
+
+        scheduler.set_page_layouts_enabled(false);
+        assert_eq!(scheduler.layout_at(0), GridLayout::G2x2);
+        // Off does not forget: the grid is still there for the day it goes back on.
+        assert_eq!(scheduler.layouts(), &[Some(GridLayout::G3x3)]);
     }
 }

@@ -579,6 +579,22 @@ pub struct Group {
     /// group so two groups can keep different walls without colliding.
     #[serde(default)]
     pub custom_layouts: [Option<CustomGrid>; 4],
+    /// One grid per page, once the viewer has given a page its own. `None` is a
+    /// page nobody has given one and which draws the group's `layout`.
+    ///
+    /// Empty is what every configuration written before this existed says, and
+    /// the key is only written while somebody has actually set a page apart, so
+    /// a wall that never opens the advanced layout mode keeps its file
+    /// byte-for-byte.
+    ///
+    /// `Option` rather than a bare grid: a page added by growing the list would
+    /// otherwise have to be filled with whatever `layout` happened to be at
+    /// that moment, freezing a grid the viewer never chose.
+    ///
+    /// **Landscape only.** The upright wall keeps its single
+    /// `portrait_layout`; the two are never merged or derived from one another.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub page_layouts: Vec<Option<GridLayout>>,
 }
 
 impl Group {
@@ -618,8 +634,43 @@ impl Default for Group {
             portrait_page: 0,
             portrait_focus: None,
             custom_layouts: [None, None, None, None],
+            page_layouts: Vec::new(),
         }
     }
+}
+
+/// Which pages a layout button applies to while the advanced layout mode is on.
+///
+/// The mode lets each page keep its own grid, which raises a question every
+/// layout press has to answer: this page only, or every page at once. The
+/// answer lives in the settings rather than on the toolbar: the toolbar is
+/// walked with a remote, and a remote has no second button to say "every page".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum LayoutScope {
+    /// The page on screen keeps the grid; other pages keep theirs.
+    #[default]
+    ThisPage,
+    /// Every page takes the same grid, and the per-page ones are dropped.
+    AllPages,
+}
+
+/// A ceiling on the per-page grids a hand-edited file can ask for. Pages are
+/// derived from cameras and capacity, so nobody reaches this by using the
+/// application; it is here so a document cannot make the configuration grow
+/// without bound.
+pub const MAX_PAGES: usize = 64;
+
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
+fn default_layout_scope() -> LayoutScope {
+    LayoutScope::ThisPage
+}
+
+fn is_this_page_scope(scope: &LayoutScope) -> bool {
+    *scope == LayoutScope::ThisPage
 }
 
 fn default_chrome_idle_secs() -> f32 {
@@ -790,6 +841,20 @@ pub struct AppConfig {
     /// The centre status panel is feedback, not OSD, and is never hidden.
     #[serde(default)]
     pub clean_view_osd: bool,
+    /// Desktop: per-page grids, and a wall that may be split across several
+    /// native windows, one page each.
+    ///
+    /// Off by default, and off means the toolbar, the layout persistence and
+    /// the configuration file are exactly what they were before this existed.
+    /// One switch for both halves: a second window shows a page together with
+    /// its own grid, so "windows without per-page grids" is not a combination
+    /// worth being able to ask for.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub workspace: bool,
+    /// Which pages a layout button applies to while `workspace` is on. Only
+    /// meaningful there, and not written while it holds the default.
+    #[serde(default = "default_layout_scope", skip_serializing_if = "is_this_page_scope")]
+    pub workspace_scope: LayoutScope,
     pub cameras: Vec<CameraSource>,
 }
 
@@ -830,6 +895,8 @@ impl Default for AppConfig {
             clean_view_fullscreen: default_clean_view_fullscreen(),
             clean_view_windowed: false,
             clean_view_osd: false,
+            workspace: false,
+            workspace_scope: LayoutScope::ThisPage,
             cameras: Vec::new(),
         }
     }
@@ -1426,6 +1493,21 @@ impl AppConfig {
                 if !grid.is_valid() {
                     group.layout = GridLayout::default();
                 }
+            }
+            // Per-page grids can arrive from a hand-edited file with a custom
+            // layout that no longer tiles. Drop the entries that cannot be
+            // drawn, cap the list at the ceiling pages are allowed, and trim the
+            // empty tail so "nothing set apart" stays "the key is not written".
+            // Clamping against the real page count belongs to the scheduler: it
+            // is the only place that knows the cameras and the grid together.
+            group.page_layouts.truncate(MAX_PAGES);
+            for slot in &mut group.page_layouts {
+                if slot.is_some_and(|grid| !grid.is_valid()) {
+                    *slot = None;
+                }
+            }
+            while matches!(group.page_layouts.last(), Some(None)) {
+                group.page_layouts.pop();
             }
             let Group {
                 layout,
@@ -2519,5 +2601,69 @@ mod tests {
         // forgotten camera stays, at the end.
         assert!(config.apply_order(&[b.clone(), "nobody".to_string(), c.clone()]));
         assert_eq!(ids(&config), vec![b, c, a]);
+    }
+
+    /// The advanced layout mode is invisible until someone turns it on: a wall
+    /// that never did keeps the configuration file it had, with none of the new
+    /// keys in it, and a document that does name them is read back.
+    #[test]
+    fn the_workspace_keys_stay_out_of_a_configuration_that_never_used_them() {
+        let fresh = AppConfig::default();
+        let json = fresh.to_json().unwrap();
+        assert!(!json.contains("\"workspace\""), "the switch must not be written while off");
+        assert!(!json.contains("\"workspace_scope\""), "the scope must not be written at its default");
+        assert!(!json.contains("\"page_layouts\""), "no page was set apart");
+
+        let legacy = AppConfig::from_json(r#"{"version":1,"cameras":[]}"#).unwrap();
+        assert!(!legacy.workspace);
+        assert_eq!(legacy.workspace_scope, LayoutScope::ThisPage);
+
+        let turned_on = AppConfig::from_json(r#"{"version":1,"cameras":[],"workspace":true,"workspace_scope":"all-pages"}"#).unwrap();
+        assert!(turned_on.workspace);
+        assert_eq!(turned_on.workspace_scope, LayoutScope::AllPages);
+
+        // The scope is only meaningful with the switch, and defaults when the
+        // document does not name it.
+        let switch_only = AppConfig::from_json(r#"{"version":1,"cameras":[],"workspace":true}"#).unwrap();
+        assert_eq!(switch_only.workspace_scope, LayoutScope::ThisPage);
+    }
+
+    /// Per-page grids are an asset: they survive a save and a load, the empty
+    /// tail that means "nothing was ever set apart" is trimmed away, and a grid
+    /// that no longer tiles is dropped instead of being drawn.
+    #[test]
+    fn per_page_grids_round_trip_are_capped_and_drop_the_broken_ones() {
+        let mut config = AppConfig { workspace: true, ..Default::default() };
+        config.group_mut().page_layouts = vec![Some(GridLayout::G3x3), None, Some(GridLayout::N10)];
+        let json = config.to_json().unwrap();
+        assert!(json.contains("page_layouts"));
+        let restored = AppConfig::from_json(&json).unwrap();
+        assert_eq!(
+            restored.group().page_layouts,
+            vec![Some(GridLayout::G3x3), None, Some(GridLayout::N10)]
+        );
+
+        let mut plain = AppConfig::default();
+        plain.group_mut().page_layouts = vec![Some(GridLayout::G1x1), None, None];
+        plain.normalize();
+        assert_eq!(plain.group().page_layouts, vec![Some(GridLayout::G1x1)]);
+
+        // A hand-edited file: a custom grid that no longer tiles becomes `None`,
+        // and a list longer than pages can be is capped.
+        let broken: GridLayout = serde_json::from_str(
+            r#"{"custom":{"cols":2,"rows":2,"count":1,"cells":[{"col":0,"row":0,"col_span":1,"row_span":1}]}}"#,
+        )
+        .unwrap();
+        assert!(!broken.is_valid());
+        let mut hand_edited = AppConfig::default();
+        hand_edited.group_mut().page_layouts = vec![Some(broken), Some(GridLayout::G2x2)];
+        hand_edited.group_mut().page_layouts.extend(
+            std::iter::repeat(Some(GridLayout::G1x1)).take(MAX_PAGES + 8),
+        );
+        hand_edited.normalize();
+        let layouts = &hand_edited.group().page_layouts;
+        assert!(layouts.len() <= MAX_PAGES);
+        assert_eq!(layouts[0], None);
+        assert_eq!(layouts[1], Some(GridLayout::G2x2));
     }
 }
