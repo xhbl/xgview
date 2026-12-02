@@ -4,7 +4,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, Result};
-use crate::layout::{CustomGrid, GridLayout};
+use crate::layout::{self, CustomGrid, GridLayout};
 use crate::model::{new_id, CameraSource, ConnectionMode, CombinedInfo, Osd, OsdItem};
 use crate::{APP_NAME, CONFIG_FILE_NAME};
 
@@ -1509,40 +1509,58 @@ impl AppConfig {
             while matches!(group.page_layouts.last(), Some(None)) {
                 group.page_layouts.pop();
             }
-            let Group {
-                layout,
-                portrait_layout,
-                page,
-                focus,
-                portrait_page,
-                portrait_focus,
-                ..
-            } = &mut self.groups[index];
             // Each orientation gets its own pages and its own cursor: ten
             // cameras fill one landscape 4x4 and three portrait columns of
             // four, so the page the wall was left on in one says nothing about
-            // the other. Each pair is clamped only by the grid drawn on that
-            // side. The scheduler clamps once more against the grid it is
+            // the other. Each pair is clamped only by the grids drawn on that
+            // side. The scheduler clamps once more against the grids it is
             // actually drawing; this pass is about not losing a value the
             // other orientation cannot interpret.
-            Self::clamp_view(page, focus, layout.capacity(), count);
-            Self::clamp_view(portrait_page, portrait_focus, portrait_layout.capacity(), count);
+            //
+            // The landscape count is walked through the per-page grids while
+            // they are in force: a page of 2x2 beside a page of 4x4 makes more
+            // pages than the base grid alone would, and clamping against the
+            // base would pull a wall left on the last page back to the first.
+            let group = &self.groups[index];
+            let base = group.layout;
+            let per_page = |page: usize| {
+                group.page_layouts.get(page).copied().flatten().unwrap_or(base)
+            };
+            let pages = if self.workspace {
+                layout::page_count_with(count, per_page)
+            } else {
+                layout::page_count(count, base.capacity())
+            };
+            let page = group.page.min(pages - 1);
+            let start = if self.workspace {
+                layout::page_start_with(page, per_page)
+            } else {
+                page * base.capacity()
+            };
+            let focus = Self::clamp_focus(group.focus, count, start);
+            let portrait_pages = layout::page_count(count, group.portrait_layout.capacity());
+            let portrait_page = group.portrait_page.min(portrait_pages - 1);
+            let portrait_focus = Self::clamp_focus(
+                group.portrait_focus,
+                count,
+                portrait_page * group.portrait_layout.capacity(),
+            );
+            let group = &mut self.groups[index];
+            group.page = page;
+            group.focus = focus;
+            group.portrait_page = portrait_page;
+            group.portrait_focus = portrait_focus;
         }
     }
 
-    /// Brings one orientation's page and focus back inside the grid it draws.
-    /// A focus with no page yet starts on the first cell of the page it is on.
-    fn clamp_view(page: &mut usize, focus: &mut Option<usize>, capacity: usize, count: usize) {
-        let pages = crate::layout::page_count(count, capacity).max(1);
-        if *page >= pages {
-            *page = pages - 1;
-        }
-        match *focus {
-            Some(at) if at >= count => {
-                *focus = if count == 0 { None } else { Some(count - 1) }
-            }
-            None if count > 0 => *focus = Some(*page * capacity),
-            _ => {}
+    /// Brings one orientation's focus back inside the wall it draws. A focus
+    /// with no page yet starts on the first cell of the page it is on, which
+    /// the caller has already walked to.
+    fn clamp_focus(focus: Option<usize>, count: usize, page_start: usize) -> Option<usize> {
+        match focus {
+            _ if count == 0 => None,
+            Some(at) => Some(at.min(count - 1)),
+            None => Some(page_start),
         }
     }
 }
@@ -2665,5 +2683,42 @@ mod tests {
         assert!(layouts.len() <= MAX_PAGES);
         assert_eq!(layouts[0], None);
         assert_eq!(layouts[1], Some(GridLayout::G2x2));
+    }
+
+    /// A page kept by the per-page grids survives a load: the count it is
+    /// clamped against is walked through those grids, not divided by the base
+    /// one - which would pull a wall left on the last page back to the first.
+    #[test]
+    fn a_page_kept_by_the_per_page_grids_is_clamped_against_them() {
+        let mut config = AppConfig { workspace: true, ..Default::default() };
+        for index in 0..10 {
+            let id = format!("cam{index}");
+            config.upsert_camera(CameraSource::new(id.clone(), format!("rtsp://10.0.0.{index}/live")));
+        }
+        // A base 4x4 holds all ten on one page; two 2x2 pages in front make
+        // three, the last of them holding the two cameras left over.
+        config.group_mut().layout = GridLayout::G4x4;
+        config.group_mut().page_layouts = vec![Some(GridLayout::G2x2), Some(GridLayout::G2x2)];
+        config.group_mut().page = 2;
+        config.group_mut().focus = None;
+        config.normalize();
+        assert_eq!(config.group().page, 2, "the third page exists through the 2x2 pages");
+        assert_eq!(config.group().focus, Some(8), "a cursor with no cell starts the page");
+
+        // A page without an entry of its own follows the base: with only the
+        // first page set apart, the rest of the wall is one 4x4 page.
+        config.group_mut().page_layouts = vec![Some(GridLayout::G2x2)];
+        config.group_mut().page = 9;
+        config.group_mut().focus = None;
+        config.normalize();
+        assert_eq!(config.group().page, 1, "two pages, so the last one");
+        assert_eq!(config.group().focus, Some(4), "and it starts after the 2x2");
+
+        // Off: the base grid is the only one, so the page goes back to the
+        // first. The grids themselves are kept for the day it goes back on.
+        config.workspace = false;
+        config.normalize();
+        assert_eq!(config.group().page, 0);
+        assert_eq!(config.group().page_layouts, vec![Some(GridLayout::G2x2)]);
     }
 }

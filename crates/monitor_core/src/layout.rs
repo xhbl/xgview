@@ -829,6 +829,44 @@ pub fn page_count(total: usize, capacity: usize) -> usize {
     total.div_ceil(capacity).max(1)
 }
 
+/// [`page_count`] for a wall whose pages may each have their own grid.
+///
+/// Once a page can keep its own grid, the count is no longer a division: the
+/// pages are walked, each as wide as the grid it draws. The `total == 0` case
+/// still answers one page, which is what a wall with no cameras draws.
+pub fn page_count_with<F>(total: usize, layout_of: F) -> usize
+where
+    F: Fn(usize) -> GridLayout,
+{
+    let mut count = 1;
+    let mut start = 0;
+    loop {
+        let capacity = layout_of(count - 1).capacity();
+        let end = (start + capacity).min(total);
+        if end >= total {
+            return count;
+        }
+        start = end;
+        count += 1;
+    }
+}
+
+/// The channel page `page` starts at, on a wall whose pages may each have
+/// their own grid.
+///
+/// The caller clamps `page` to the pages that exist first: a page past the end
+/// would otherwise sum more channels than the wall has.
+pub fn page_start_with<F>(page: usize, layout_of: F) -> usize
+where
+    F: Fn(usize) -> GridLayout,
+{
+    let mut start = 0;
+    for index in 0..page {
+        start += layout_of(index).capacity();
+    }
+    start
+}
+
 /// Page containing the given channel index.
 pub fn page_of(index: usize, capacity: usize) -> usize {
     if capacity == 0 {
@@ -1367,5 +1405,51 @@ mod tests {
     fn n6_corner_steps_right_into_the_small_column() {
         let outcome = navigate(GridLayout::N6, 0, Some(0), Direction::Right, 6);
         assert_eq!(outcome, NavigateOutcome::Moved { focus: 1 });
+    }
+
+    /// A wall whose first page is a 2x2 and the rest a 4x4 is walked as the
+    /// pages actually are: the arrows inside a page use its own grid, and a
+    /// page turn enters the neighbour on the channel that neighbour starts at.
+    #[test]
+    fn a_wall_of_differing_pages_is_walked_page_by_page() {
+        let layout_of = |page: usize| {
+            if page == 0 {
+                GridLayout::G2x2
+            } else {
+                GridLayout::G4x4
+            }
+        };
+
+        // Inside the 2x2: right off the bottom-right corner turns the page.
+        let outcome = navigate_with(layout_of, 0, Some(3), Direction::Right, 10);
+        match outcome {
+            NavigateOutcome::PageTurned { page, focus } => {
+                assert_eq!(page, 1);
+                assert!((4..10).contains(&focus), "enters the second page, got {focus}");
+            }
+            other => panic!("expected a page turn, got {other:?}"),
+        }
+
+        // Inside the 4x4 that starts at channel 4: down is one row of four.
+        let outcome = navigate_with(layout_of, 1, Some(4), Direction::Down, 10);
+        assert_eq!(outcome, NavigateOutcome::Moved { focus: 8 });
+
+        // Back left from the first cell of that page lands on the 2x2, which
+        // owns the first four channels.
+        let outcome = navigate_with(layout_of, 1, Some(4), Direction::Left, 10);
+        match outcome {
+            NavigateOutcome::PageTurned { page, focus } => {
+                assert_eq!(page, 0);
+                assert!(focus < 4, "back on the 2x2, got {focus}");
+            }
+            other => panic!("expected a page turn, got {other:?}"),
+        }
+
+        // A page past the last one is clamped to it, not walked off the end:
+        // the same step from the last page answers the same thing.
+        assert_eq!(
+            navigate_with(layout_of, 9, Some(9), Direction::Up, 10),
+            navigate_with(layout_of, 1, Some(9), Direction::Up, 10),
+        );
     }
 }

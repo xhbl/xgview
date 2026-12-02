@@ -382,17 +382,7 @@ impl Scheduler {
     }
 
     pub fn page_count(&self) -> usize {
-        let mut count = 1;
-        let mut start = 0;
-        loop {
-            let capacity = self.layout_at(count - 1).capacity();
-            let end = (start + capacity).min(self.channel_count);
-            if end >= self.channel_count {
-                return count;
-            }
-            start = end;
-            count += 1;
-        }
+        layout::page_count_with(self.channel_count, |page| self.layout_at(page))
     }
 
     pub fn page_info(&self) -> PageInfo {
@@ -416,22 +406,9 @@ impl Scheduler {
     /// list the channel count was taken from - passing it in only keeps the two
     /// from disagreeing if a refresh ever runs between the two.
     fn page_layout_info(&self, page: usize, total: usize) -> PageInfo {
-        let mut count = 1;
-        let mut start = 0;
-        loop {
-            let capacity = self.layout_at(count - 1).capacity();
-            let end = (start + capacity).min(total);
-            if end >= total {
-                break;
-            }
-            start = end;
-            count += 1;
-        }
+        let count = layout::page_count_with(total, |index| self.layout_at(index));
         let page = page.min(count - 1);
-        let mut start = 0;
-        for index in 0..page {
-            start += self.layout_at(index).capacity();
-        }
+        let start = layout::page_start_with(page, |index| self.layout_at(index));
         let capacity = self.layout_at(page).capacity();
         let end = (start + capacity).min(total);
         PageInfo { page, page_count: count, capacity, total, start, end }
@@ -912,13 +889,12 @@ impl Scheduler {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     /// The demand of the single window these tests put up.
     fn one(scheduler: &Scheduler) -> [ViewDemand; 1] {
         [ViewDemand { page: scheduler.page(), single: scheduler.zoom() }]
     }
-
-
-    use super::*;
 
     fn cameras(count: usize) -> Vec<CameraSource> {
         (0..count)
