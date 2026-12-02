@@ -41,7 +41,8 @@ impl XgViewApp {
         }
 
         let cameras = self.config.active_cameras();
-        let changes = self.scheduler.refresh(&cameras);
+        let demands = self.view_demands();
+        let changes = self.scheduler.refresh(&cameras, &demands);
         if !changes.is_empty() {
             tracing::debug!(target: "xgview::gui", changes = changes.len(), "applying the channel schedule");
             self.manager.apply(&changes, &cameras);
@@ -669,7 +670,8 @@ impl XgViewApp {
             // the old task would go on pulling a stream for a tile the wall no
             // longer draws - and the supervisor's watchdog would start it again
             // whenever it ended.
-            let plan = self.scheduler.schedule(&self.config.active_cameras());
+            let demands = self.view_demands();
+            let plan = self.scheduler.schedule(&self.config.active_cameras(), &demands);
             let changes: Vec<ScheduleChange> = (0..before)
                 .filter(|index| plan.mode_of(*index).is_suspended())
                 .map(|index| ScheduleChange::Suspend { index, camera_id: String::new() })

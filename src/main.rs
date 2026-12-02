@@ -19,7 +19,7 @@ use anyhow::Result;
 use monitor_core::autostart;
 use monitor_core::config::AppConfig;
 use monitor_core::layout::GridLayout;
-use monitor_core::scheduler::Scheduler;
+use monitor_core::scheduler::{Scheduler, ViewDemand};
 use monitor_core::supervise;
 use monitor_core::APP_DISPLAY_NAME;
 use monitor_gui::RunOptions;
@@ -239,7 +239,8 @@ fn print_schedule(config: &AppConfig, path: &Path) {
             let pages = scheduler.page_count();
             for page in 0..pages {
                 let _ = scheduler.set_page(page);
-                let schedule = scheduler.schedule(&cameras);
+                let demand = [ViewDemand { page: scheduler.page(), single: scheduler.zoom() }];
+                let schedule = scheduler.schedule(&cameras, &demand);
                 let live = schedule
                     .plans
                     .iter()

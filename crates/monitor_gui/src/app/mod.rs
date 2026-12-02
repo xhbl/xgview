@@ -24,7 +24,7 @@ use monitor_core::model::{
     infer_sub_stream, CameraOrigin, ConnectionState, OsdItem, StreamKind, TileAspect,
 };
 use monitor_core::pipeline::{CallFailure, ChannelManager, Diagnostic, StreamEvent, StreamStats};
-use monitor_core::scheduler::Scheduler;
+use monitor_core::scheduler::{Scheduler, ViewDemand};
 use monitor_core::talk::{TalkRoute, ToneFailure};
 use monitor_core::{CameraSource, Direction};
 
@@ -2271,6 +2271,18 @@ impl XgViewApp {
         } else {
             None
         }
+    }
+
+    /// What every window on the wall is asking the planner for.
+    ///
+    /// One entry today - the wall itself. The secondary windows join this list
+    /// beside the primary one, and the planner keeps every page they watch
+    /// decoded: a magnification parks its own page and must not park theirs.
+    pub(super) fn view_demands(&self) -> Vec<ViewDemand> {
+        vec![ViewDemand {
+            page: self.scheduler.page(),
+            single: self.scheduler.zoom(),
+        }]
     }
 
     fn mark_dirty(&mut self) {

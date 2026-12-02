@@ -92,6 +92,19 @@ fn credentials_fingerprint(camera: &CameraSource) -> u64 {
     hasher.finish()
 }
 
+/// What one window is asking the planner for.
+///
+/// A window is a viewport showing one page, and it may be magnifying one
+/// channel. The planner needs every window's answer, not only the one it is
+/// building a schedule for: a magnification parks the rest of its own page, and
+/// it must not park a channel another window is watching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ViewDemand {
+    pub page: usize,
+    /// The channel this window has magnified, if any.
+    pub single: Option<usize>,
+}
+
 /// The complete decoding plan derived from layout, page, zoom and focus.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Schedule {
@@ -683,7 +696,14 @@ impl Scheduler {
     }
 
     /// Builds the decoding schedule for the given (enabled) cameras.
-    pub fn schedule(&self, cameras: &[CameraSource]) -> Schedule {
+    ///
+    /// `views` is what every window on the wall is asking for, this one
+    /// included. The schedule describes this window, but what stays decoded is
+    /// the union: a magnification parks the rest of its own page and must not
+    /// park a page another window is watching, or that window would go black.
+    /// With one window the union is the window itself, and the schedule is
+    /// exactly the one a single-window wall always produced.
+    pub fn schedule(&self, cameras: &[CameraSource], views: &[ViewDemand]) -> Schedule {
         let total = cameras.len();
         let page_info = self.page_layout_info(self.page, total);
         let layout = self.layout_at(page_info.page);
@@ -693,7 +713,7 @@ impl Scheduler {
             _ => None,
         };
 
-        let (visible, live): (Vec<Option<usize>>, Vec<usize>) = match zoom {
+        let (visible, mut live): (Vec<Option<usize>>, Vec<usize>) = match zoom {
             Some(index) => {
                 // A magnified viewport shows one camera. What it decodes is one
                 // camera too, unless the viewer has not settled yet: for the
@@ -726,6 +746,26 @@ impl Scheduler {
             }
         };
 
+        // The other windows are watching pages of their own. Whatever they show
+        // stays decoded: a magnification parks the rest of its own page, and the
+        // point of the union is that it never parks somebody else's.
+        let mut magnified: Vec<usize> = zoom.into_iter().collect();
+        for view in views {
+            if view.page == page_info.page && view.single == zoom {
+                continue;
+            }
+            let info = self.page_layout_info(view.page, total);
+            live.extend(info.start..info.end);
+            if let Some(single) = view.single.filter(|index| *index < total) {
+                live.push(single);
+                magnified.push(single);
+            }
+        }
+        live.sort_unstable();
+        live.dedup();
+        magnified.sort_unstable();
+        magnified.dedup();
+
         // Every grid pulls the cheap sub stream, the 1x1 layout included: what
         // the wall is showing is a wall either way, and one cell on screen does
         // not mean the viewer is studying it. Only a magnification does - the
@@ -753,7 +793,7 @@ impl Scheduler {
                     // socket stays open and no decoder stays running.
                     ChannelMode::Suspend
                 } else if live.contains(&index) {
-                    let stream = if zoom == Some(index) {
+                    let stream = if magnified.contains(&index) {
                         StreamKind::Main
                     } else {
                         camera.grid_stream()
@@ -789,8 +829,12 @@ impl Scheduler {
 
     /// Recomputes the schedule and returns the transitions since the previous
     /// call. The first call activates the channels that must be live right away.
-    pub fn refresh(&mut self, cameras: &[CameraSource]) -> Vec<ScheduleChange> {
-        let schedule = self.schedule(cameras);
+    pub fn refresh(
+        &mut self,
+        cameras: &[CameraSource],
+        views: &[ViewDemand],
+    ) -> Vec<ScheduleChange> {
+        let schedule = self.schedule(cameras, views);
         let changes = match &self.current {
             Some(previous) => schedule.changes_from(previous),
             None => schedule
@@ -852,6 +896,12 @@ impl Scheduler {
 
 #[cfg(test)]
 mod tests {
+    /// The demand of the single window these tests put up.
+    fn one(scheduler: &Scheduler) -> [ViewDemand; 1] {
+        [ViewDemand { page: scheduler.page(), single: scheduler.zoom() }]
+    }
+
+
     use super::*;
 
     fn cameras(count: usize) -> Vec<CameraSource> {
@@ -864,7 +914,7 @@ mod tests {
     fn single_page_schedules_sub_streams() {
         let cameras = cameras(4);
         let scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), cameras.len());
-        let schedule = scheduler.schedule(&cameras);
+        let schedule = scheduler.schedule(&cameras, &one(&scheduler));
         assert_eq!(schedule.live().count(), 4);
         assert!(schedule.plans.iter().all(|plan| plan.mode == ChannelMode::Decode(StreamKind::Sub)));
     }
@@ -873,7 +923,7 @@ mod tests {
     fn channels_outside_the_page_are_suspended() {
         let cameras = cameras(32);
         let scheduler = Scheduler::new(GridLayout::G4x4, 0, Some(0), cameras.len());
-        let schedule = scheduler.schedule(&cameras);
+        let schedule = scheduler.schedule(&cameras, &one(&scheduler));
         assert_eq!(schedule.page_info.page_count, 2);
         assert_eq!(schedule.live().count(), 16);
         assert_eq!(schedule.mode_of(16), ChannelMode::Suspend);
@@ -883,27 +933,27 @@ mod tests {
     fn a_blacked_out_wall_parks_every_channel_and_lets_them_back() {
         let cameras = cameras(4);
         let mut scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), cameras.len());
-        assert_eq!(scheduler.refresh(&cameras).len(), 4);
+        assert_eq!(scheduler.refresh(&cameras, &one(&scheduler)).len(), 4);
 
         // Blacking out parks all of them, and it does so through the ordinary
         // diff rather than around it, so the streams are stopped the same way a
         // page turn stops them.
         assert!(scheduler.set_suspended(true));
-        let changes = scheduler.refresh(&cameras);
+        let changes = scheduler.refresh(&cameras, &one(&scheduler));
         assert_eq!(changes.len(), 4);
         assert!(changes.iter().all(|change| matches!(change, ScheduleChange::Suspend { .. })));
-        assert!(scheduler.schedule(&cameras).plans.iter().all(|plan| plan.mode.is_suspended()));
+        assert!(scheduler.schedule(&cameras, &one(&scheduler)).plans.iter().all(|plan| plan.mode.is_suspended()));
 
         // Asking for the same thing again is not a change, so it redoes nothing.
         assert!(!scheduler.set_suspended(true));
-        assert!(scheduler.refresh(&cameras).is_empty());
+        assert!(scheduler.refresh(&cameras, &one(&scheduler)).is_empty());
 
         // Coming out of it activates exactly what the grid is showing.
         assert!(scheduler.set_suspended(false));
-        let changes = scheduler.refresh(&cameras);
+        let changes = scheduler.refresh(&cameras, &one(&scheduler));
         assert_eq!(changes.len(), 4);
         assert!(changes.iter().all(|change| matches!(change, ScheduleChange::Activate { .. })));
-        assert_eq!(scheduler.schedule(&cameras).live().count(), 4);
+        assert_eq!(scheduler.schedule(&cameras, &one(&scheduler)).live().count(), 4);
     }
 
     /// The 1x1 layout is a grid like any other: it pulls the sub stream, and
@@ -912,7 +962,7 @@ mod tests {
     fn single_grid_layout_pulls_the_sub_stream() {
         let cameras = cameras(4);
         let scheduler = Scheduler::new(GridLayout::G1x1, 0, Some(0), cameras.len());
-        let schedule = scheduler.schedule(&cameras);
+        let schedule = scheduler.schedule(&cameras, &one(&scheduler));
         assert_eq!(schedule.live().count(), 1);
         assert_eq!(schedule.mode_of(0), ChannelMode::Decode(StreamKind::Sub));
     }
@@ -928,7 +978,7 @@ mod tests {
         assert_eq!(cameras[1].stream, Some(StreamKind::Main), "pinned to the main stream");
 
         let mut scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), cameras.len());
-        let schedule = scheduler.schedule(&cameras);
+        let schedule = scheduler.schedule(&cameras, &one(&scheduler));
         assert_eq!(schedule.mode_of(0), ChannelMode::Decode(StreamKind::Sub), "the wall's own rule");
         assert_eq!(schedule.mode_of(1), ChannelMode::Decode(StreamKind::Main), "the pinned tile");
 
@@ -938,7 +988,7 @@ mod tests {
         assert!(scheduler.zoom_in());
         cameras[1].advance_stream();
         assert_eq!(cameras[1].stream, None, "the pin is cleared rather than kept at sub");
-        let schedule = scheduler.schedule(&cameras);
+        let schedule = scheduler.schedule(&cameras, &one(&scheduler));
         assert_eq!(schedule.mode_of(1), ChannelMode::Decode(StreamKind::Main), "magnified");
     }
 
@@ -982,13 +1032,13 @@ mod tests {
         // A magnification starts with the page kept live - one main stream and
         // eight subs, which is the grid's own load - so that looking at a tile
         // and stepping back does not tear a page's worth of sessions down.
-        let schedule = scheduler.schedule(&cameras);
+        let schedule = scheduler.schedule(&cameras, &one(&scheduler));
         assert_eq!(schedule.live().count(), 9);
         assert_eq!(schedule.mode_of(0), ChannelMode::Decode(StreamKind::Main));
         assert_eq!(schedule.mode_of(1), ChannelMode::Decode(StreamKind::Sub));
         // Once the viewer has settled on it, the rest is let go.
         assert!(scheduler.set_park_others(true));
-        let schedule = scheduler.schedule(&cameras);
+        let schedule = scheduler.schedule(&cameras, &one(&scheduler));
         assert_eq!(schedule.live().count(), 1);
         assert_eq!(schedule.mode_of(0), ChannelMode::Decode(StreamKind::Main));
         assert_eq!(schedule.mode_of(1), ChannelMode::Suspend);
@@ -1000,14 +1050,14 @@ mod tests {
     fn a_magnification_that_holds_the_page_restarts_one_channel() {
         let cameras = cameras(9);
         let mut scheduler = Scheduler::new(GridLayout::G3x3, 0, Some(0), cameras.len());
-        assert_eq!(scheduler.refresh(&cameras).len(), 9, "the page comes up");
+        assert_eq!(scheduler.refresh(&cameras, &one(&scheduler)).len(), 9, "the page comes up");
         assert!(scheduler.zoom_in());
-        let magnified = scheduler.refresh(&cameras);
+        let magnified = scheduler.refresh(&cameras, &one(&scheduler));
         assert_eq!(magnified.len(), 1, "only the magnified channel changes");
         assert_eq!(magnified[0].index(), 0);
         assert!(magnified[0].is_stream_switch(), "sub to main, not a fresh start");
         assert!(scheduler.zoom_out());
-        let back = scheduler.refresh(&cameras);
+        let back = scheduler.refresh(&cameras, &one(&scheduler));
         assert_eq!(back.len(), 1, "and one on the way back");
         assert_eq!(back[0].index(), 0);
     }
@@ -1018,9 +1068,9 @@ mod tests {
         let cameras = cameras(9);
         let mut scheduler = Scheduler::new(GridLayout::G3x3, 0, Some(0), cameras.len());
         assert!(scheduler.zoom_in());
-        scheduler.refresh(&cameras);
+        scheduler.refresh(&cameras, &one(&scheduler));
         assert!(scheduler.set_park_others(true));
-        let parked = scheduler.refresh(&cameras);
+        let parked = scheduler.refresh(&cameras, &one(&scheduler));
         assert_eq!(parked.len(), 8);
         assert!(parked.iter().all(|change| !change.is_stream_switch()));
     }
@@ -1045,9 +1095,9 @@ mod tests {
         let cameras = cameras(9);
         let mut scheduler = Scheduler::new(GridLayout::G3x3, 0, Some(0), cameras.len());
         assert!(scheduler.zoom_in());
-        scheduler.refresh(&cameras);
+        scheduler.refresh(&cameras, &one(&scheduler));
         assert!(scheduler.set_park_others(true));
-        scheduler.refresh(&cameras);
+        scheduler.refresh(&cameras, &one(&scheduler));
 
         // The magnified channel is live on its main stream until a recording
         // plays on it.
@@ -1061,7 +1111,7 @@ mod tests {
         assert_eq!(magnified.mode.stream(), Some(StreamKind::Main), "the camera's own picture");
 
         assert!(scheduler.set_recording(Some(0)));
-        let changes = scheduler.refresh(&cameras);
+        let changes = scheduler.refresh(&cameras, &one(&scheduler));
         assert_eq!(changes.len(), 1, "one channel let go, and nothing else");
         let paused = scheduler
             .current()
@@ -1074,7 +1124,7 @@ mod tests {
 
         // And back to the camera when the recording is put away.
         assert!(scheduler.set_recording(None));
-        let changes = scheduler.refresh(&cameras);
+        let changes = scheduler.refresh(&cameras, &one(&scheduler));
         assert_eq!(changes.len(), 1);
         let resumed = scheduler
             .current()
@@ -1122,17 +1172,17 @@ mod tests {
     fn refresh_emits_stream_switch_on_zoom() {
         let cameras = cameras(4);
         let mut scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), cameras.len());
-        let first = scheduler.refresh(&cameras);
+        let first = scheduler.refresh(&cameras, &one(&scheduler));
         assert_eq!(first.len(), 4);
         scheduler.zoom_in();
-        let changes = scheduler.refresh(&cameras);
+        let changes = scheduler.refresh(&cameras, &one(&scheduler));
         assert!(changes.iter().any(ScheduleChange::is_stream_switch));
         // The rest of the page is held while the viewer is still arriving at
         // the picture, so nothing is parked yet.
         assert!(!changes.iter().any(|change| matches!(change, ScheduleChange::Suspend { .. })));
         // Once they have settled, the page is let go.
         scheduler.set_park_others(true);
-        let parked = scheduler.refresh(&cameras);
+        let parked = scheduler.refresh(&cameras, &one(&scheduler));
         assert!(parked.iter().all(|change| matches!(change, ScheduleChange::Suspend { .. })));
     }
 
@@ -1140,13 +1190,13 @@ mod tests {
     fn editing_a_stream_reactivates_the_channel() {
         let mut cameras = cameras(4);
         let mut scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), cameras.len());
-        assert_eq!(scheduler.refresh(&cameras).len(), 4);
+        assert_eq!(scheduler.refresh(&cameras, &one(&scheduler)).len(), 4);
         // Nothing moved: an unchanged schedule must not restart any channel.
-        assert!(scheduler.refresh(&cameras).is_empty());
+        assert!(scheduler.refresh(&cameras, &one(&scheduler)).is_empty());
 
         // Filling in the sub stream of one camera re-targets that channel only.
         cameras[1].rtsp_sub = Some("rtsp://10.0.0.1/sub".to_string());
-        let changes = scheduler.refresh(&cameras);
+        let changes = scheduler.refresh(&cameras, &one(&scheduler));
         assert_eq!(changes.len(), 1);
         assert!(matches!(
             &changes[0],
@@ -1164,19 +1214,19 @@ mod tests {
         cameras[1].username = Some("admin".to_string());
         cameras[1].password = Some("wrong".to_string());
         let mut scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), cameras.len());
-        assert_eq!(scheduler.refresh(&cameras).len(), 4);
-        assert!(scheduler.refresh(&cameras).is_empty());
+        assert_eq!(scheduler.refresh(&cameras, &one(&scheduler)).len(), 4);
+        assert!(scheduler.refresh(&cameras, &one(&scheduler)).is_empty());
 
         // Typing the same password again is not a change.
         let mut unchanged = cameras.clone();
         unchanged[1].password = Some("wrong".to_string());
-        assert!(scheduler.refresh(&unchanged).is_empty());
+        assert!(scheduler.refresh(&unchanged, &one(&scheduler)).is_empty());
 
         // A corrected one is, and only for the channel it belongs to. The
         // stream did not move, so the channel reconnects without the band that
         // holds the last frame of a stream being left behind.
         cameras[1].password = Some("right".to_string());
-        let changes = scheduler.refresh(&cameras);
+        let changes = scheduler.refresh(&cameras, &one(&scheduler));
         assert_eq!(changes.len(), 1);
         assert!(matches!(
             &changes[0],
@@ -1188,9 +1238,9 @@ mod tests {
     fn page_turn_changes_the_live_set() {
         let cameras = cameras(8);
         let mut scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), cameras.len());
-        scheduler.refresh(&cameras);
+        scheduler.refresh(&cameras, &one(&scheduler));
         assert!(scheduler.next_page());
-        let changes = scheduler.refresh(&cameras);
+        let changes = scheduler.refresh(&cameras, &one(&scheduler));
         assert_eq!(changes.len(), 8);
     }
 
@@ -1309,5 +1359,75 @@ mod tests {
         scheduler.set_layout(GridLayout::G3x3, LayoutScope::ThisPage);
         assert_eq!(scheduler.layout_at(1), GridLayout::G3x3);
         assert!(scheduler.layouts().is_empty(), "the press unifies the pages");
+    }
+
+    /// One window's demand produces exactly the schedule a single-window wall
+    /// produced, for every layout, every page, magnified or not.
+    #[test]
+    fn one_view_demand_is_the_schedule_it_always_was() {
+        let cameras = cameras(10);
+        for layout in GridLayout::ALL {
+            let mut scheduler = Scheduler::new(layout, 0, Some(0), cameras.len());
+            for page in 0..scheduler.page_count() {
+                scheduler.set_page(page);
+                let info = layout::page_info(page, layout, cameras.len());
+                for zoomed in [false, true] {
+                    if zoomed {
+                        scheduler.set_focus(Some(info.start));
+                        scheduler.zoom_in();
+                        // Past the grace a magnification holds the page for, so
+                        // the schedule is the settled one.
+                        scheduler.set_park_others(true);
+                    } else {
+                        scheduler.zoom_out();
+                    }
+                    let plan = scheduler.schedule(&cameras, &one(&scheduler));
+                    let live: Vec<usize> = plan.live().map(|plan| plan.index).collect();
+                    match plan.zoom {
+                        Some(index) => {
+                            assert_eq!(plan.visible, vec![Some(index)]);
+                            assert_eq!(live, vec![index]);
+                            assert_eq!(plan.mode_of(index), ChannelMode::Decode(StreamKind::Main));
+                        }
+                        None => {
+                            let expected: Vec<Option<usize>> = (0..layout.capacity())
+                                .map(|slot| {
+                                    let index = info.start + slot;
+                                    (index < cameras.len()).then_some(index)
+                                })
+                                .collect();
+                            assert_eq!(plan.visible, expected, "{layout:?} page {page}");
+                            assert_eq!(live, (info.start..info.end).collect::<Vec<_>>());
+                            for index in info.start..info.end {
+                                assert_eq!(plan.mode_of(index), ChannelMode::Decode(StreamKind::Sub));
+                            }
+                        }
+                    }
+                }
+                scheduler.zoom_out();
+            }
+        }
+    }
+
+    /// A magnification parks its own page only. A second window watching
+    /// another page keeps every channel of it decoded - the wall would go black
+    /// on that screen otherwise - and the channel it magnified pulls its main
+    /// stream for as long as it holds it.
+    #[test]
+    fn a_magnification_does_not_park_another_windows_page() {
+        let cameras = cameras(10);
+        let mut scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), cameras.len());
+        scheduler.zoom_in();
+        scheduler.set_park_others(true);
+        let demands = [
+            ViewDemand { page: 0, single: Some(0) },
+            ViewDemand { page: 2, single: None },
+        ];
+        let plan = scheduler.schedule(&cameras, &demands);
+
+        assert_eq!(plan.mode_of(0), ChannelMode::Decode(StreamKind::Main));
+        assert!(plan.mode_of(1).is_suspended(), "the magnified page's own rest is parked");
+        assert_eq!(plan.mode_of(8), ChannelMode::Decode(StreamKind::Sub));
+        assert_eq!(plan.mode_of(9), ChannelMode::Decode(StreamKind::Sub));
     }
 }
