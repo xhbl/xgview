@@ -260,6 +260,44 @@ fn print_schedule(config: &AppConfig, path: &Path) {
                 ));
             }
         }
+
+        // The wall the group was left on, when each page keeps a grid of its
+        // own: the blocks above describe one grid across every page, which is
+        // no longer the whole story once pages can differ.
+        if config.workspace && !group.page_layouts.is_empty() {
+            let mut scheduler = Scheduler::new(group.layout, group.page, group.focus, cameras.len());
+            scheduler.set_page_layouts_enabled(true);
+            scheduler.restore_layouts(group.page_layouts.clone());
+            let pages = scheduler.page_count();
+            cli_print(&format!(
+                "  saved wall, standing on page {} of {pages}:
+",
+                scheduler.page().min(pages - 1) + 1
+            ));
+            for page in 0..pages {
+                let _ = scheduler.set_page(page);
+                let demand = [ViewDemand { page: scheduler.page(), single: scheduler.zoom() }];
+                let schedule = scheduler.schedule(&cameras, &demand);
+                let live = schedule
+                    .plans
+                    .iter()
+                    .filter(|plan| !plan.mode.is_suspended())
+                    .map(|plan| {
+                        let name = cameras.get(plan.index).map(|camera| camera.name.as_str()).unwrap_or("?");
+                        format!("{name} ({})", plan.mode.label())
+                    })
+                    .collect::<Vec<_>>();
+                cli_print(&format!(
+                    "    {:<4} page {}/{}: {} live channel(s) [{}]
+",
+                    scheduler.layout_at(page).label(),
+                    page + 1,
+                    pages,
+                    live.len(),
+                    live.join(", ")
+                ));
+            }
+        }
     }
 }
 
