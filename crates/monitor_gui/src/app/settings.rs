@@ -215,6 +215,11 @@ impl XgViewApp {
                 .nav
                 .tracked(ui.checkbox(&mut workspace, monitor_i18n::tr("settings-workspace")));
             if response.changed() {
+                // Where the windows stood is worth keeping even as the mode
+                // goes off: turning it back on finds the screens as they were.
+                if !workspace {
+                    self.flush_windows();
+                }
                 self.config.workspace = workspace;
                 // Per-page grids belong to the landscape side; a phone standing
                 // upright keeps the single grid it has.

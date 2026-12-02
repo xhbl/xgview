@@ -1591,6 +1591,17 @@ pub struct XgViewApp {
     /// The picker is drawn on the screen that asked for it and writes the grid
     /// to that screen's page; `None` is the wall's own.
     layout_picker_target: Option<u64>,
+    /// The page each window was left on, per group.
+    ///
+    /// A group is a configuration, not a window: switching to another one and
+    /// back has to find the pages where they were left, because the windows
+    /// themselves do not close on a group switch.
+    group_pages: Vec<Vec<usize>>,
+    /// The window memory as last written, so an unchanged snapshot is not
+    /// written again.
+    windows_persisted: Option<monitor_core::workspace::WindowsFile>,
+    /// When the window memory first differed from what is on disk.
+    windows_dirty_at: Option<Instant>,
     /// The control a form handed the focus to at the end of the last frame, to
     /// be scrolled into view on this one: it had already been drawn when the
     /// focus reached it. See [`Nav::next_in_scope`].
@@ -2193,6 +2204,9 @@ impl XgViewApp {
             window_view: None,
             main_rect: None,
             layout_picker_target: None,
+            group_pages: Vec::new(),
+            windows_persisted: None,
+            windows_dirty_at: None,
             reveal_next: None,
             swallow_confirm: 0,
             restore_focus: None,
@@ -2231,6 +2245,10 @@ impl XgViewApp {
             time: 0.0,
         };
         app.sync();
+        // The windows the last run left behind, if the mode is on. Read after
+        // the scheduler exists: a window's page is clamped against the pages
+        // this group has.
+        app.restore_windows();
         let message = match (app.from_autostart, app.supervised) {
             (true, true) => monitor_i18n::tr_args(
                 "toast-started-autostart-supervised",
@@ -3218,6 +3236,9 @@ impl XgViewApp {
         // placed relative to it - and so a press on the wall is answered before
         // another window can take the pointer.
         self.draw_windows(ctx);
+        // Where the windows stand, written on its own clock: a drag reports a
+        // new rectangle every frame, and only the last one matters.
+        self.persist_windows();
         self.end_frame(ctx, start, focus_before);
     }
 }
@@ -3258,6 +3279,9 @@ impl eframe::App for XgViewApp {
         // still whole.
         if ctx.input(|input| input.viewport().close_requested()) {
             self.download.cancel();
+            // The window memory is written while the process is still whole:
+            // the platform's own exit runs no destructor here.
+            self.flush_windows();
         }
         // Where the wall stands on the desktop, for the windows opened from it:
         // a new window is placed beside it rather than on top of it.

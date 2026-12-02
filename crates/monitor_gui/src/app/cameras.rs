@@ -120,8 +120,15 @@ impl XgViewApp {
             return;
         }
         self.park_group_view();
+        // The pages the windows are on belong to the group being left; the
+        // group arriving brings its own. The windows themselves do not close:
+        // they are screens, and a screen does not stop being one.
+        self.store_window_pages();
         self.config.active_group = index;
         self.load_group_view();
+        self.restore_window_pages();
+        // A group switch is one of the moments a wait cannot be taken.
+        self.flush_windows();
     }
 
     /// The camera list as configured, with the button that opens the reorder

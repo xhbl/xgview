@@ -63,6 +63,7 @@ pub mod sealed;
 pub mod talk;
 pub mod supervise;
 pub mod vitals;
+pub mod workspace;
 
 pub use error::{CoreError, FailureKind, Result};
 pub use h264::{AccessUnit, H264Depacketizer};

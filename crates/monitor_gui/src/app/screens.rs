@@ -15,6 +15,8 @@
 
 use super::*;
 
+use monitor_core::workspace::{WindowRect, WindowState, WindowsFile};
+
 /// How many windows the wall may have open at once.
 ///
 /// Each one costs the decoders of the page it shows, and the box driving two
@@ -30,6 +32,13 @@ const MIN_SIZE: egui::Vec2 = egui::vec2(420.0, 270.0);
 
 /// The size a window opens at.
 const DEFAULT_SIZE: egui::Vec2 = egui::vec2(960.0, 540.0);
+
+/// How long a change waits before the window memory is written.
+///
+/// A window being dragged reports a rectangle every frame; writing each one
+/// would churn the disk for nothing, and the last one is the only one that
+/// matters.
+const WINDOW_WRITE_COALESCE: Duration = Duration::from_millis(800);
 
 /// One window, apart from the state it borrows while it is painted.
 pub(super) struct WallWindow {
@@ -52,12 +61,47 @@ pub(super) struct WallWindow {
     /// picture, and goes away when nobody is using it - the same idle the
     /// wall's own chrome keeps.
     idle_since: Instant,
+    /// Where the window stood when it was last seen, in desktop points.
+    ///
+    /// Read from the platform every frame and kept for the file: a window that
+    /// was moved by the viewer opens there next time. Not updated while the
+    /// window is full screen, where the rectangle is the screen's and would
+    /// take the window's own size and place away.
+    geometry: Option<egui::Rect>,
 }
 
 impl WallWindow {
     /// The page this window is showing, as last clamped to the group's pages.
     pub(super) fn page(&self) -> usize {
         self.page
+    }
+
+    /// What has to survive a restart: where it stood, whether it was full
+    /// screen, and the page the viewer chose - the wish, not the clamp, so a
+    /// page hidden by a layout change is still the page it goes back to.
+    fn state(&self) -> WindowState {
+        WindowState {
+            geometry: self.geometry.map(|rect| WindowRect {
+                x: rect.min.x,
+                y: rect.min.y,
+                width: rect.width(),
+                height: rect.height(),
+            }),
+            fullscreen: self.fullscreen,
+            ..Default::default()
+        }
+    }
+
+    fn restore(id: u64, page: usize, state: &WindowState) -> Self {
+        let mut window = Self::new(id, page);
+        window.geometry = state.geometry.map(|rect| {
+            egui::Rect::from_min_size(
+                egui::pos2(rect.x, rect.y),
+                egui::vec2(rect.width, rect.height),
+            )
+        });
+        window.fullscreen = state.fullscreen;
+        window
     }
 
     fn new(id: u64, page: usize) -> Self {
@@ -80,6 +124,7 @@ impl WallWindow {
             },
             title: String::new(),
             idle_since: Instant::now(),
+            geometry: None,
         }
     }
 }
@@ -207,6 +252,139 @@ impl XgViewApp {
         self.zoom_in();
     }
 
+    /// Opens the windows the last run left behind.
+    ///
+    /// Only the count, the pages and each window's own rectangle: which screen
+    /// a window belongs on is a question the platform answers, and this step
+    /// does not ask it yet. A wall that has never had a window opens none.
+    pub(super) fn restore_windows(&mut self) {
+        if !self.config.workspace {
+            return;
+        }
+        let path = self.windows_path();
+        let Some(file) = WindowsFile::load(&path) else {
+            self.windows_persisted = Some(WindowsFile::default());
+            return;
+        };
+        self.group_pages = file.group_pages.clone();
+        let pages = file.pages(self.config.active_index()).to_vec();
+        let total = self.scheduler.page_count();
+        for (index, state) in file.windows.iter().enumerate() {
+            let page = pages.get(index).copied().unwrap_or(0).min(total.saturating_sub(1));
+            let id = self.next_window_id;
+            self.next_window_id += 1;
+            self.windows.push(WallWindow::restore(id, page, state));
+        }
+        if !self.windows.is_empty() {
+            // Their pages are part of the plan from the first frame.
+            self.needs_sync = true;
+        }
+        self.windows_persisted = Some(file);
+    }
+
+    /// Where the window memory lives: beside the configuration.
+    fn windows_path(&self) -> std::path::PathBuf {
+        WindowsFile::beside(&self.config_path)
+    }
+
+    /// What the wall would write right now.
+    fn window_snapshot(&self) -> WindowsFile {
+        let mut file = WindowsFile::default();
+        file.set_windows(self.windows.iter().map(WallWindow::state).collect());
+        file.group_pages = self.group_pages.clone();
+        for (index, window) in self.windows.iter().enumerate() {
+            file.set_page(self.config.active_index(), index, window.wanted_page);
+        }
+        file.normalize();
+        file
+    }
+
+    /// Writes the window memory when it has changed and has been quiet for a
+    /// moment.
+    ///
+    /// The clock is the point: a window being dragged reports a new rectangle
+    /// every frame, and a write per frame would be a file churned in the
+    /// thousands while the viewer slides a window across the desk.
+    pub(super) fn persist_windows(&mut self) {
+        if !self.config.workspace {
+            return;
+        }
+        let snapshot = self.window_snapshot();
+        if Some(&snapshot) == self.windows_persisted.as_ref() {
+            self.windows_dirty_at = None;
+            return;
+        }
+        let since = *self.windows_dirty_at.get_or_insert_with(Instant::now);
+        if since.elapsed() < WINDOW_WRITE_COALESCE {
+            return;
+        }
+        self.write_windows(snapshot);
+    }
+
+    /// Writes the window memory now, for the moments a wait cannot be taken:
+    /// the wall is being closed, the group is changing, the mode is going off.
+    pub(super) fn flush_windows(&mut self) {
+        if !self.config.workspace {
+            return;
+        }
+        let snapshot = self.window_snapshot();
+        if Some(&snapshot) == self.windows_persisted.as_ref() {
+            self.windows_dirty_at = None;
+            return;
+        }
+        self.write_windows(snapshot);
+    }
+
+    fn write_windows(&mut self, snapshot: WindowsFile) {
+        let path = self.windows_path();
+        self.windows_dirty_at = None;
+        match snapshot.save(&path) {
+            Ok(()) => self.windows_persisted = Some(snapshot),
+            Err(err) => {
+                // Tried again on the next change or the next flush: the file is
+                // the only record of where the windows stood, and a failed
+                // write is not a save.
+                tracing::warn!(
+                    target: "xgview::workspace",
+                    path = %path.display(),
+                    %err,
+                    "cannot write the window memory"
+                );
+            }
+        }
+    }
+
+    /// Remembers the page each window is on, for the group being left.
+    pub(super) fn store_window_pages(&mut self) {
+        let group = self.config.active_index();
+        if self.group_pages.len() <= group {
+            self.group_pages.resize(group + 1, Vec::new());
+        }
+        self.group_pages[group] = self.windows.iter().map(|window| window.wanted_page).collect();
+    }
+
+    /// Puts every window back on the page it was left on in the active group.
+    ///
+    /// A page the group no longer has is clamped rather than written: switching
+    /// back must find the page the viewer chose.
+    pub(super) fn restore_window_pages(&mut self) {
+        let group = self.config.active_index();
+        let pages = self
+            .group_pages
+            .get(group)
+            .cloned()
+            .unwrap_or_default();
+        let total = self.scheduler.page_count();
+        for (index, window) in self.windows.iter_mut().enumerate() {
+            let page = pages.get(index).copied().unwrap_or(0);
+            window.wanted_page = page.min(monitor_core::config::MAX_PAGES - 1);
+            window.page = page.min(total.saturating_sub(1));
+        }
+        if !self.windows.is_empty() {
+            self.needs_sync = true;
+        }
+    }
+
     /// Draws every open window, one viewport each.
     pub(super) fn draw_windows(&mut self, ctx: &egui::Context) {
         if self.windows.is_empty() {
@@ -241,6 +419,23 @@ impl XgViewApp {
                 }) {
                     window.idle_since = Instant::now();
                 }
+                // Where the platform says the window is. Full screen answers
+                // with the screen, which is not the window's own size and place.
+                if !window.fullscreen {
+                    let (outer, inner) = child.input(|input| {
+                        (input.viewport().outer_rect, input.viewport().inner_rect)
+                    });
+                    if let (Some(outer), Some(inner)) = (outer, inner) {
+                        // The place comes from the window's outside, the size
+                        // from its inside: the builder hands both back, and
+                        // feeding an outer size into an inner one makes every
+                        // frame's window bigger than the last by its decorations.
+                        let rect = egui::Rect::from_min_size(outer.min, inner.size());
+                        if rect.width() >= MIN_SIZE.x && rect.height() >= MIN_SIZE.y {
+                            window.geometry = Some(rect);
+                        }
+                    }
+                }
                 let title = self.window_title(&window);
                 if title != window.title {
                     child.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
@@ -263,6 +458,12 @@ impl XgViewApp {
                         if self.layout_picker_target == Some(window.id) {
                             self.draw_layout_picker(ui.ctx());
                         }
+                        // The layout picker belongs to the screen it was
+                        // opened from: a viewer choosing a grid in a window
+                        // should see the grid they are choosing.
+                        if self.layout_picker_target == Some(window.id) {
+                            self.draw_layout_picker(ui.ctx());
+                        }
                         self.return_view(&mut window, borrowed);
                     });
             });
@@ -274,6 +475,14 @@ impl XgViewApp {
                 if self.layout_picker_target == Some(window.id) {
                     self.layout_picker.close();
                     self.layout_picker_target = None;
+                }
+                // The pages are remembered by position, so every group's row
+                // loses this seat: leaving it behind would move every window
+                // after this one onto its neighbour's page.
+                for row in &mut self.group_pages {
+                    if index < row.len() {
+                        row.remove(index);
+                    }
                 }
                 // The page it was the only one showing is decoded for nobody.
                 self.needs_sync = true;
@@ -318,6 +527,16 @@ impl XgViewApp {
             ))
             .with_min_inner_size(MIN_SIZE)
             .with_inner_size(DEFAULT_SIZE);
+        // Where it stood last time, if it has stood anywhere yet: a window the
+        // viewer put on the second screen belongs there again. The platform is
+        // left to pull it back into view if that screen is gone - it knows the
+        // screens, and this step does not ask it yet.
+        if let Some(geometry) = window.geometry {
+            builder = builder
+                .with_position(geometry.min)
+                .with_inner_size(geometry.size().max(MIN_SIZE));
+            return builder;
+        }
         // Centred on the wall and stepped, so a window never opens exactly on
         // top of it - that is a window the viewer cannot find.
         if let Some(main) = self.main_rect {

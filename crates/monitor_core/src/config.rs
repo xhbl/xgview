@@ -1654,7 +1654,7 @@ fn looks_like_a_configuration(value: &serde_json::Value) -> bool {
 /// temporary file from a run that died cannot hand its own mode on to the file
 /// that replaces it.
 #[cfg(unix)]
-fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
     use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
 
@@ -1673,7 +1673,7 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 }
 
 #[cfg(not(unix))]
-fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
+pub(crate) fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write as _;
 
     let mut file = std::fs::OpenOptions::new()
@@ -1691,7 +1691,7 @@ fn write_private(path: &Path, data: &[u8]) -> std::io::Result<()> {
 /// points at it: the two are separate writes, and a rename is only durable once
 /// the directory holding the name has been flushed too.
 #[cfg(unix)]
-fn sync_directory_of(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_directory_of(path: &Path) -> std::io::Result<()> {
     let dir = match path.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent,
         _ => Path::new("."),
@@ -1717,7 +1717,7 @@ fn sync_directory_of(path: &Path) -> std::io::Result<()> {
 /// rather than doing nothing quietly. The rename has already happened, so the
 /// file this flushes is the new one.
 #[cfg(not(unix))]
-fn sync_directory_of(path: &Path) -> std::io::Result<()> {
+pub(crate) fn sync_directory_of(path: &Path) -> std::io::Result<()> {
     let file = std::fs::OpenOptions::new().write(true).open(path)?;
     file.sync_all()
 }
