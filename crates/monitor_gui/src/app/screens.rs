@@ -140,6 +140,15 @@ pub(super) struct WallWindow {
     moved: bool,
     /// Whether the platform has been told it is full screen yet.
     fullscreen_sent: bool,
+    /// Where the window is made, while it is being carried to the display it
+    /// belongs on. `None` once it has arrived, and for a window that is made
+    /// where it belongs.
+    ///
+    /// See [`XgViewApp::place_on_arrival`] for why a window of another scaling
+    /// is not made where it is going.
+    born: Option<egui::Rect>,
+    /// Whether it is being kept out of sight while it is carried.
+    hidden: bool,
     /// Commands to hand this window on its next frame: a window cannot be moved
     /// from outside its own viewport.
     pending: Vec<egui::ViewportCommand>,
@@ -244,6 +253,54 @@ impl WallWindow {
         self.placed_at = Instant::now();
         self.drift_since = None;
         self.fullscreen_sent = false;
+        // It is made where it belongs: nothing to carry, nothing to hide.
+        self.born = None;
+        self.hidden = false;
+        self.pending_move = None;
+    }
+
+    /// Puts a window that does not exist yet where it belongs, and says how it
+    /// gets there.
+    ///
+    /// A window that belongs on a display of the same scaling as the one it
+    /// would be made on is simply made there. One that belongs on a display of
+    /// another scaling is not: Windows gives a window the scaling of the display
+    /// it is made on and keeps it, so a window made straight onto a 100% display
+    /// from a program running at 200% is a 200% window standing on a 100%
+    /// display - its picture laid out twice too large for a window half the
+    /// size, and its first frames not drawn at all, which is a window the task
+    /// bar lists and the desk does not show.
+    ///
+    /// What corrects that is the window moving from one display to another,
+    /// which is what a person saw happen when they dragged one there by hand.
+    /// So such a window is made beside the wall - hidden, on the display whose
+    /// scaling it can honour - and moved to its own display the way a window is
+    /// moved when its display turns up late.
+    fn place_on_arrival(
+        &mut self,
+        born: Option<egui::Rect>,
+        placement: Placement,
+        beside: Option<f32>,
+    ) {
+        if beside.map_or(true, |beside| (placement.scale - beside).abs() < 0.01) {
+            self.place(placement);
+            return;
+        }
+        self.geometry = Some(rect_to_egui(placement.rect));
+        self.screen = Some(placement.screen);
+        self.degraded = placement.degraded;
+        self.moved = false;
+        self.placed_at = Instant::now();
+        self.drift_since = None;
+        self.fullscreen_sent = false;
+        self.born = born;
+        self.hidden = true;
+        self.pending_move = Some(PendingMove {
+            rect: placement.rect,
+            scale: placement.scale,
+            positioned: false,
+            waited: 0,
+        });
     }
 
     /// Moves a window that is already up, for a display that turned up late.
@@ -257,6 +314,7 @@ impl WallWindow {
             rect: placement.rect,
             scale: placement.scale,
             positioned: false,
+            waited: 0,
         });
         if self.fullscreen {
             self.pending.push(egui::ViewportCommand::Fullscreen(true));
@@ -268,6 +326,9 @@ impl WallWindow {
         self.placed_at = Instant::now();
         self.drift_since = None;
         self.fullscreen_sent = self.fullscreen;
+        // It is already on screen: the move carries it, it is not made again.
+        self.born = None;
+        self.hidden = false;
     }
 
     fn new(id: u64, page: usize) -> Self {
@@ -296,6 +357,8 @@ impl WallWindow {
             degraded: false,
             moved: false,
             fullscreen_sent: false,
+            born: None,
+            hidden: false,
             pending: Vec::new(),
             pending_move: None,
             placed_at: Instant::now(),
@@ -313,7 +376,21 @@ struct PendingMove {
     scale: f32,
     /// Whether the position has been sent: the size goes on the frame after.
     positioned: bool,
+    /// How many frames it has waited for the platform to report the scaling of
+    /// the screen it has arrived on. The size cannot be given before that - it
+    /// would be converted with the scaling of the screen being left - but a
+    /// platform that never says must not leave the window unsized for ever.
+    waited: u32,
 }
+
+/// How long a move waits for the platform to report the scaling of the screen
+/// the window has arrived on, in frames.
+///
+/// The answer follows the move by a frame or two on the platforms that give one
+/// at all; a platform that does not is one whose screens do not scale
+/// differently in the first place. The count is only there so that a window is
+/// never left unsized and unseen by a platform that keeps quiet.
+const SCALE_WAIT_FRAMES: u32 = 120;
 
 fn rect_of(rect: egui::Rect) -> WindowRect {
     WindowRect {
@@ -393,7 +470,8 @@ impl XgViewApp {
             .collect();
         match workspace::place_new_window(&self.screens, self.main_rect.map(rect_of), &open) {
             Some(placement) => {
-                window.place(placement);
+                let beside = self.wall_scaling();
+                window.place_on_arrival(self.main_rect, placement, beside);
             }
             None => {
                 if let (Some(main), true) = (self.main_rect, self.caps.remembers_place()) {
@@ -411,6 +489,19 @@ impl XgViewApp {
         // window's page, and this one has just joined it.
         self.needs_sync = true;
         self.mark_dirty();
+    }
+
+    /// The scaling of the display the wall is standing on.
+    ///
+    /// A window made beside the wall is made at this scaling, which is what
+    /// decides whether it can be made where it belongs or has to be carried
+    /// there.
+    fn wall_scaling(&self) -> Option<f32> {
+        let index = self
+            .main_rect
+            .and_then(|rect| workspace::screen_at(rect_of(rect), &self.screens))
+            .or_else(|| self.screens.iter().position(|screen| screen.primary));
+        self.screens.get(index?).map(|screen| screen.scale)
     }
 
     /// Closes every window, for the switch that turns the whole mode off.
@@ -504,13 +595,17 @@ impl XgViewApp {
         self.group_pages = file.group_pages.clone();
         let pages = file.pages(self.config.active_index()).to_vec();
         let total = self.scheduler.page_count();
+        let beside = self.wall_scaling();
         for (index, state) in file.windows.iter().enumerate() {
             let page = pages.get(index).copied().unwrap_or(0).min(total.saturating_sub(1));
             let id = self.next_window_id;
             self.next_window_id += 1;
             let mut window = WallWindow::restore(id, page, state, self.caps.remembers_place());
             if let Some(placement) = file.place(index, &self.screens) {
-                window.place(placement);
+                // A start has no wall rectangle yet, so a window of another
+                // scaling is made wherever the platform puts it and carried
+                // from there - hidden, so a start still looks settled.
+                window.place_on_arrival(self.main_rect, placement, beside);
             }
             self.windows.push(window);
         }
@@ -769,24 +864,42 @@ impl XgViewApp {
                 // moved from another window's frame, so it is asked here, in
                 // the order the decisions were made.
                 if let Some(mut moving) = window.pending_move.take() {
-                    if moving.positioned {
-                        // The window is on the new screen now, and this frame's
-                        // scaling is that screen's: the size it should have is
-                        // the one the placement asked for, in those points.
-                        child.send_viewport_cmd(egui::ViewportCommand::InnerSize(
-                            egui::vec2(moving.rect.width, moving.rect.height).max(MIN_SIZE),
-                        ));
-                    } else {
+                    let now = child.pixels_per_point().max(0.1);
+                    if !moving.positioned {
                         // Still on the screen it is leaving, which is the
                         // scaling this frame speaks: the place is given in
                         // physical pixels, divided by that scaling.
-                        let now = child.pixels_per_point().max(0.1);
                         child.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
                             moving.rect.x * moving.scale / now,
                             moving.rect.y * moving.scale / now,
                         )));
                         moving.positioned = true;
                         window.pending_move = Some(moving);
+                    } else if (now - moving.scale).abs() > 0.01
+                        && moving.waited < SCALE_WAIT_FRAMES
+                    {
+                        // It has arrived, but the platform has not said yet
+                        // what a point is worth on the screen it arrived on:
+                        // this frame still speaks the scaling of the screen it
+                        // left, and a size given in those would come out twice
+                        // too large or too small. One frame more.
+                        moving.waited += 1;
+                        window.pending_move = Some(moving);
+                    } else {
+                        // The window is on the new screen now, and this frame's
+                        // scaling is that screen's: the size it should have is
+                        // the one the placement asked for, in those points.
+                        child.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                            egui::vec2(moving.rect.width, moving.rect.height).max(MIN_SIZE),
+                        ));
+                        // It is where it belongs and the size it belongs at: it
+                        // can be looked at. A window that was already on screen
+                        // is not hidden, and this says nothing to it.
+                        window.born = None;
+                        if window.hidden {
+                            window.hidden = false;
+                            child.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+                        }
                     }
                 }
                 for command in window.pending.drain(..) {
@@ -948,6 +1061,23 @@ impl XgViewApp {
             ))
             .with_min_inner_size(MIN_SIZE)
             .with_inner_size(DEFAULT_SIZE);
+        // A window on its way to a display of another scaling stays out of
+        // sight until it is there: it is the wrong size in the wrong place on
+        // the way, and nobody wants to watch that.
+        if window.hidden {
+            builder = builder.with_visible(false);
+        }
+        // Made beside the wall, on the display whose scaling it can honour.
+        if let Some(born) = window.born {
+            return builder
+                .with_position(born.min)
+                .with_inner_size(born.size().max(MIN_SIZE));
+        }
+        // A start has no wall rectangle to be made beside: the platform decides
+        // where it appears, and the move carries it from there.
+        if window.hidden {
+            return builder;
+        }
         // Where it stood last time, if it has stood anywhere yet: a window the
         // viewer put on the second screen belongs there again. The platform is
         // left to pull it back into view if that screen is gone - it knows the
