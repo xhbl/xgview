@@ -12,9 +12,15 @@ impl XgViewApp {
                 cells: vec![Some(index)],
             },
             _ => {
-                let layout = self.scheduler.layout();
-                let page = self.scheduler.page();
-                PageView { layout, first: page * layout.capacity(), cells: grid::page_cells(layout, page, total) }
+                // Where the page starts is the planner's answer, not page times
+                // capacity: a page can have a grid of its own.
+                let info = self.scheduler.page_info();
+                let layout = self.scheduler.layout_at(info.page);
+                PageView {
+                    layout,
+                    first: info.start,
+                    cells: grid::page_cells_at(layout, info.start, total),
+                }
             }
         }
     }
@@ -34,8 +40,13 @@ impl XgViewApp {
         if page >= self.scheduler.page_count() {
             return None;
         }
-        let layout = self.scheduler.layout();
-        Some(PageView { layout, first: page * layout.capacity(), cells: grid::page_cells(layout, page, total) })
+        let info = self.scheduler.info_at(page);
+        let layout = self.scheduler.layout_at(page);
+        Some(PageView {
+            layout,
+            first: info.start,
+            cells: grid::page_cells_at(layout, info.start, total),
+        })
     }
 
     /// Where the magnified viewport's picture is drawn this frame, if it has one.

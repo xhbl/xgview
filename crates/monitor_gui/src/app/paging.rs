@@ -124,12 +124,16 @@ impl XgViewApp {
         let previous = self.scheduler.page();
         let changed = if forward { self.scheduler.next_page() } else { self.scheduler.prev_page() };
         if changed {
-            let layout = self.scheduler.layout();
             let total = self.config.enabled_count();
+            // The page being left keeps its own grid: on the way out the planner
+            // already stands on the next page, so both the grid and the first
+            // channel of the outgoing page come from that page's own entry.
+            let layout = self.scheduler.layout_at(previous);
+            let info = self.scheduler.info_at(previous);
             let outgoing = PageView {
                 layout,
-                first: previous * layout.capacity(),
-                cells: grid::page_cells(layout, previous, total),
+                first: info.start,
+                cells: grid::page_cells_at(layout, info.start, total),
             };
             self.slide.start(if forward { 1.0 } else { -1.0 }, Some(outgoing));
             self.needs_sync = true;
@@ -155,12 +159,13 @@ impl XgViewApp {
 
         let sign = if dir == Direction::Left { -1.0 } else { 1.0 };
         let outgoing = if matches!(outcome, NavigateOutcome::PageTurned { .. }) {
-            let layout = self.scheduler.layout();
+            let layout = self.scheduler.layout_at(previous_page);
             let total = self.config.enabled_count();
+            let info = self.scheduler.info_at(previous_page);
             Some(PageView {
                 layout,
-                first: previous_page * layout.capacity(),
-                cells: grid::page_cells(layout, previous_page, total),
+                first: info.start,
+                cells: grid::page_cells_at(layout, info.start, total),
             })
         } else {
             None
