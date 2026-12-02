@@ -1563,6 +1563,29 @@ pub struct XgViewApp {
     /// see [`crate::nav`]. Empty until a window registers its controls, and the
     /// wall and the bars keep egui's own walk.
     nav: Nav,
+    /// The wall's other windows, each a viewport of its own on one page.
+    ///
+    /// Empty is every wall that has not asked for one, and the mode being off
+    /// keeps it empty.
+    windows: Vec<WallWindow>,
+    /// The identifier the next window gets. Monotonic and never reused: egui
+    /// keeps a viewport's geometry by its id.
+    next_window_id: u64,
+    /// Which window the remote is talking to: `None` is the wall's own.
+    ///
+    /// A pointer and the keyboard each land on the window the system has in
+    /// front. Media keys carry no window of their own - a Linux remote is read
+    /// from `/dev/input` - so the window that was last in front answers for
+    /// them.
+    active_view: Option<u64>,
+    /// The window being painted this frame, while one is.
+    ///
+    /// Magnifying and recording are the wall's own: a window paints the page,
+    /// not a picture of its own, and this is what tells the two apart.
+    window_view: Option<u64>,
+    /// The wall's own rectangle on the desktop, in points, when the platform
+    /// reports one. A new window is placed relative to it.
+    main_rect: Option<Rect>,
     /// The control a form handed the focus to at the end of the last frame, to
     /// be scrolled into view on this one: it had already been drawn when the
     /// focus reached it. See [`Nav::next_in_scope`].
@@ -1746,6 +1769,8 @@ use playback::Source;
 mod recording;
 use download::{DownloadChoice, DownloadState};
 mod pickers;
+mod screens;
+use screens::WallWindow;
 mod settings;
 mod streams;
 mod wall;
@@ -2162,6 +2187,11 @@ impl XgViewApp {
             // be revealed from outside a scroll area would leave the request
             // for the next one in the pass to consume.
             nav: Nav::new(&scopes),
+            windows: Vec::new(),
+            next_window_id: 0,
+            active_view: None,
+            window_view: None,
+            main_rect: None,
             reveal_next: None,
             swallow_confirm: 0,
             restore_focus: None,
@@ -2275,14 +2305,23 @@ impl XgViewApp {
 
     /// What every window on the wall is asking the planner for.
     ///
-    /// One entry today - the wall itself. The secondary windows join this list
-    /// beside the primary one, and the planner keeps every page they watch
-    /// decoded: a magnification parks its own page and must not park theirs.
+    /// The wall's own page first, then one page for each window open beside it.
+    /// The planner keeps every page in the list decoded, so a magnification on
+    /// the wall parks its own page and not a page another screen is showing.
+    /// Only the wall magnifies; a window asks for a page and nothing more.
     pub(super) fn view_demands(&self) -> Vec<ViewDemand> {
-        vec![ViewDemand {
+        let mut demands = vec![ViewDemand {
             page: self.scheduler.page(),
             single: self.scheduler.zoom(),
-        }]
+        }];
+        let pages = self.scheduler.page_count();
+        for window in &self.windows {
+            demands.push(ViewDemand {
+                page: window.page().min(pages.saturating_sub(1)),
+                single: None,
+            });
+        }
+        demands
     }
 
     fn mark_dirty(&mut self) {
@@ -3173,6 +3212,11 @@ impl XgViewApp {
         }
         self.draw_chrome(ctx);
         self.draw_wall(ctx);
+        // The wall's other windows paint into viewports of their own. Drawn
+        // after the wall so the wall has laid itself out - a new window is
+        // placed relative to it - and so a press on the wall is answered before
+        // another window can take the pointer.
+        self.draw_windows(ctx);
         self.end_frame(ctx, start, focus_before);
     }
 }
@@ -3213,6 +3257,18 @@ impl eframe::App for XgViewApp {
         // still whole.
         if ctx.input(|input| input.viewport().close_requested()) {
             self.download.cancel();
+        }
+        // Where the wall stands on the desktop, for the windows opened from it:
+        // a new window is placed beside it rather than on top of it.
+        self.main_rect = ctx.input(|input| input.viewport().inner_rect);
+        // Which window the remote is talking to. A pointer and the keyboard land
+        // on the window the system has in front by themselves; this is for the
+        // events that carry no window of their own. Focus on the wall answers
+        // for the wall, and focus on nothing at all - the viewer switched to
+        // another program - keeps the last answer, so a remote does not fall
+        // back to the wall the moment the pointer leaves.
+        if ctx.input(|input| input.viewport().focused.unwrap_or(false)) {
+            self.active_view = None;
         }
         #[cfg(any(windows, target_os = "macos"))]
         if self.media_souvlaki.is_none() {
@@ -6832,7 +6888,9 @@ mod tests {
         let branch = source.find("if let Some(forward) = forward").unwrap();
         let tail = &source[branch..branch + 600];
         assert!(tail.contains("consume_any(input, &CONFIRM_KEYS)"));
-        assert!(tail.contains("self.advance(forward, true)"));
+        // The turn itself goes to whichever window the remote is talking to;
+        // the mock-up's button is the wall's, so the wall answers here.
+        assert!(tail.contains("self.page_command(forward, true)"));
     }
 
     /// A window opened by a confirm key swallows the key for a few frames, so

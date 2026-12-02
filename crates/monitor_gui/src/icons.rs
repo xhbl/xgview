@@ -96,6 +96,9 @@ pub enum Icon {
     Live,
     /// Save the recording being watched: an arrow going down into a tray.
     Download,
+    /// Another window on the wall: a window's frame with a plus at its lower
+    /// right - something to open, drawn beside the page controls it opens from.
+    WindowPlus,
 }
 
 /// Side of the square an icon button occupies, in points.
@@ -495,6 +498,12 @@ pub fn paint_turned(painter: &Painter, rect: Rect, icon: Icon, stroke: Stroke, t
         Icon::Plus => {
             painter.add(line(&[at(0.5, 0.05), at(0.5, 0.95)]));
             painter.add(line(&[at(0.05, 0.5), at(0.95, 0.5)]));
+        }
+        Icon::WindowPlus => {
+            // A window's frame, open at the lower right where the plus sits.
+            painter.add(line(&[at(0.62, 0.08), at(0.08, 0.08), at(0.08, 0.92), at(0.62, 0.92)]));
+            painter.add(line(&[at(0.68, 0.62), at(0.96, 0.62)]));
+            painter.add(line(&[at(0.82, 0.48), at(0.82, 0.76)]));
         }
         Icon::Grid => {
             for (x, y) in [(0.04, 0.04), (0.54, 0.04), (0.04, 0.54), (0.54, 0.54)] {

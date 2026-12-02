@@ -983,7 +983,10 @@ impl XgViewApp {
                     ring,
                 );
             let response = grid::paint(ui, rect, &tile);
-            if interactive && !playing_back {
+            // A window shows pages; it does not edit them. The camera menu
+            // belongs to the wall - it changes the group, which every screen
+            // shares - so it is not offered from a window at all.
+            if interactive && !playing_back && self.window_view.is_none() {
                 if let Some(camera_index) = *index {
                     // Re-right-clicking the same tile while its menu is open
                     // would otherwise close it on the same frame: egui sees a

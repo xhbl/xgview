@@ -365,6 +365,23 @@ impl Scheduler {
         self.normalize();
     }
 
+    /// The page the viewer asked for, before it is clamped to the pages there
+    /// are.
+    ///
+    /// A window keeps this wish for its own page, so a page hidden by a layout
+    /// change is still the page it goes back to when the pages come back.
+    pub fn wanted_page(&self) -> usize {
+        self.wanted_page
+    }
+
+    /// Puts the wish back as it was, without asking the pages.
+    ///
+    /// Only for a caller that took the wish out for a frame and is putting it
+    /// back - [`Self::set_page`] stays the way a viewer names a page.
+    pub fn set_wanted_page(&mut self, page: usize) {
+        self.wanted_page = page.min(crate::config::MAX_PAGES - 1);
+    }
+
     pub fn page(&self) -> usize {
         self.page
     }
@@ -375,6 +392,13 @@ impl Scheduler {
 
     pub fn zoom(&self) -> Option<usize> {
         self.zoom
+    }
+
+    /// Sets the magnified channel outright, for a window that paints a page of
+    /// its own for a frame: the wall's magnification is put aside before and
+    /// put back after, never chosen here.
+    pub fn set_zoom(&mut self, zoom: Option<usize>) {
+        self.zoom = zoom.filter(|index| *index < self.channel_count);
     }
 
     pub fn channel_count(&self) -> usize {

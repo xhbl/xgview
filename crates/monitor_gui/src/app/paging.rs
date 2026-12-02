@@ -254,6 +254,13 @@ impl XgViewApp {
     }
 
     pub(super) fn zoom_in(&mut self) {
+        // The magnified picture and the recording on it are the wall's own: a
+        // window shows a page, and asking it to magnify is asking the other
+        // screen to change what it is decoding. It says so instead.
+        if self.window_view.is_some() {
+            self.flash(monitor_i18n::tr("window-zoom-hint"), ToastKind::Info);
+            return;
+        }
         if self.scheduler.zoom_in() {
             // The page is held for a while yet: see [`ZOOM_PARK_GRACE`].
             self.zoom_park_at = Some(Instant::now() + ZOOM_PARK_GRACE);

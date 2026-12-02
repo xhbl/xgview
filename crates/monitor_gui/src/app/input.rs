@@ -1169,11 +1169,14 @@ impl XgViewApp {
             // and paging the wall behind it would be a second answer to one
             // press.
             if !self.strip_has_focus(ctx) {
+                // Which window answers is the remote's question: media and
+                // keypad events carry no window of their own, so the one last
+                // in front takes them. See [`XgViewApp::page_command`].
                 if keys.page_prev {
-                    self.advance(false, on_page_button);
+                    self.page_command(false, on_page_button);
                 }
                 if keys.page_next {
-                    self.advance(true, on_page_button);
+                    self.page_command(true, on_page_button);
                 }
             }
             for (slot, pressed) in keys.layout.iter().enumerate() {
@@ -1303,19 +1306,29 @@ impl XgViewApp {
     /// what has the focus.
     fn keys_of_the_grid(&mut self, ctx: &egui::Context, keys: &Keys) {
         if keys.left {
-            self.navigate(Direction::Left);
+            self.navigate_command(Direction::Left);
         }
         if keys.right {
-            self.navigate(Direction::Right);
+            self.navigate_command(Direction::Right);
         }
-        if keys.down && self.navigate(Direction::Down) == NavigateOutcome::Blocked {
+        // A window has no bar above or below its page to step into: a blocked
+        // arrow there is the end of the walk, not an invitation to the wall's
+        // own bars.
+        let on_the_wall = self.active_view.is_none();
+        if keys.down
+            && self.navigate_command(Direction::Down) == NavigateOutcome::Blocked
+            && on_the_wall
+        {
             self.hand_off(ctx, Bar::Status);
         }
-        if keys.up && self.navigate(Direction::Up) == NavigateOutcome::Blocked {
+        if keys.up
+            && self.navigate_command(Direction::Up) == NavigateOutcome::Blocked
+            && on_the_wall
+        {
             self.hand_off(ctx, Bar::Toolbar);
         }
         if keys.enter {
-            self.zoom_in();
+            self.magnify_command();
         }
     }
 
@@ -1552,7 +1565,7 @@ impl XgViewApp {
                 // turns the page a *second* time. This branch owns the press:
                 // take both synonyms before anything is drawn.
                 ctx.input_mut(|input| consume_any(input, &CONFIRM_KEYS));
-                self.advance(forward, true);
+                self.page_command(forward, true);
             }
         }
     }

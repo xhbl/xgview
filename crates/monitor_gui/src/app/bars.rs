@@ -49,6 +49,8 @@ struct ToolbarMoreBackPaint {
 /// click has been applied.
 struct ToolbarPagingPaint {
     items: Vec<(Id, Rect)>,
+    /// The "new window" control, while the advanced layout mode is on.
+    window: Option<Response>,
     previous: Response,
     next: Response,
     previous_id: Id,
@@ -530,6 +532,61 @@ impl XgViewApp {
         self.toolbar_items = items;
     }
 
+    /// The four layout buttons every bar offers, and the responses to consume.
+    ///
+    /// Shared with a window's own bar: the same buttons, in the same order,
+    /// drawn the same way - a second window is another view of the wall, not a
+    /// second program. `live` is false while the wall is magnified, where no
+    /// layout is the one on screen.
+    pub(super) fn layout_buttons(
+        ui: &mut egui::Ui,
+        current: GridLayout,
+        live: bool,
+    ) -> Vec<(egui::Response, GridLayout)> {
+        let mut drawn = Vec::new();
+        for layout in GridLayout::STANDARD {
+            let selected = current == layout && live;
+            let response = ui.selectable_label(selected, layout.label());
+            drawn.push((response, layout));
+        }
+        drawn
+    }
+
+    /// The page stepper every bar offers: back, "page N of M", forward.
+    ///
+    /// Shared with a window's own bar, for the same reason as the layout
+    /// buttons. A step that has nowhere to go is drawn muted and left out of
+    /// the ring, so a remote does not stop on it.
+    pub(super) fn page_buttons(
+        ui: &mut egui::Ui,
+        page: usize,
+        pages: usize,
+        can_prev: bool,
+        can_next: bool,
+    ) -> (egui::Response, egui::Response) {
+        let previous = icons::button_sized(
+            ui,
+            Icon::Left,
+            false,
+            !can_prev,
+            &monitor_i18n::tr("toolbar-prev-page"),
+            30.0,
+        );
+        ui.label(monitor_i18n::tr_args(
+            "toolbar-page",
+            &[("page", (page + 1).into()), ("count", pages.into())],
+        ));
+        let next = icons::button_sized(
+            ui,
+            Icon::Right,
+            false,
+            !can_next,
+            &monitor_i18n::tr("toolbar-next-page"),
+            30.0,
+        );
+        (previous, next)
+    }
+
     /// Paint the landscape bar's name, separator and standard layout buttons.
     ///
     /// The first pass of [`Self::toolbar`]. `current` is handed to the next
@@ -544,9 +601,7 @@ impl XgViewApp {
         // Layout and page are the two things a viewer changes while
         // watching, so they stay on the bar whatever its width.
         let current = self.scheduler.layout();
-        for layout in GridLayout::STANDARD {
-            let selected = current == layout && !self.scheduler.is_zoomed();
-            let response = ui.selectable_label(selected, layout.label());
+        for (response, layout) in Self::layout_buttons(ui, current, !self.scheduler.is_zoomed()) {
             items.push((response.id, response.rect));
             layouts.push((response, layout));
         }
@@ -642,33 +697,31 @@ impl XgViewApp {
         let info = self.scheduler.page_info();
         let can_prev = self.can_advance(false);
         let can_next = self.can_advance(true);
-        let previous = icons::button_sized(
-            ui,
-            Icon::Left,
-            false,
-            !can_prev,
-            &monitor_i18n::tr("toolbar-prev-page"),
-            30.0,
-        );
+        let (previous, next) =
+            Self::page_buttons(ui, info.page, info.page_count, can_prev, can_next);
         let previous_id = previous.id;
         if can_prev {
             items.push((previous.id, previous.rect));
         }
-        ui.label(monitor_i18n::tr_args("toolbar-page", &[("page", (info.page + 1).into()), ("count", info.page_count.into())]));
-        let next = icons::button_sized(
-            ui,
-            Icon::Right,
-            false,
-            !can_next,
-            &monitor_i18n::tr("toolbar-next-page"),
-            30.0,
-        );
         let next_id = next.id;
         if can_next {
             items.push((next.id, next.rect));
         }
+        // The advanced layout mode's one entry: another window, showing a page
+        // of its own. One button and one meaning - a second window is a place
+        // to look, not a state to switch.
+        let window = self.config.workspace.then(|| {
+            let blocked = self.blocker_text();
+            let tip = blocked.clone().unwrap_or_else(|| monitor_i18n::tr("window-new-tip"));
+            let response = icons::button_sized(ui, Icon::WindowPlus, false, blocked.is_some(), &tip, 30.0);
+            if blocked.is_none() {
+                items.push((response.id, response.rect));
+            }
+            response
+        });
         ToolbarPagingPaint {
             items,
+            window,
             previous,
             next,
             previous_id,
@@ -683,6 +736,7 @@ impl XgViewApp {
     fn apply_toolbar_c(&mut self, items: &mut Vec<(Id, Rect)>, paint: ToolbarPagingPaint) {
         let ToolbarPagingPaint {
             items: drawn,
+            window,
             previous,
             next,
             previous_id,
@@ -691,6 +745,12 @@ impl XgViewApp {
             can_next,
         } = paint;
         items.extend(drawn);
+        if let Some(window) = window {
+            self.name(&window, "toolbar-new-window");
+            if window.clicked() {
+                self.open_window();
+            }
+        }
         self.page_prev_id = Some(previous_id);
         if can_prev {
             self.name(&previous, "toolbar-prev-page");
