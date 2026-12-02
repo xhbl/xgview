@@ -315,6 +315,13 @@ impl XgViewApp {
     }
 
     pub(super) fn zoom_to(&mut self, index: usize) {
+        // The same answer the magnify key gets in a window: the picture belongs
+        // to the wall, and a double press here would stop whatever the wall is
+        // playing to magnify a channel this screen is only showing.
+        if self.window_view.is_some() {
+            self.flash(monitor_i18n::tr("window-zoom-hint"), ToastKind::Info);
+            return;
+        }
         // A double press toggles, the way Enter does: the magnified viewport
         // goes back to the grid, and any other one is magnified in its place.
         if self.scheduler.zoom() == Some(index) {

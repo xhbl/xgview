@@ -48,6 +48,10 @@ pub(super) struct WallWindow {
     /// What the title bar last said, so the command is only sent when it
     /// changes.
     title: String,
+    /// When this window last saw a press or a key. The bar is drawn over the
+    /// picture, and goes away when nobody is using it - the same idle the
+    /// wall's own chrome keeps.
+    idle_since: Instant,
 }
 
 impl WallWindow {
@@ -68,6 +72,7 @@ impl WallWindow {
             // it to step into - Back is the way out, as on the wall's bar.
             nav: Nav::new(&[("toolbar", ScopeDef::new(Axis::Row))]),
             title: String::new(),
+            idle_since: Instant::now(),
         }
     }
 }
@@ -223,6 +228,11 @@ impl XgViewApp {
                 }
                 if child.input(|input| input.viewport().focused.unwrap_or(false)) {
                     self.active_view = Some(window.id);
+                }
+                if child.input(|input| {
+                    input.pointer.any_down() || input.pointer.is_moving() || !input.keys_down.is_empty()
+                }) {
+                    window.idle_since = Instant::now();
                 }
                 let title = self.window_title(&window);
                 if title != window.title {
@@ -390,6 +400,12 @@ impl XgViewApp {
     /// The window's own bar: the same layout buttons and page stepper the
     /// wall's bar draws, plus the one control that belongs to this screen.
     fn window_bar(&mut self, ui: &mut egui::Ui, window: &mut WallWindow) {
+        // A bar over a picture is a tool, not part of the wall: it is drawn
+        // while the window is being used and taken away when it is not, the way
+        // the wall's own bars behave.
+        if window.idle_since.elapsed().as_secs_f32() > self.config.chrome_idle_secs {
+            return;
+        }
         let area = ui.max_rect();
         egui::Area::new(egui::Id::new(("xgview-window-bar", window.id)))
             .fixed_pos(area.min)
