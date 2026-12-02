@@ -265,7 +265,15 @@ impl XgViewApp {
     /// it stays in sight the whole time - which is how arrows spent in the save
     /// panel lit a box on the recording behind it.
     pub(super) fn ring_shown(&self) -> bool {
-        Self::ring_visible(self.ring_seen, self.modal_is_up(), Instant::now())
+        // The ring is the remote's cursor, and there is one cursor for the
+        // viewer, on whichever surface is in front. All the windows paint the
+        // same wall and read the same clock, so without this a key spent in one
+        // window lit a focus box on every other window too - boxes nobody in
+        // that window could move. `window_view` is the surface being painted
+        // now, `active_view` the one the viewer is on; they meet only on the
+        // one that should show it.
+        self.window_view == self.active_view
+            && Self::ring_visible(self.ring_seen, self.modal_is_up(), Instant::now())
     }
 
     /// [`Self::ring_shown`], with the window and the clock given: the rule we
@@ -339,7 +347,11 @@ impl XgViewApp {
     /// one. On Android there is no window mode - `fullscreen == false` is the
     /// viewer pinning their own bars through `android_pin_bars` - so it never
     /// hides there, however the windowed switch was left from a desktop config.
-    fn mode_may_hide(fullscreen: bool, clean_fullscreen: bool, clean_windowed: bool) -> bool {
+    pub(super) fn mode_may_hide(
+        fullscreen: bool,
+        clean_fullscreen: bool,
+        clean_windowed: bool,
+    ) -> bool {
         if fullscreen {
             clean_fullscreen
         } else {

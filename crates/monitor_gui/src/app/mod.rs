@@ -1016,6 +1016,21 @@ fn layout_hint(layout: GridLayout) -> &'static str {
     }
 }
 
+/// The navigation scopes shared by the wall and each of its windows.
+///
+/// The picture is not a scope: the wall walks its tiles through the scheduler,
+/// and a window keeps its page through the same one. The two rows around it are
+/// scopes, so the arrow keys walk their controls in draw order the same way on
+/// every screen. A window has its own `Nav` with just these three; the wall
+/// starts with them and adds the scopes of its panels and dialogs on top.
+pub(super) fn wall_scopes() -> Vec<(&'static str, ScopeDef)> {
+    vec![
+        ("wall", ScopeDef::new(Axis::Row)),
+        ("toolbar", ScopeDef::new(Axis::Row)),
+        ("status", ScopeDef::new(Axis::Row)),
+    ]
+}
+
 /// The navigation scopes of the layout picker's three rows, top to bottom.
 ///
 /// The picker lays its nine thumbnails out three to a row; each row is a scope
@@ -1372,6 +1387,12 @@ pub struct XgViewApp {
     /// has to be sent: it goes a frame after the restore that precedes it. See
     /// [`crate::instance`].
     come_forward: bool,
+    /// A panel key pressed in a secondary window opened a panel on the wall,
+    /// which the viewer now has to see: ask this window to come forward on the
+    /// next frame. The key arrives in the other viewport's context, which can
+    /// only bring itself forward, so the request crosses here as a flag and is
+    /// spent from the wall's own context. See `panel_keys`.
+    activate_wall_pending: bool,
     /// Whether the top and bottom bars are on screen right now.
     chrome: Chrome,
     /// The controls of the top bar with the rectangle each was drawn in, left to
@@ -2041,12 +2062,12 @@ impl XgViewApp {
         let software_renderer = render_state.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
         let video = VideoRenderer::new(render_state);
 
-        let mut scopes: Vec<(&'static str, ScopeDef)> = vec![
+        let mut scopes: Vec<(&'static str, ScopeDef)> = wall_scopes();
+        scopes.extend([
             ("dialog-tabs", ScopeDef::new(Axis::Row).exit(Dir::Down, Exit::Scope("dialog-body"))),
             ("dialog-body", ScopeDef::new(Axis::Column).scrolling().exit(Dir::Up, Exit::Scope("dialog-tabs"))),
             ("settings-tabs", ScopeDef::new(Axis::Row).exit(Dir::Down, Exit::Scope("settings-body"))),
             ("settings-body", ScopeDef::new(Axis::Column).scrolling().exit(Dir::Up, Exit::Scope("settings-tabs"))),
-            ("toolbar", ScopeDef::new(Axis::Row)),
             // The custom-grid editor is one page: baseline rows, baseline
             // columns, a preview grid with one scope per baseline row, then
             // the confirm row. Left/Right walk the cells of a row; Up/Down
@@ -2064,7 +2085,6 @@ impl XgViewApp {
             ("layout-editor-grid-row-5", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-editor-grid-row-4")).exit(Dir::Down, Exit::ScopeAt("layout-editor-grid-row-6"))),
             ("layout-editor-grid-row-6", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-editor-grid-row-5")).exit(Dir::Down, Exit::Scope("layout-editor-actions"))),
             ("layout-editor-actions", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-editor-grid-row-6"))),
-            ("status", ScopeDef::new(Axis::Row)),
             ("edit-body", ScopeDef::new(Axis::Column)),
             ("confirm-body", ScopeDef::new(Axis::Column)),
             ("passphrase-body", ScopeDef::new(Axis::Column)),
@@ -2079,7 +2099,7 @@ impl XgViewApp {
             // The save panel: chosen lengths and the one button under them. Its
             // scopes are declared with the panel that walks them; see
             // `download::scopes`.
-        ];
+        ]);
         // The layout picker's rows: declared beside the picker, because a
         // window opens the same picker and walks it with the same scopes.
         scopes.extend(pickers::layout_picker_scopes());
@@ -2167,6 +2187,7 @@ impl XgViewApp {
             windowed_size_pending: fullscreen && crate::FULLSCREEN_ON_THE_BUILDER,
             on_top: OnTop::default(),
             come_forward: false,
+            activate_wall_pending: false,
             chrome: Chrome {
                 visible: true,
                 last_input: Instant::now(),
@@ -4188,6 +4209,14 @@ impl XgViewApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
             self.come_forward = true;
         } else if std::mem::take(&mut self.come_forward) {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        // F1 or F2 pressed in a secondary window opened one of this window's
+        // panels: bring the wall forward so the panel is actually on screen.
+        // `Focus` goes through this context, so it raises the wall, not the
+        // window the key came from. Spent here, a frame after the key, because
+        // a viewport can only be raised from its own update.
+        if std::mem::take(&mut self.activate_wall_pending) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
         }
 

@@ -76,8 +76,8 @@ struct OrientationPaint {
 }
 
 /// The landscape status bar's author link, as painted.
-struct StatusBarPaint {
-    link: Response,
+pub(super) struct StatusBarPaint {
+    pub(super) link: Response,
 }
 
 impl XgViewApp {
@@ -666,9 +666,22 @@ impl XgViewApp {
         items.extend(drawn);
         self.name(&more, "toolbar-layout-more");
         if more.clicked() {
-            if self.layout_picker.is_open() {
+            // The picker belongs to one bar at a time. A window's button hands
+            // it over by closing it and opening it on itself (see
+            // `window_toolbar`); the wall's button has to do the same in
+            // reverse. Without the target check a press here only shut a
+            // window's picker and left this bar with none - the two buttons
+            // disagreed about what a click means. Closing also clears the
+            // owner: `draw_windows` reads it to decide which bar paints the
+            // picker, and a stale one keeps it off both.
+            if self.layout_picker.is_open() && self.layout_picker_target.is_none() {
+                // It is this bar's own picker: the button toggles it shut.
                 self.layout_picker.close();
             } else {
+                // Either none was up, or a window owned it. `open` replaces
+                // the payload, so this takes the picker over from that window
+                // and the cleared target gives it back to this bar to paint.
+                self.layout_picker_target = None;
                 self.layout_picker.open(());
                 self.layout_picker_tab = None;
             }
@@ -894,7 +907,7 @@ impl XgViewApp {
     /// navigation layer, no name is written and the author's click is left
     /// for the wall's wrapper to consume. The overlay can therefore call
     /// this `&self` body to repaint the bar over a magnified picture.
-    fn paint_status_bar(&self, ui: &mut egui::Ui) -> StatusBarPaint {
+    pub(super) fn paint_status_bar(&self, ui: &mut egui::Ui) -> StatusBarPaint {
         Self::scale_bar(ui);
         let link = ui.horizontal(|ui| {
             // The left half of the row comes and goes - the zoom label, and the

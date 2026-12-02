@@ -403,6 +403,19 @@ impl Nav {
         self.prev.get(&id).map(|slot| slot.scope)
     }
 
+    /// The control a scope is entered at on the last drawn frame, if any.
+    ///
+    /// A direction that walks off the picture into a bar needs somewhere to
+    /// land, and the bar's first control is it - or the one `set_entry` named.
+    /// The wall finds its bars through the ids their wrappers kept; a window,
+    /// which has no such wrapper list, enters its row through this.
+    pub fn first_in_scope(&self, scope: &'static str) -> Option<Id> {
+        if let Some(&entry) = self.entries.get(scope) {
+            return Some(entry);
+        }
+        self.prev_scopes.get(scope).and_then(|members| members.first().copied())
+    }
+
     /// Records a sideways press on the value control that has the focus.
     ///
     /// A value control is adjusted with Left and Right, which the arrow walk
@@ -608,6 +621,42 @@ mod tests {
         }
         nav.close();
         nav.finish(&ctx);
+    }
+
+    #[test]
+    fn a_scope_can_be_entered_at_its_first_control() {
+        let (first, second) = (Id::new("first"), Id::new("second"));
+        let mut nav = nav();
+        frame(&mut nav, &[first, second], &[]);
+        assert_eq!(nav.first_in_scope("tabs"), Some(first), "the first control drawn");
+
+        // `set_entry` names where a scope is entered, overriding its first.
+        nav.set_entry("tabs", second);
+        assert_eq!(nav.first_in_scope("tabs"), Some(second));
+        assert_eq!(nav.first_in_scope("body"), None, "a scope that drew nothing");
+    }
+
+    #[test]
+    fn controls_are_invisible_to_the_ring_until_the_frame_is_finished() {
+        // This is the bug a second viewport is prone to: the controls get
+        // pushed into `cur`, but if the frame ends without `finish` the walk
+        // reads `prev` for ever and sees nothing - a focus on the bar is then
+        // read back as "the page has it", and the arrows go to the grid.
+        let (first, second) = (Id::new("first"), Id::new("second"));
+        let ctx = Context::default();
+        let mut nav = nav();
+        nav.begin();
+        nav.open("tabs");
+        nav.push(first, Kind::Plain);
+        nav.push(second, Kind::Plain);
+        nav.close();
+        assert!(!nav.owns(first), "unfinished controls are not yet in the ring");
+        assert_eq!(nav.first_in_scope("tabs"), None);
+
+        nav.finish(&ctx);
+        assert!(nav.owns(first), "finish publishes them for the next frame");
+        assert_eq!(nav.first_in_scope("tabs"), Some(first));
+        assert_eq!(nav.step(first, Dir::Right), Some(second));
     }
 
     #[test]

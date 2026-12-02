@@ -287,6 +287,14 @@ pub struct WindowsFile {
     /// their first page.
     #[serde(default)]
     pub group_pages: Vec<Vec<usize>>,
+    /// The window each page was last opened in, per group: `page_windows[group]`
+    /// is a list of `(page, state)`. A side window belongs to one page, so a
+    /// page that has had a window remembers where that window stood - including
+    /// the display - and opening it again brings the whole window back. Closing
+    /// a window does not forget the page: the snapshot carries these rows
+    /// forward until the viewer clears the memory.
+    #[serde(default)]
+    pub page_windows: Vec<Vec<(usize, WindowState)>>,
 }
 
 fn default_version() -> u32 {
@@ -304,6 +312,29 @@ impl WindowsFile {
         self.windows = windows;
         for row in &mut self.group_pages {
             row.truncate(self.windows.len());
+        }
+    }
+
+    /// The window state remembered for `page` in `group`, if one was ever
+    /// opened there. A page that has never had a window has no entry.
+    pub fn page_window(&self, group: usize, page: usize) -> Option<&WindowState> {
+        self.page_windows
+            .get(group)?
+            .iter()
+            .find(|(candidate, _)| *candidate == page)
+            .map(|(_, state)| state)
+    }
+
+    /// Records the window that stood on `page` in `group`, for the next time
+    /// that page is opened in its own window.
+    pub fn set_page_window(&mut self, group: usize, page: usize, state: WindowState) {
+        if self.page_windows.len() <= group {
+            self.page_windows.resize(group + 1, Vec::new());
+        }
+        let row = &mut self.page_windows[group];
+        match row.iter_mut().find(|(candidate, _)| *candidate == page) {
+            Some((_, slot)) => *slot = state,
+            None => row.push((page, state)),
         }
     }
 
@@ -362,6 +393,31 @@ impl WindowsFile {
         if self.group_pages.len() > MAX_PAGES {
             self.group_pages.truncate(MAX_PAGES);
         }
+        // Page memories are validated the same way as the standing windows:
+        // they are the same kind of state, only kept after a window closes.
+        for row in &mut self.page_windows {
+            for (page, state) in row.iter_mut() {
+                *page = (*page).min(MAX_PAGES - 1);
+                if state.geometry.is_some_and(|geometry| !geometry.is_sane()) {
+                    state.geometry = None;
+                }
+                if state.monitor_rect.is_some_and(|rect| {
+                    !rect.iter().all(|value| value.is_finite()) || rect[2] < 1.0 || rect[3] < 1.0
+                }) {
+                    state.monitor_rect = None;
+                }
+                if state.fraction.is_some_and(|fraction| {
+                    !fraction.iter().all(|value| value.is_finite() && (0.0..=1.0).contains(value))
+                        || fraction[2] <= 0.0
+                        || fraction[3] <= 0.0
+                }) {
+                    state.fraction = None;
+                }
+            }
+        }
+        if self.page_windows.len() > MAX_PAGES {
+            self.page_windows.truncate(MAX_PAGES);
+        }
     }
 
     /// Whether there is anything to remember at all.
@@ -369,7 +425,9 @@ impl WindowsFile {
     /// A wall that never opened a window has no rows and no pages, and its file
     /// is not written: the switch being off has to leave the disk as it was.
     pub fn is_empty(&self) -> bool {
-        self.windows.is_empty() && self.group_pages.iter().all(Vec::is_empty)
+        self.windows.is_empty()
+            && self.group_pages.iter().all(Vec::is_empty)
+            && self.page_windows.iter().all(Vec::is_empty)
     }
 
     /// Where the window saved as `index` belongs, on the screens there are now.
@@ -636,11 +694,18 @@ fn fit(rect: WindowRect, screen: &Screen) -> WindowRect {
 
 /// Where a window that has just been opened belongs.
 ///
-/// `main` is the wall's own rectangle, and `open` the windows already up. With
-/// one screen the wall shares it: the new window takes the right half of what
-/// the wall covers, so two pages are in view at once and nothing is resized or
-/// moved behind the viewer's back. With more than one, the emptiest screen
-/// takes it.
+/// `main` is the wall's own rectangle, and `open` the windows already up. The
+/// new window stays beside the wall, on the same screen: opening a page is not
+/// a request to send it to another display, and a window that appears on a
+/// distant one is a window the viewer cannot see. Only a page remembered from
+/// an earlier visit can send a window elsewhere - that is done by
+/// [`place_window`], not here.
+///
+/// The window keeps the size it always starts at and is merely stepped aside
+/// from the ones already there. It is not squeezed into the space beside the
+/// wall: a window whose half-width the wall happens to occupy would open
+/// narrower than every other window, and that is not what opening a page asks
+/// for.
 pub fn place_new_window(
     screens: &[Screen],
     main: Option<WindowRect>,
@@ -648,69 +713,23 @@ pub fn place_new_window(
 ) -> Option<Placement> {
     // No screens at all is a platform that places windows itself.
     screens.first()?;
-    if screens.len() == 1 {
-        let screen = &screens[0];
-        let work = screen.work_in_points();
-        if let Some(main) = main {
-            let half = main.width / 2.0;
-            if half >= MIN_WINDOW.0 {
-                let rect = WindowRect {
-                    x: main.x + half,
-                    y: main.y,
-                    width: half,
-                    height: main.height,
-                };
-                let scale = screen.points_per_physical();
-        return Some(Placement { rect: fit(rect, screen), screen: 0, scale, degraded: false });
-            }
-        }
-        let scale = screen.points_per_physical();
-        return Some(Placement { rect: cascade(&work, open.len()), screen: 0, scale, degraded: false });
-    }
-    // The screen with the least on it. The wall counts as one window on the
-    // screen it mostly covers, so the first new window does not join it.
-    let mut load = vec![0usize; screens.len()];
-    match main {
-        Some(rect) => {
-            if let Some(index) = screen_at(rect, screens) {
-                load[index] += 1;
-            }
-        }
-        // Before the wall has drawn its first frame nobody knows which screen
-        // it is on, and the system's answer is the one it was put on: the
-        // primary display. Counting it keeps the first window off that screen.
-        None => {
-            if let Some(index) = screens.iter().position(|screen| screen.primary) {
-                load[index] += 1;
-            }
-        }
-    }
-    for rect in open {
-        if let Some(index) = screen_at(*rect, screens) {
-            load[index] += 1;
-        }
-    }
-    let index = load
-        .iter()
-        .enumerate()
-        .min_by_key(|(position, count)| (**count, *position))
-        .map(|(position, _)| position)
+    // The wall's own screen. Before it has drawn a frame its rectangle is not
+    // known, and the system will have put it on the primary display: that is
+    // the one to stay on until there is a better answer.
+    let index = main
+        .and_then(|rect| screen_at(rect, screens))
+        .or_else(|| screens.iter().position(|screen| screen.primary))
         .unwrap_or(0);
     let screen = &screens[index];
-    let work = screen.work_in_points();
-    let base = WindowRect {
-        x: work.x + (work.width - DEFAULT_WINDOW.0) / 2.0,
-        y: work.y + (work.height - DEFAULT_WINDOW.1) / 2.0,
-        width: DEFAULT_WINDOW.0,
-        height: DEFAULT_WINDOW.1,
-    };
+    // Everything already on this screen - the wall included - so that a new
+    // window does not open exactly on top of it.
     let taken = open
         .iter()
         .chain(main.iter())
         .filter(|rect| screen.overlap(**rect) > 0.0)
         .count();
     Some(Placement {
-        rect: fit(cascade_from(base, taken), screen),
+        rect: fit(cascade(&screen.work_in_points(), taken), screen),
         screen: index,
         scale: screen.points_per_physical(),
         degraded: false,
@@ -798,6 +817,36 @@ mod tests {
         assert_eq!(read.pages(0), &[1, 2]);
         assert_eq!(read.pages(1), &[0, 3], "a row is as long as the window list");
         assert_eq!(read.pages(2), &[] as &[usize]);
+    }
+
+    /// A page's window is remembered after the window itself is gone, and the
+    /// memory survives a save and a load. Opening that page again can then put
+    /// the whole window back where it stood.
+    #[test]
+    fn a_pages_window_is_remembered_after_it_closes() {
+        let dir = temp_dir("page-window");
+        let path = dir.join(WINDOWS_FILE_NAME);
+        let mut file = WindowsFile::default();
+        let state = WindowState {
+            geometry: Some(WindowRect { x: 2400.0, y: 100.0, width: 800.0, height: 500.0 }),
+            monitor_edid: Some("right".into()),
+            monitor: Some("\\\\.\\DISPLAY2".into()),
+            monitor_rect: Some([1920.0, 0.0, 1920.0, 1040.0]),
+            fraction: Some([0.25, 0.1, 800.0 / 1920.0, 500.0 / 1040.0]),
+            fullscreen: false,
+        };
+        file.set_page_window(0, 3, state.clone());
+        assert_eq!(file.page_window(0, 3), Some(&state));
+        assert!(file.page_window(0, 2).is_none());
+        assert!(file.page_window(1, 3).is_none());
+        assert!(!file.is_empty(), "a remembered page is something to write");
+
+        file.save(&path).unwrap();
+        let read = WindowsFile::load(&path).unwrap();
+        let screens = two_screens();
+        let placed = place_window(read.page_window(0, 3).unwrap(), &screens).unwrap();
+        assert_eq!(placed.screen, 1, "and it goes back to the display it was on");
+        assert!(!placed.degraded);
     }
 
     #[test]
@@ -1033,40 +1082,43 @@ mod tests {
         assert_eq!(place_window(&WindowState::default(), &[]), None, "no screen, no place");
     }
 
-    /// One screen: the wall keeps what it covers and the new window takes the
-    /// right half of it, so two pages are in view without anything being moved.
+    /// One screen: the new window opens at the size every window starts at,
+    /// not squeezed into the space beside the wall, and the next one steps
+    /// aside so the two are not exactly on top of each other.
     #[test]
-    fn a_new_window_shares_a_single_screen_with_the_wall() {
+    fn a_new_window_keeps_its_starting_size() {
         let screens = vec![Screen { primary: true, ..screen(0.0, 0.0, 1920.0, 1040.0, 1.0, "a") }];
         let main = Some(WindowRect { x: 0.0, y: 0.0, width: 1920.0, height: 1040.0 });
         let placed = place_new_window(&screens, main, &[]).unwrap();
-        assert_eq!(placed.rect.x, 960.0);
-        assert_eq!(placed.rect.width, 960.0);
-        assert_eq!(placed.rect.height, 1040.0);
+        assert_eq!(placed.rect.width, DEFAULT_WINDOW.0);
+        assert_eq!(placed.rect.height, DEFAULT_WINDOW.1);
 
-        // A wall too narrow to share gets a cascade instead of a window
-        // squeezed below what its bar needs.
-        let narrow = Some(WindowRect { x: 0.0, y: 0.0, width: 700.0, height: 600.0 });
-        let placed = place_new_window(&screens, narrow, &[]).unwrap();
-        assert!(placed.rect.width >= MIN_WINDOW.0);
+        // The shape does not depend on how much of the screen the wall covers:
+        // even a wall that fills it leaves the window its own size.
+        let full = Some(WindowRect { x: 0.0, y: 0.0, width: 1920.0, height: 1040.0 });
+        let beside_a_full_wall = place_new_window(&screens, full, &[]).unwrap();
+        assert_eq!(beside_a_full_wall.rect, placed.rect);
     }
 
-    /// Several screens: the new window goes where there is nothing yet, before
-    /// it doubles up on a screen that already has one.
+    /// Several screens: a new window stays beside the wall, on the wall's own
+    /// screen, rather than being sent to a display nobody asked for.
     #[test]
-    fn a_new_window_takes_the_emptiest_screen() {
+    fn a_new_window_stays_on_the_walls_screen() {
         let screens = two_screens();
         let main = WindowRect { x: 0.0, y: 0.0, width: 1920.0, height: 1040.0 };
         let first = place_new_window(&screens, Some(main), &[]).unwrap();
-        assert_eq!(first.screen, 1, "the wall is on the first screen");
+        assert_eq!(first.screen, 0, "the wall is on the first screen");
         let second = place_new_window(&screens, Some(main), &[first.rect]).unwrap();
-        assert_eq!(second.screen, 0, "the second screen is taken, so back to the first");
-        assert_ne!(second.rect, main, "and not on top of the wall");
+        assert_eq!(second.screen, 0, "so is the next window");
+
+        // A wall on the other screen keeps its windows there too.
+        let moved = WindowRect { x: 1920.0, y: 0.0, width: 1920.0, height: 1040.0 };
+        let on_other = place_new_window(&screens, Some(moved), &[]).unwrap();
+        assert_eq!(on_other.screen, 1);
 
         // Before the wall has drawn a frame its rectangle is not known, and the
-        // system will have put it on the primary display: the first window
-        // still goes to the other one.
+        // system will have put it on the primary display: stay there.
         let blind = place_new_window(&screens, None, &[]).unwrap();
-        assert_eq!(blind.screen, 1);
+        assert_eq!(blind.screen, 0);
     }
 }

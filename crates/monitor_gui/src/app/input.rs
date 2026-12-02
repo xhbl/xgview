@@ -926,7 +926,7 @@ impl XgViewApp {
     /// so that the widget does not also read them; a field keeps the letters.
     /// Nothing of the application is read - the queue and those three answers
     /// are the whole of the input.
-    fn parse_keys(
+    pub(super) fn parse_keys(
         ctx: &egui::Context,
         grid_owns: bool,
         nav_owns: bool,
@@ -1059,6 +1059,54 @@ impl XgViewApp {
         })
     }
 
+    /// Whether a dialog or a picker owns the keyboard, so a panel key is spent
+    /// doing nothing rather than stacking a second window over it. Shared with
+    /// a secondary window: F1 and F2 work wherever the viewer's focus is, but
+    /// the panels they open are the wall's, drawn on the main window.
+    pub(super) fn dialog_open_for_panels(&self) -> bool {
+        self.discovery.open
+            || self.layout_editor.is_open()
+            || self.camera_edit.is_open()
+            || self.remove_confirm.is_open()
+            || self.system_confirm.is_open()
+            || self.passphrase.is_open()
+            // The file window is a modal like the rest: a panel key pressed
+            // under it would open something behind a window the viewer cannot
+            // see past.
+            || self.file_job.is_some()
+    }
+
+    /// The two panel keys, F1 for settings and F2 for adding devices.
+    ///
+    /// These belong to the application, not to the wall or to any one window:
+    /// a viewer whose focus is in a secondary window still expects F1 to reach
+    /// the settings, which are drawn on the main window. The guard is the same
+    /// here as on the wall - a dialog or a picker owns the keys while it is up -
+    /// so the two routes cannot disagree about when a panel may open.
+    ///
+    /// Returns whether a panel was opened (as opposed to closed or left alone).
+    /// A secondary window uses that to bring the wall forward: the panel is
+    /// drawn there, and opening it on a window the viewer cannot see would be
+    /// pointless.
+    pub(super) fn panel_keys(&mut self, settings: bool, devices: bool) -> bool {
+        let dialog_open = self.dialog_open_for_panels();
+        let mut opened = false;
+        // The layout picker is a modal of its own, and it owns the keys while
+        // it is up: opening a panel behind it would stack two of them.
+        if settings && !dialog_open && !self.layout_picker.is_open() && !self.portrait_aspect_picker.is_open() && !self.combined_info_picker.is_open() && !self.is_portrait() {
+            self.show_settings = !self.show_settings;
+            opened |= self.show_settings;
+        }
+        if devices && !dialog_open && !self.layout_picker.is_open() && !self.portrait_aspect_picker.is_open() && !self.combined_info_picker.is_open() {
+            self.discovery.open = !self.discovery.open;
+            // Opened from the keyboard, so there is no button to hand the focus
+            // back to when it closes.
+            self.discovery.from = None;
+            opened |= self.discovery.open;
+        }
+        opened
+    }
+
     /// The keys that reach the panels: settings, the device window and full
     /// screen - how a keyboard, and whatever button a remote offers beside the
     /// DPAD, gets to them at all.
@@ -1071,27 +1119,11 @@ impl XgViewApp {
         // A dialog owns the screen while it is up: nothing behind it answers the
         // pointer, and the keys that open a panel are spent the same way, so one
         // dialog can never be stacked on another.
-        let dialog_open = self.discovery.open
-            || self.layout_editor.is_open()
-            || self.camera_edit.is_open()
-            || self.remove_confirm.is_open()
-            || self.system_confirm.is_open()
-            || self.passphrase.is_open()
-            // The file window is a modal like the rest: a panel key pressed
-            // under it would open something behind a window the viewer cannot
-            // see past.
-            || self.file_job.is_some();
-        // The layout picker is a modal of its own, and it owns the keys while
-        // it is up: opening a panel behind it would stack two of them.
-        if keys.settings && !dialog_open && !self.layout_picker.is_open() && !self.portrait_aspect_picker.is_open() && !self.combined_info_picker.is_open() && !self.is_portrait() {
-            self.show_settings = !self.show_settings;
-        }
-        if keys.devices && !dialog_open && !self.layout_picker.is_open() && !self.portrait_aspect_picker.is_open() && !self.combined_info_picker.is_open() {
-            self.discovery.open = !self.discovery.open;
-            // Opened from the keyboard, so there is no button to hand the focus
-            // back to when it closes.
-            self.discovery.from = None;
-        }
+        let dialog_open = self.dialog_open_for_panels();
+        // On the wall the panel is already on the screen in front; only a
+        // secondary window needs the wall brought forward, and it asks for that
+        // from its own key handler.
+        let _ = self.panel_keys(keys.settings, keys.devices);
         if keys.fullscreen && !dialog_open {
             let enabled = !self.fullscreen;
             self.set_fullscreen(ctx, enabled);
@@ -1350,7 +1382,7 @@ impl XgViewApp {
     /// The arrow moves by declaration - the scope's order, then its exits - and
     /// not by geometry. Answered before the Back handling below, so that Back
     /// still unwinds a window.
-    fn keys_of_the_layer(
+    pub(super) fn keys_of_the_layer(
         &mut self,
         ctx: &egui::Context,
         keys: &Keys,

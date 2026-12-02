@@ -121,6 +121,13 @@ impl XgViewApp {
     }
 
     pub(super) fn turn_page(&mut self, forward: bool, keyboard: bool) -> bool {
+        // A window stands on the page it was opened for. Turning it would move
+        // the picture out from under the screen showing it, and the window has
+        // no place to turn to: the page keys, the remote, a swipe and the bar's
+        // arrows all come through here. The wall keeps its own pages.
+        if self.window_view.is_some() {
+            return false;
+        }
         let previous = self.scheduler.page();
         let changed = if forward { self.scheduler.next_page() } else { self.scheduler.prev_page() };
         if changed {
@@ -152,7 +159,17 @@ impl XgViewApp {
     /// channel list instead. See [`Self::step_zoom`].
     pub(super) fn navigate(&mut self, dir: Direction) -> NavigateOutcome {
         let previous_page = self.scheduler.page();
+        let previous_focus = self.scheduler.focus();
         let outcome = self.scheduler.navigate(dir);
+        if self.window_view.is_some() && matches!(outcome, NavigateOutcome::PageTurned { .. }) {
+            // Walking off the edge of a window's grid stops at the edge: the
+            // planner has already stepped to the next page, so put it back,
+            // focus included, and report the step as blocked.
+            self.scheduler.set_page(previous_page);
+            self.scheduler.set_wanted_page(previous_page);
+            self.scheduler.set_focus(previous_focus);
+            return NavigateOutcome::Blocked;
+        }
         if matches!(outcome, NavigateOutcome::Blocked) {
             return outcome;
         }
@@ -191,6 +208,11 @@ impl XgViewApp {
     /// Whether the page-turn buttons have a step to take.  Magnified, the
     /// boundary is the channel list; on the grid it is the page count.
     pub(super) fn can_advance(&self, forward: bool) -> bool {
+        // Mute the window's page arrows. A window shows one page and stays on
+        // it, so there is no next or previous page to offer there.
+        if self.window_view.is_some() {
+            return false;
+        }
         if let Some(zoom) = self.scheduler.zoom() {
             if forward {
                 zoom + 1 < self.scheduler.channel_count()

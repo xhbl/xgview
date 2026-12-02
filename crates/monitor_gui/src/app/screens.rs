@@ -140,6 +140,13 @@ pub(super) struct WallWindow {
     moved: bool,
     /// Whether the platform has been told it is full screen yet.
     fullscreen_sent: bool,
+    /// Frames the window has been visible since a move across scalings. Full
+    /// screen waits for this so the platform knows which display it is on.
+    settle_frames: u32,
+    /// Entering full screen is a request for the picture alone: hide the bar
+    /// on the next frame rather than waiting for the idle clock, which the
+    /// very click that asked for full screen has just reset.
+    bars_hidden_now: bool,
     /// Where the window is made, while it is being carried to the display it
     /// belongs on. `None` once it has arrived, and for a window that is made
     /// where it belongs.
@@ -167,6 +174,65 @@ pub(super) struct WallWindow {
     placed_at: Instant,
     /// When the rectangle first disagreed with the wall's belief, if it does.
     drift_since: Option<Instant>,
+}
+
+/// Whether what the viewer just did in this window asks its bar to stay up.
+///
+/// The wall asks the same question of its own bars with `viewer_active`, which
+/// reads the frame's *events*, not the input's accumulated state. The window
+/// used to read `keys_down` and `pointer.is_moving()`, and both are the wrong
+/// thing here:
+///
+/// * a held key stays in `keys_down` on every frame of the press, so the frame
+///   after an F11 toggle - the one that just asked the bar to go - saw a key
+///   down, put the idle clock back to now, and brought the bar straight back
+///   for another idle wait;
+/// * entering full screen resizes and moves the window under a cursor that
+///   never moved, and egui reports that as pointer motion. `is_moving()` was
+///   true for the whole gesture, with the same result.
+///
+/// Reading this frame's events instead matches the wall. Only a fresh key
+/// press or a click asks for the bar; a key still held, auto-repeat, and a
+/// pointer that moved only because the window moved do not.
+fn window_input_wakes_bars(input: &egui::InputState) -> bool {
+    input.events.iter().any(|event| {
+        matches!(
+            event,
+            egui::Event::Key { pressed: true, repeat: false, .. }
+                | egui::Event::PointerButton { pressed: true, .. }
+                | egui::Event::Touch { .. }
+        )
+    })
+}
+
+/// Whether a frame has a key this window answers at all - the gate before
+/// `borrow_view`, which must not swap the wall's state on a frame that only
+/// moved the mouse. The set has to name every key `window_keys` goes on to
+/// read, or that key is silently dropped before `parse_keys` can consume it.
+/// F1 and F2 are the ones that were missed: the panels they open are the
+/// wall's, but the press arrives in this viewport's own input queue.
+fn window_has_a_key_to_answer(input: &egui::InputState) -> bool {
+    input.events.iter().any(|event| {
+        matches!(
+            event,
+            egui::Event::Key {
+                key: Key::ArrowLeft
+                    | Key::ArrowRight
+                    | Key::ArrowUp
+                    | Key::ArrowDown
+                    | Key::Enter
+                    | Key::Space
+                    | Key::Escape
+                    | Key::Backspace
+                    | Key::BrowserBack
+                    | Key::F1
+                    | Key::F2
+                    | Key::F11,
+                pressed: true,
+                ..
+            }
+        )
+    })
 }
 
 impl WallWindow {
@@ -353,13 +419,13 @@ impl WallWindow {
             focus: None,
             fullscreen: false,
             slide: Slide::default(),
-            // A window walks its own bar: one row, and nothing above or below
-            // it to step into - Back is the way out, as on the wall's bar. The
+            // A window walks the same three scopes the wall does - its own
+            // toolbar and status row around the page it shows. The wall's
+            // panels and dialogs are not here: a window has none of them. The
             // layout picker it opens is walked with the same scopes the wall's
             // is.
             nav: {
-                let mut scopes: Vec<(&'static str, ScopeDef)> =
-                    vec![("toolbar", ScopeDef::new(Axis::Row))];
+                let mut scopes = super::wall_scopes();
                 scopes.extend(super::pickers::layout_picker_scopes());
                 Nav::new(&scopes)
             },
@@ -371,6 +437,8 @@ impl WallWindow {
             degraded: false,
             moved: false,
             fullscreen_sent: false,
+            settle_frames: 0,
+            bars_hidden_now: false,
             born: None,
             hidden: false,
             pending: Vec::new(),
@@ -486,7 +554,26 @@ impl XgViewApp {
         self.refresh_screens();
         let id = self.next_window_id;
         self.next_window_id += 1;
-        let mut window = WallWindow::new(id, page);
+        let group = self.config.active_index();
+        // A page that has had a window before comes back whole: its place, its
+        // size and the display it stood on. The memory is per group, so the
+        // same page in another configuration starts fresh. A page nobody has
+        // opened yet gets a window beside the wall.
+        let remembered = self
+            .windows_persisted
+            .as_ref()
+            .and_then(|file| file.page_window(group, page))
+            .cloned();
+        let mut window = match remembered.as_ref() {
+            Some(state) => {
+                let mut window = WallWindow::restore(id, page, state, self.caps.remembers_place());
+                if window.fullscreen && self.window_hides_on_fullscreen() {
+                    window.bars_hidden_now = true;
+                }
+                window
+            }
+            None => WallWindow::new(id, page),
+        };
         // Where to put it: the screens answer when the platform can be asked.
         // When it cannot - a compositor places windows itself - the platform
         // chooses, and the only thing worth saying is "not exactly on top of
@@ -497,7 +584,13 @@ impl XgViewApp {
             .filter_map(|other| other.geometry)
             .map(rect_of)
             .collect();
-        match workspace::place_new_window(&self.screens, self.main_rect.map(rect_of), &open) {
+        let placement = remembered
+            .as_ref()
+            .and_then(|state| workspace::place_window(state, &self.screens))
+            .or_else(|| {
+                workspace::place_new_window(&self.screens, self.main_rect.map(rect_of), &open)
+            });
+        match placement {
             Some(placement) => {
                 let beside = self.wall_scaling();
                 window.place_on_arrival(self.main_rect, placement, beside);
@@ -668,6 +761,11 @@ impl XgViewApp {
             let id = self.next_window_id;
             self.next_window_id += 1;
             let mut window = WallWindow::restore(id, page, state, self.caps.remembers_place());
+            // Coming back full screen is the same request as pressing the key:
+            // the picture and nothing else, no bar that fades after a moment.
+            if window.fullscreen && self.window_hides_on_fullscreen() {
+                window.bars_hidden_now = true;
+            }
             if let Some(placement) = file.place(index, &self.screens) {
                 // A start has no wall rectangle yet, so a window of another
                 // scaling is made wherever the platform puts it and carried
@@ -801,6 +899,7 @@ impl XgViewApp {
     fn window_snapshot(&self) -> WindowsFile {
         let mut file = WindowsFile::default();
         let remembers_place = self.caps.remembers_place();
+        let group = self.config.active_index();
         file.set_windows(
             self.windows
                 .iter()
@@ -808,8 +907,16 @@ impl XgViewApp {
                 .collect(),
         );
         file.group_pages = self.group_pages.clone();
+        // A page keeps its window even after that window closes, so start from
+        // the remembered rows and let the windows standing now replace their
+        // own page. A window on a fallback display reports what the file said,
+        // so it cannot overwrite a memory it could not honour.
+        if let Some(persisted) = &self.windows_persisted {
+            file.page_windows = persisted.page_windows.clone();
+        }
         for (index, window) in self.windows.iter().enumerate() {
-            file.set_page(self.config.active_index(), index, window.wanted_page);
+            file.set_page(group, index, window.wanted_page);
+            file.set_page_window(group, window.wanted_page, window.state(&self.screens, remembers_place));
         }
         file.normalize();
         file
@@ -927,6 +1034,16 @@ impl XgViewApp {
                     closed = true;
                     return;
                 }
+                // A window's ring is a navigation layer of its own, every bit
+                // as much as the wall's: it starts its frame empty and closes
+                // it by publishing what was drawn as the layout the next
+                // frame's arrows will walk. Without the close, `prev` stays
+                // empty for ever - `owns`, `step` and `first_in_scope` all
+                // read it - so a focus that reached the bar was read back as
+                // "the page has it" and the arrows went to the grid instead.
+                // The close also locks the arrows away from egui's own focus
+                // walk, which otherwise takes them before `window_keys`.
+                window.nav.begin();
                 // Anything the wall decided from outside: a window cannot be
                 // moved from another window's frame, so it is asked here, in
                 // the order the decisions were made.
@@ -965,6 +1082,7 @@ impl XgViewApp {
                         window.born = None;
                         if window.hidden {
                             window.hidden = false;
+                            window.settle_frames = 0;
                             child.send_viewport_cmd(egui::ViewportCommand::Visible(true));
                         }
                     }
@@ -972,19 +1090,28 @@ impl XgViewApp {
                 for command in window.pending.drain(..) {
                     child.send_viewport_cmd(command);
                 }
-                if window.fullscreen && !window.fullscreen_sent {
+                if window.fullscreen && !window.fullscreen_sent && !window.hidden {
                     // After the rectangle is in place: a full screen window
                     // fills the screen it is on, so the order decides which
-                    // screen that is.
-                    child.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
-                    window.fullscreen_sent = true;
+                    // screen that is. A window carried to another scaling is
+                    // still hidden on the frames of that move; asking it to
+                    // go full screen then would be lost on an unseen window,
+                    // and the flag would say it was done. Wait until it is
+                    // shown, and then until the platform has accepted the new
+                    // screen: asked on the first visible frame, the full screen
+                    // is still measured against the display it left and hangs
+                    // off the edge of the one it came to.
+                    if window.settle_frames < 2 {
+                        window.settle_frames += 1;
+                    } else {
+                        child.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                        window.fullscreen_sent = true;
+                    }
                 }
                 if child.input(|input| input.viewport().focused.unwrap_or(false)) {
                     self.active_view = Some(window.id);
                 }
-                if child.input(|input| {
-                    input.pointer.any_down() || input.pointer.is_moving() || !input.keys_down.is_empty()
-                }) {
+                if child.input(window_input_wakes_bars) {
                     window.idle_since = Instant::now();
                 }
                 // Where the platform says the window is. Full screen answers
@@ -1053,12 +1180,42 @@ impl XgViewApp {
                 if self.layout_picker_target != Some(window.id) {
                     self.window_keys(child, &mut window);
                 }
+                // The window's bar takes a strip above the picture, the way
+                // the wall's does. Its visibility follows the wall's rule:
+                // always there in a window, fading only where Clean View is
+                // allowed to hide it (a full-screen window by default).
+                let bars = self.window_bars_visible(&mut window);
+                if bars {
+                    egui::TopBottomPanel::top(egui::Id::new((
+                        "xgview-window-toolbar",
+                        window.id,
+                    )))
+                    .show(child, |ui| {
+                        let borrowed = self.borrow_view(&mut window);
+                        self.window_toolbar(ui, &mut window);
+                        self.return_view(&mut window, borrowed);
+                    });
+                }
+                if bars {
+                    // The same status row the wall draws, painted from the
+                    // page this window is showing. Only the paint: the author
+                    // link is a control of the wall alone, so it is neither
+                    // registered with this window's ring nor given a click.
+                    egui::TopBottomPanel::bottom(egui::Id::new((
+                        "xgview-window-status",
+                        window.id,
+                    )))
+                    .show(child, |ui| {
+                        let borrowed = self.borrow_view(&mut window);
+                        self.paint_status_bar(ui);
+                        self.return_view(&mut window, borrowed);
+                    });
+                }
                 egui::CentralPanel::default()
                     .frame(egui::Frame::default().fill(theme::BACKGROUND))
                     .show(child, |ui| {
                         let borrowed = self.borrow_view(&mut window);
                         self.draw_grid(ui);
-                        self.window_bar(ui, &mut window);
                         // The layout picker belongs to the screen it was
                         // opened from: a viewer choosing a grid in a window
                         // should see the grid they are choosing.
@@ -1067,6 +1224,11 @@ impl XgViewApp {
                         }
                         self.return_view(&mut window, borrowed);
                     });
+                // Publish this frame's bar and picker controls as the ring the
+                // next frame reads, on this viewport's own context. The wall's
+                // `finish` cannot do it: while they are being drawn these
+                // controls live in the window's nav, swapped in by `borrow_view`.
+                window.nav.finish(child);
             });
             if closed {
                 if self.active_view == Some(window.id) {
@@ -1076,6 +1238,22 @@ impl XgViewApp {
                 if self.layout_picker_target == Some(window.id) {
                     self.layout_picker.close();
                     self.layout_picker_target = None;
+                }
+                // The page keeps the window that was on it, even as the window
+                // goes away, so opening that page again brings it back whole.
+                // The coalesced write may not have landed yet, so remember it
+                // here and flush before the seat is removed.
+                if self.config.workspace {
+                    let group = self.config.active_index();
+                    let state = window.state(&self.screens, self.caps.remembers_place());
+                    if let Some(persisted) = self.windows_persisted.as_mut() {
+                        persisted.set_page_window(group, window.wanted_page, state);
+                    } else {
+                        let mut file = WindowsFile::default();
+                        file.set_page_window(group, window.wanted_page, state);
+                        self.windows_persisted = Some(file);
+                    }
+                    self.flush_windows();
                 }
                 // The pages are remembered by position, so every group's row
                 // loses this seat: leaving it behind would move every window
@@ -1200,57 +1378,132 @@ impl XgViewApp {
 
     /// The keys a window answers to itself.
     ///
-    /// Arrows walk the page's cells, the page keys turn it, Back drops the
-    /// cursor - the same answers the wall gives. Magnifying is the one thing a
-    /// window does not do: the picture and the recording belong to the wall.
+    /// The same ring as the wall: with a bar control in focus the arrows walk
+    /// the navigation layer, and with the page in focus they walk its tiles.
+    /// A direction off the top or bottom of the tiles hands the keys to the
+    /// window's own toolbar or status row, and Back comes off a bar the same
+    /// way. Magnifying is the one thing a window does not do: the picture and
+    /// the recording belong to the wall. Nor can a window turn its page - it
+    /// shows the one it was opened on.
     fn window_keys(&mut self, ctx: &egui::Context, window: &mut WallWindow) {
-        let pressed = |key: Key| ctx.input(|input| input.key_pressed(key));
-        if pressed(Key::F11) {
-            window.fullscreen = !window.fullscreen;
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(window.fullscreen));
-        }
-        if !(pressed(Key::PageDown)
-            || pressed(Key::PageUp)
-            || pressed(Key::ArrowLeft)
-            || pressed(Key::ArrowRight)
-            || pressed(Key::ArrowUp)
-            || pressed(Key::ArrowDown)
-            || pressed(Key::Escape))
-        {
+        // Borrowing swaps the wall's live state with this window's, so do it
+        // only on a frame that actually has a key to answer. Most frames have
+        // none, and swapping on those would clear the wall's zoom every frame.
+        if !ctx.input(window_has_a_key_to_answer) {
             return;
         }
         let borrowed = self.borrow_view(window);
-        if pressed(Key::PageDown) {
-            self.turn_page(true, true);
+        let focused = ctx.memory(|memory| memory.focused());
+        let nav_owns = focused.is_some_and(|id| self.nav.owns(id));
+        let nav_kind = if nav_owns {
+            focused.map(|id| self.nav.kind(id))
+        } else {
+            None
+        };
+        let keys = Self::parse_keys(ctx, !nav_owns, nav_owns, nav_kind, false, false);
+
+        // F1 and F2 belong to the application, not to the window that happens
+        // to have the focus: a viewer in a secondary window still expects them
+        // to open the settings and the device window. Both panels are drawn on
+        // the main window, so the state is shared - `panel_keys` applies the
+        // same guard the wall does. `parse_keys` has already taken these out of
+        // the queue, so the wall's own `handle_keys` cannot see them here.
+        if self.panel_keys(keys.settings, keys.devices) {
+            // The panel is drawn on the wall, not here: ask the wall to come
+            // forward so the viewer sees what they just opened. A viewport can
+            // only raise itself, so this crosses as a flag to the wall's own
+            // update, which sends `Focus` from its context.
+            self.activate_wall_pending = true;
         }
-        if pressed(Key::PageUp) {
-            self.turn_page(false, true);
+
+        if keys.fullscreen {
+            window.fullscreen = !window.fullscreen;
+            window.fullscreen_sent = true;
+            window.bars_hidden_now = self.window_hides_on_fullscreen();
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(window.fullscreen));
+            // Full screen is a state of this window, kept in its sidecar row:
+            // leaving it on should come back full screen next time.
+            self.mark_dirty();
         }
-        let direction = if pressed(Key::ArrowLeft) {
+
+        if nav_owns {
+            // A control of the toolbar or status row has the keyboard: the
+            // layer decides where an arrow goes, in the same order the wall's
+            // bar walks.
+            self.keys_of_the_layer(ctx, &keys, nav_kind);
+            // Below the toolbar and above the status row there is only the
+            // page, so a vertical arrow off either bar gives the keys back.
+            let scope = focused.and_then(|id| self.nav.scope_of(id));
+            if keys.back
+                || (keys.down && scope == Some("toolbar"))
+                || (keys.up && scope == Some("status"))
+            {
+                self.leave_controls(ctx);
+            }
+            self.return_view(window, borrowed);
+            return;
+        }
+
+        // Walking the page keeps its focus box lit. The wall does this in
+        // `handle_keys` with `ring_armed_by`; a window's keys go through a
+        // different context, so it has to arm the same clock itself. Without
+        // it a pointer press lights the box once, the arrows move the focus,
+        // and the box then fades on the idle timer - the focus looked "lost"
+        // while it was only the cursor going out.
+        if keys.left || keys.right || keys.up || keys.down || keys.back {
+            self.ring_seen = Some(Instant::now());
+            self.ring_aimed = true;
+        }
+
+        // The page has the keyboard. Its tiles walk with the grid planner, and
+        // an arrow off the top or bottom steps into the window's own bar.
+        let direction = if keys.left {
             Some(Direction::Left)
-        } else if pressed(Key::ArrowRight) {
+        } else if keys.right {
             Some(Direction::Right)
-        } else if pressed(Key::ArrowUp) {
+        } else if keys.up {
             Some(Direction::Up)
-        } else if pressed(Key::ArrowDown) {
+        } else if keys.down {
             Some(Direction::Down)
         } else {
             None
         };
         if let Some(direction) = direction {
+            let page = self.scheduler.page();
+            let focus = self.scheduler.focus();
             match self.scheduler.navigate(direction) {
-                NavigateOutcome::Moved { focus } => {
-                    self.scheduler.set_focus(Some(focus));
-                }
-                NavigateOutcome::PageTurned { page, focus } => {
+                NavigateOutcome::Moved { .. } => {}
+                NavigateOutcome::PageTurned { .. } => {
+                    // Only the sideways arrows turn a page, and a window keeps
+                    // the one it was opened on: put the page and focus back.
                     self.scheduler.set_page(page);
-                    self.scheduler.set_focus(Some(focus));
-                    self.needs_sync = true;
+                    self.scheduler.set_wanted_page(page);
+                    self.scheduler.set_focus(focus);
                 }
-                NavigateOutcome::Blocked => {}
+                NavigateOutcome::Blocked => {
+                    // The vertical arrows stop at the wall: the planner says
+                    // `Blocked`, never `PageTurned`, for an Up or a Down off the
+                    // top or bottom cell. That block is exactly the wall's cue
+                    // to hand the keys to the bar above or below - see
+                    // `keys_of_the_grid` - and this window has its own bars to
+                    // hand them to. Reading `PageTurned` here instead left the
+                    // press swallowed and the focus standing on the grid.
+                    let to = if direction == Direction::Up {
+                        Some("toolbar")
+                    } else if direction == Direction::Down {
+                        Some("status")
+                    } else {
+                        None
+                    };
+                    if let Some(scope) = to {
+                        if let Some(id) = self.nav.first_in_scope(scope) {
+                            ctx.memory_mut(|memory| memory.request_focus(id));
+                        }
+                    }
+                }
             }
         }
-        if pressed(Key::Escape) {
+        if keys.back {
             self.scheduler.set_focus(None);
         }
         self.return_view(window, borrowed);
@@ -1258,102 +1511,244 @@ impl XgViewApp {
 
     /// The window's own bar: the same layout buttons and page stepper the
     /// wall's bar draws, plus the one control that belongs to this screen.
-    fn window_bar(&mut self, ui: &mut egui::Ui, window: &mut WallWindow) {
-        // A bar over a picture is a tool, not part of the wall: it is drawn
-        // while the window is being used and taken away when it is not, the way
-        // the wall's own bars behave.
-        if window.idle_since.elapsed().as_secs_f32() > self.config.chrome_idle_secs {
-            return;
-        }
-        let area = ui.max_rect();
-        egui::Area::new(egui::Id::new(("xgview-window-bar", window.id)))
-            .fixed_pos(area.min)
-            .order(egui::Order::Foreground)
-            .show(ui.ctx(), |ui| {
-                egui::Frame::default()
-                    .fill(theme::PANEL)
-                    .show(ui, |ui| {
-                        ui.set_min_width(area.width());
-                        ui.horizontal_centered(|ui| {
-                            Self::scale_bar(ui);
-                            self.nav.open("toolbar");
-                            let current = self.scheduler.layout();
-                            let layouts =
-                                Self::layout_buttons(ui, current, !self.scheduler.is_zoomed());
-                            // The grids without a button of their own, behind
-                            // the same control the wall's bar puts them behind.
-                            let more = ui.selectable_label(
-                                (!current.is_standard() && !self.scheduler.is_zoomed())
-                                    || (self.layout_picker.is_open()
-                                        && self.layout_picker_target == Some(window.id)),
-                                current.toolbar_label(),
-                            );
-                            ui.separator();
-                            let info = self.scheduler.page_info();
-                            let can_prev = self.can_advance(false);
-                            let can_next = self.can_advance(true);
-                            let (previous, next) =
-                                Self::page_buttons(ui, info.page, info.page_count, can_prev, can_next);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                let fullscreen = icons::button(
-                                    ui,
-                                    if window.fullscreen { Icon::Collapse } else { Icon::Expand },
-                                    window.fullscreen,
-                                    &monitor_i18n::tr(if window.fullscreen {
-                                        "toolbar-fullscreen-leave-tip"
-                                    } else {
-                                        "toolbar-fullscreen-enter-tip"
-                                    }),
+    ///
+    /// A panel, not an overlay: like the wall's bar it claims its own strip,
+    /// and the picture lives below it rather than under it.
+    fn window_toolbar(&mut self, ui: &mut egui::Ui, window: &mut WallWindow) {
+        egui::Frame::default()
+            .fill(theme::PANEL)
+            .show(ui, |ui| {
+                ui.horizontal_centered(|ui| {
+                                Self::scale_bar(ui);
+                                self.nav.open("toolbar");
+                                // Record each control with the rectangle it was
+                                // drawn in and register afterwards in visual
+                                // order. The right-hand group is laid out right
+                                // to left, so registering as drawn would walk
+                                // it backwards - the wall's bar sorts the same
+                                // way. See `bars::toolbar`.
+                                let mut items: Vec<(Id, Rect)> = Vec::new();
+                                let current = self.scheduler.layout();
+                                let layouts =
+                                    Self::layout_buttons(ui, current, !self.scheduler.is_zoomed());
+                                // The grids without a button of their own, behind
+                                // the same control the wall's bar puts them behind.
+                                let more = ui.selectable_label(
+                                    (!current.is_standard() && !self.scheduler.is_zoomed())
+                                        || (self.layout_picker.is_open()
+                                            && self.layout_picker_target == Some(window.id)),
+                                    current.toolbar_label(),
                                 );
-                                if fullscreen.clicked() {
-                                    window.fullscreen = !window.fullscreen;
-                                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                                ui.separator();
+                                let info = self.scheduler.page_info();
+                                let can_prev = self.can_advance(false);
+                                let can_next = self.can_advance(true);
+                                let (previous, next) =
+                                    Self::page_buttons(ui, info.page, info.page_count, can_prev, can_next);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    let fullscreen = icons::button(
+                                        ui,
+                                        if window.fullscreen { Icon::Collapse } else { Icon::Expand },
                                         window.fullscreen,
-                                    ));
+                                        &monitor_i18n::tr(if window.fullscreen {
+                                            "toolbar-fullscreen-leave-tip"
+                                        } else {
+                                            "toolbar-fullscreen-enter-tip"
+                                        }),
+                                    );
+                                    if fullscreen.clicked() {
+                                        window.fullscreen = !window.fullscreen;
+                                        window.fullscreen_sent = true;
+                                        window.bars_hidden_now = self.window_hides_on_fullscreen();
+                                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(
+                                            window.fullscreen,
+                                        ));
+                                        self.mark_dirty();
+                                    }
+                                    items.push((fullscreen.id, fullscreen.rect));
+                                });
+                                self.name(&more, "toolbar-layout-more");
+                                items.push((more.id, more.rect));
+                                if more.clicked() {
+                                    if self.layout_picker.is_open()
+                                        && self.layout_picker_target == Some(window.id)
+                                    {
+                                        self.layout_picker.close();
+                                        self.layout_picker_target = None;
+                                    } else {
+                                        self.layout_picker.open(());
+                                        self.layout_picker_tab = None;
+                                        self.layout_picker_target = Some(window.id);
+                                        self.layout_picker.from = (!more
+                                            .clicked_by(egui::PointerButton::Primary))
+                                        .then_some(more.id);
+                                    }
                                 }
-                                self.nav.item_id(fullscreen.id);
-                            });
-                            self.nav.item_id(more.id);
-                            self.name(&more, "toolbar-layout-more");
-                            if more.clicked() {
-                                if self.layout_picker.is_open()
-                                    && self.layout_picker_target == Some(window.id)
-                                {
-                                    self.layout_picker.close();
-                                    self.layout_picker_target = None;
-                                } else {
-                                    self.layout_picker.open(());
-                                    self.layout_picker_tab = None;
-                                    self.layout_picker_target = Some(window.id);
-                                    self.layout_picker.from = (!more
-                                        .clicked_by(egui::PointerButton::Primary))
-                                    .then_some(more.id);
+                                for (response, layout) in layouts {
+                                    self.name(&response, layout_hint(layout));
+                                    items.push((response.id, response.rect));
+                                    if response.clicked() {
+                                        self.set_layout(layout);
+                                    }
                                 }
-                            }
-                            for (response, layout) in layouts {
-                                self.nav.item_id(response.id);
-                                self.name(&response, layout_hint(layout));
-                                if response.clicked() {
-                                    self.set_layout(layout);
+                                if can_prev {
+                                    self.name(&previous, "toolbar-prev-page");
+                                    items.push((previous.id, previous.rect));
                                 }
-                            }
-                            if can_prev {
-                                self.nav.item_id(previous.id);
-                                self.name(&previous, "toolbar-prev-page");
-                            }
-                            if previous.clicked() {
-                                self.advance(false, !previous.clicked_by(egui::PointerButton::Primary));
-                            }
-                            if can_next {
-                                self.nav.item_id(next.id);
-                                self.name(&next, "toolbar-next-page");
-                            }
-                            if next.clicked() {
-                                self.advance(true, !next.clicked_by(egui::PointerButton::Primary));
-                            }
-                            self.nav.close();
-                        });
-                    });
+                                if previous.clicked() {
+                                    self.advance(false, !previous.clicked_by(egui::PointerButton::Primary));
+                                }
+                                if can_next {
+                                    self.name(&next, "toolbar-next-page");
+                                    items.push((next.id, next.rect));
+                                }
+                                if next.clicked() {
+                                    self.advance(true, !next.clicked_by(egui::PointerButton::Primary));
+                                }
+                                items.sort_by(|(_, left), (_, right)| {
+                                    left.center().x.total_cmp(&right.center().x)
+                                });
+                                for (id, _) in &items {
+                                    self.nav.item_id(*id);
+                                }
+                                self.nav.close();
+                });
             });
+    }
+
+    /// Whether this window's bar is up this frame.
+    ///
+    /// The wall's rule, not a separate clock: a window is not full screen in
+    /// the TV sense, so its bar stays while it has a frame around it, and only
+    /// fades once it is full screen and Clean View is allowed to hide it. An
+    /// open picker keeps its own trigger on screen.
+    fn window_bars_visible(&mut self, window: &mut WallWindow) -> bool {
+        if self.layout_picker.is_open() && self.layout_picker_target == Some(window.id) {
+            return true;
+        }
+        let may_hide = Self::mode_may_hide(
+            window.fullscreen,
+            self.config.clean_view_fullscreen,
+            self.config.clean_view_windowed,
+        );
+        if !may_hide {
+            return true;
+        }
+        if window.bars_hidden_now {
+            // The press that asked for full screen is itself input, so the idle
+            // clock starts fresh here. Spend the flag by pushing that clock
+            // past its limit: the bar goes on this frame, not after the delay,
+            // and comes back only when the viewer does something new.
+            window.bars_hidden_now = false;
+            window.idle_since = Instant::now()
+                .checked_sub(self.chrome_idle())
+                .unwrap_or_else(Instant::now);
+            return false;
+        }
+        window.idle_since.elapsed() < self.chrome_idle()
+    }
+
+    /// Whether entering full screen should take the window's bar away at once.
+    /// The wall asks the same question of its own bars; a configured idle of
+    /// zero means they never hide.
+    fn window_hides_on_fullscreen(&self) -> bool {
+        self.config.clean_view_fullscreen
+            && self.config.chrome_idle_secs.is_finite()
+            && self.config.chrome_idle_secs > 0.0
+    }
+}
+
+#[cfg(test)]
+mod window_bar_tests {
+    use super::*;
+
+    fn key_event(key: egui::Key, pressed: bool, repeat: bool) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed,
+            repeat,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn a_key_held_down_does_not_wake_the_bar() {
+        // A fresh press wakes it, as it does on the wall.
+        let mut input = egui::InputState::default();
+        input.events.push(key_event(egui::Key::F11, true, false));
+        assert!(window_input_wakes_bars(&input));
+
+        // The frame after a toggle, with F11 still physically held: egui leaves
+        // the key in `keys_down` but sends no fresh press. This is the frame
+        // that used to bring the bar back and start a second idle wait.
+        let mut input = egui::InputState::default();
+        input.keys_down.insert(egui::Key::F11);
+        assert!(
+            !window_input_wakes_bars(&input),
+            "a key held across frames must not restart the idle clock"
+        );
+
+        // Auto-repeat is not a new decision either.
+        let mut input = egui::InputState::default();
+        input.events.push(key_event(egui::Key::F11, true, true));
+        assert!(!window_input_wakes_bars(&input));
+    }
+
+    #[test]
+    fn pointer_motion_from_a_resize_does_not_wake_the_bar() {
+        // egui reports a window that moved or resized under a still cursor as
+        // pointer motion. Entering full screen does both, so this frame used to
+        // restart the idle clock and bring the bar back.
+        let mut input = egui::InputState::default();
+        input.events.push(egui::Event::PointerMoved(egui::pos2(10.0, 10.0)));
+        assert!(!window_input_wakes_bars(&input));
+        let mut input = egui::InputState::default();
+        input.events.push(egui::Event::MouseMoved(egui::vec2(4.0, 0.0)));
+        assert!(!window_input_wakes_bars(&input));
+
+        // A click is the viewer asking for the bar, and does wake it.
+        let mut input = egui::InputState::default();
+        input.events.push(egui::Event::PointerButton {
+            pos: egui::pos2(10.0, 10.0),
+            button: egui::PointerButton::Primary,
+            pressed: true,
+            modifiers: egui::Modifiers::NONE,
+        });
+        assert!(window_input_wakes_bars(&input));
+    }
+
+    #[test]
+    fn every_key_the_window_answers_passes_the_gate() {
+        // A key left out of the gate never reaches `parse_keys`, so the panel
+        // it should open never opens. F1 and F2 open panels on the wall even
+        // when the press came from this window; forgetting them here made the
+        // keys work on the wall alone.
+        for key in [
+            egui::Key::ArrowLeft,
+            egui::Key::ArrowRight,
+            egui::Key::ArrowUp,
+            egui::Key::ArrowDown,
+            egui::Key::Enter,
+            egui::Key::Space,
+            egui::Key::Escape,
+            egui::Key::Backspace,
+            egui::Key::BrowserBack,
+            egui::Key::F1,
+            egui::Key::F2,
+            egui::Key::F11,
+        ] {
+            let mut input = egui::InputState::default();
+            input.events.push(key_event(key, true, false));
+            assert!(
+                window_has_a_key_to_answer(&input),
+                "{key:?} must pass the window's key gate"
+            );
+        }
+
+        // A key nobody answers does not borrow the wall's state either.
+        let mut input = egui::InputState::default();
+        input.events.push(key_event(egui::Key::A, true, false));
+        assert!(!window_has_a_key_to_answer(&input));
     }
 }
