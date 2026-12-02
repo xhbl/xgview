@@ -1586,6 +1586,11 @@ pub struct XgViewApp {
     /// The wall's own rectangle on the desktop, in points, when the platform
     /// reports one. A new window is placed relative to it.
     main_rect: Option<Rect>,
+    /// The window the layout picker was opened from, if it was opened from one.
+    ///
+    /// The picker is drawn on the screen that asked for it and writes the grid
+    /// to that screen's page; `None` is the wall's own.
+    layout_picker_target: Option<u64>,
     /// The control a form handed the focus to at the end of the last frame, to
     /// be scrolled into view on this one: it had already been drawn when the
     /// focus reached it. See [`Nav::next_in_scope`].
@@ -2019,14 +2024,6 @@ impl XgViewApp {
             ("settings-tabs", ScopeDef::new(Axis::Row).exit(Dir::Down, Exit::Scope("settings-body"))),
             ("settings-body", ScopeDef::new(Axis::Column).scrolling().exit(Dir::Up, Exit::Scope("settings-tabs"))),
             ("toolbar", ScopeDef::new(Axis::Row)),
-            // The layout picker is a 3x3 grid of thumbnails: each row is a
-            // scope of its own, and Down / Up cross between them at the same
-            // column. The sideways arrows walk a row, so a press at either
-            // end is spent rather than wrapping.
-            ("layout-picker-row-0", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::Scope("layout-picker-tabs")).exit(Dir::Down, Exit::ScopeAt("layout-picker-row-1"))),
-            ("layout-picker-row-1", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-picker-row-0")).exit(Dir::Down, Exit::ScopeAt("layout-picker-row-2"))),
-            ("layout-picker-row-2", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-picker-row-1"))),
-            ("layout-picker-tabs", ScopeDef::new(Axis::Row).exit(Dir::Down, Exit::Scope("layout-picker-row-0"))),
             // The custom-grid editor is one page: baseline rows, baseline
             // columns, a preview grid with one scope per baseline row, then
             // the confirm row. Left/Right walk the cells of a row; Up/Down
@@ -2060,6 +2057,9 @@ impl XgViewApp {
             // scopes are declared with the panel that walks them; see
             // `download::scopes`.
         ];
+        // The layout picker's rows: declared beside the picker, because a
+        // window opens the same picker and walks it with the same scopes.
+        scopes.extend(pickers::layout_picker_scopes());
         // The picker's own scopes are declared with the window that walks them;
         // see `file_picker::scopes`. The save panel's, likewise, beside the
         // panel: see `download::scopes`.
@@ -2192,6 +2192,7 @@ impl XgViewApp {
             active_view: None,
             window_view: None,
             main_rect: None,
+            layout_picker_target: None,
             reveal_next: None,
             swallow_confirm: 0,
             restore_focus: None,
@@ -4559,7 +4560,14 @@ impl XgViewApp {
         }
         self.download_panel_window(ctx);
 
-        self.draw_layout_picker(ctx);
+        // The picker is drawn by the window it belongs to while it belongs to
+        // one; here it is the wall's own. A picker whose window has gone is
+        // closed rather than left invisible.
+        if self.layout_picker_target.is_none() {
+            self.draw_layout_picker(ctx);
+        } else if !self.layout_picker.is_open() {
+            self.layout_picker_target = None;
+        }
         // The editor sits above the picker: a confirm writes the preview into
         // its slot, Delete clears the slot, and changes to the wall happen
         // only when that slot was the layout on screen. Back drops the

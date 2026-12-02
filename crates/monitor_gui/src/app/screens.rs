@@ -69,8 +69,15 @@ impl WallWindow {
             fullscreen: false,
             slide: Slide::default(),
             // A window walks its own bar: one row, and nothing above or below
-            // it to step into - Back is the way out, as on the wall's bar.
-            nav: Nav::new(&[("toolbar", ScopeDef::new(Axis::Row))]),
+            // it to step into - Back is the way out, as on the wall's bar. The
+            // layout picker it opens is walked with the same scopes the wall's
+            // is.
+            nav: {
+                let mut scopes: Vec<(&'static str, ScopeDef)> =
+                    vec![("toolbar", ScopeDef::new(Axis::Row))];
+                scopes.extend(super::pickers::layout_picker_scopes());
+                Nav::new(&scopes)
+            },
             title: String::new(),
             idle_since: Instant::now(),
         }
@@ -239,19 +246,34 @@ impl XgViewApp {
                     child.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
                     window.title = title;
                 }
-                self.window_keys(child, &mut window);
+                // A window that is showing a modal answers the modal: the
+                // arrows and the page keys belong to it until it is gone.
+                if self.layout_picker_target != Some(window.id) {
+                    self.window_keys(child, &mut window);
+                }
                 egui::CentralPanel::default()
                     .frame(egui::Frame::default().fill(theme::BACKGROUND))
                     .show(child, |ui| {
                         let borrowed = self.borrow_view(&mut window);
                         self.draw_grid(ui);
                         self.window_bar(ui, &mut window);
+                        // The layout picker belongs to the screen it was
+                        // opened from: a viewer choosing a grid in a window
+                        // should see the grid they are choosing.
+                        if self.layout_picker_target == Some(window.id) {
+                            self.draw_layout_picker(ui.ctx());
+                        }
                         self.return_view(&mut window, borrowed);
                     });
             });
             if closed {
                 if self.active_view == Some(window.id) {
                     self.active_view = None;
+                }
+                // Its picker has no screen left to be drawn on.
+                if self.layout_picker_target == Some(window.id) {
+                    self.layout_picker.close();
+                    self.layout_picker_target = None;
                 }
                 // The page it was the only one showing is decoded for nobody.
                 self.needs_sync = true;
@@ -421,6 +443,14 @@ impl XgViewApp {
                             let current = self.scheduler.layout();
                             let layouts =
                                 Self::layout_buttons(ui, current, !self.scheduler.is_zoomed());
+                            // The grids without a button of their own, behind
+                            // the same control the wall's bar puts them behind.
+                            let more = ui.selectable_label(
+                                (!current.is_standard() && !self.scheduler.is_zoomed())
+                                    || (self.layout_picker.is_open()
+                                        && self.layout_picker_target == Some(window.id)),
+                                current.toolbar_label(),
+                            );
                             ui.separator();
                             let info = self.scheduler.page_info();
                             let can_prev = self.can_advance(false);
@@ -446,6 +476,23 @@ impl XgViewApp {
                                 }
                                 self.nav.item_id(fullscreen.id);
                             });
+                            self.nav.item_id(more.id);
+                            self.name(&more, "toolbar-layout-more");
+                            if more.clicked() {
+                                if self.layout_picker.is_open()
+                                    && self.layout_picker_target == Some(window.id)
+                                {
+                                    self.layout_picker.close();
+                                    self.layout_picker_target = None;
+                                } else {
+                                    self.layout_picker.open(());
+                                    self.layout_picker_tab = None;
+                                    self.layout_picker_target = Some(window.id);
+                                    self.layout_picker.from = (!more
+                                        .clicked_by(egui::PointerButton::Primary))
+                                    .then_some(more.id);
+                                }
+                            }
                             for (response, layout) in layouts {
                                 self.nav.item_id(response.id);
                                 self.name(&response, layout_hint(layout));

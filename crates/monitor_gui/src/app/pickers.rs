@@ -12,6 +12,36 @@ fn left_pad(ui: &egui::Ui, used: f32) -> f32 {
     ((ui.available_width() - used) * 0.5).max(0.0)
 }
 
+/// The navigation scopes the layout picker walks.
+///
+/// A row per line of thumbnails, and the tab strip above them. Declared here
+/// rather than beside the layer that walks them because a window opens the same
+/// picker and has to walk it with the same scopes; see [`super::screens`].
+pub(super) fn layout_picker_scopes() -> Vec<(&'static str, ScopeDef)> {
+    vec![
+        (
+            "layout-picker-row-0",
+            ScopeDef::new(Axis::Row)
+                .exit(Dir::Up, Exit::Scope("layout-picker-tabs"))
+                .exit(Dir::Down, Exit::ScopeAt("layout-picker-row-1")),
+        ),
+        (
+            "layout-picker-row-1",
+            ScopeDef::new(Axis::Row)
+                .exit(Dir::Up, Exit::ScopeAt("layout-picker-row-0"))
+                .exit(Dir::Down, Exit::ScopeAt("layout-picker-row-2")),
+        ),
+        (
+            "layout-picker-row-2",
+            ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-picker-row-1")),
+        ),
+        (
+            "layout-picker-tabs",
+            ScopeDef::new(Axis::Row).exit(Dir::Down, Exit::Scope("layout-picker-row-0")),
+        ),
+    ]
+}
+
 impl XgViewApp {
     /// The picker that offers the layouts with no button of their own.
     ///
@@ -275,6 +305,10 @@ impl XgViewApp {
                     }
                 }
 
+                // The custom-grid editor is a window of the wall's own. A
+                // window chooses among the grids that exist; the pencil there
+                // would open an editor on the screen the viewer is not using.
+                let edit_slot = edit_slot.filter(|_| app.window_view.is_none());
                 if let Some((slot, from, slot_focus)) = edit_slot {
                     let existing = app.config.group().custom_layouts[slot];
                     let mut state = EditorState::open(slot, existing);
