@@ -1921,8 +1921,14 @@ impl XgViewApp {
             Scheduler::new(start_layout, start_page, start_focus, config.enabled_count());
         // The advanced layout mode is a setting the planner has to know about
         // from the first frame: it decides whether a page reads its own grid or
-        // the group's.
-        scheduler.set_page_layouts_enabled(config.workspace);
+        // the group's. It belongs to the landscape side, which is the only side
+        // a desktop wall ever stands on.
+        scheduler.set_page_layouts_enabled(config.workspace && !orientation.is_portrait());
+        scheduler.restore_layouts(if orientation.is_portrait() {
+            Vec::new()
+        } else {
+            config.group().page_layouts.clone()
+        });
         let manager = ChannelManager::spawn(
             &handle,
             config.reconnect.clone(),

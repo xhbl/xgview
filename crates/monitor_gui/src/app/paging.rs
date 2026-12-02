@@ -19,7 +19,15 @@ const ZOOM_PARK_GRACE: Duration = Duration::from_secs(10);
 
 impl XgViewApp {
     pub(super) fn set_layout(&mut self, layout: GridLayout) {
-        if self.scheduler.layout() == layout && !self.scheduler.is_zoomed() {
+        let scope = self.config.workspace_scope;
+        // A press that would unify every page is not a no-op when the page on
+        // screen already has that grid: the other pages may not, and the press
+        // is the viewer saying they want no difference between pages.
+        let unifies = !self.config.workspace || scope == LayoutScope::AllPages;
+        let already = self.scheduler.layout() == layout
+            && !self.scheduler.is_zoomed()
+            && (!unifies || self.scheduler.layouts().is_empty());
+        if already {
             return;
         }
         self.tile_bar.hide();
@@ -27,7 +35,7 @@ impl XgViewApp {
         // it: there is nowhere else for it to be drawn.
         self.leave_playback();
         self.scheduler.zoom_out();
-        self.scheduler.set_layout(layout);
+        self.scheduler.set_layout(layout, scope);
         self.slide = Slide::default();
         self.needs_sync = true;
         self.mark_dirty();
@@ -85,7 +93,19 @@ impl XgViewApp {
         // The page is clamped by the grid, and the cursor by the page, so the
         // three have to be loaded in that order - the other way round loses a
         // cursor that sat on a page the new grid no longer has.
-        self.scheduler.set_layout(layout);
+        //
+        // The per-page grids belong to the landscape side alone: upright is one
+        // column of two to four rows and keeps the group's single grid, so the
+        // mode is switched off on the way in and its grids restored on the way
+        // back. Neither side may read the other's.
+        self.scheduler
+            .set_page_layouts_enabled(self.config.workspace && !wanted.is_portrait());
+        self.scheduler.restore_layouts(if wanted.is_portrait() {
+            Vec::new()
+        } else {
+            self.config.group().page_layouts.clone()
+        });
+        self.scheduler.set_base_layout(layout);
         self.scheduler.set_page(page);
         self.scheduler.set_focus(focus);
         self.slide = Slide::default();
@@ -480,7 +500,7 @@ mod tests {
         let sync = body.find("self.sync();").expect("the old side is parked first");
         let switched = body.find("self.orientation = wanted;").expect("then the side changes");
         let (layout, page, focus) = (
-            body.find("self.scheduler.set_layout(layout);").unwrap(),
+            body.find("self.scheduler.set_base_layout(layout);").unwrap(),
             body.find("self.scheduler.set_page(page);").unwrap(),
             body.find("self.scheduler.set_focus(focus);").unwrap(),
         );
@@ -500,8 +520,12 @@ mod tests {
     fn a_parked_view_is_written_to_the_side_being_drawn() {
         let persist = include_str!("persist.rs");
         let at = persist.find("pub(super) fn sync(").unwrap();
-        let body = &persist[at..(at + 3200).min(persist.len())];
-        let parked = body.find("set_view(self.orientation.is_portrait()").unwrap();
+        let body = &persist[at..(at + 4200).min(persist.len())];
+        assert!(
+            body.contains("let portrait = self.orientation.is_portrait();"),
+            "the side being drawn is read once, from the orientation"
+        );
+        let parked = body.find("set_view(portrait,").unwrap();
         assert!(
             !body[..parked].contains("view.page =")
                 && !body[..parked].contains("view.portrait_page ="),
@@ -509,7 +533,7 @@ mod tests {
         );
         let cameras = include_str!("cameras.rs");
         assert_eq!(
-            cameras.matches("set_view(self.orientation.is_portrait()").count(),
+            cameras.matches("set_view(portrait,").count(),
             1,
             "the group park goes through the same view"
         );

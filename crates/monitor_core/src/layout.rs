@@ -963,33 +963,69 @@ pub fn navigate(
     dir: Direction,
     total: usize,
 ) -> NavigateOutcome {
+    navigate_with(|_| layout, page, focus, dir, total)
+}
+
+/// [`navigate`] over pages that may each have their own grid.
+///
+/// Once a page can keep its own grid, "the page starts at page times capacity"
+/// stops being true: each page is as wide as its own grid, and the walk has to
+/// count them. Two linear passes and no allocation, for the same reason the
+/// page lookup avoids one - this runs on every arrow press, and a page whose
+/// width differs from its neighbour's must still be entered and left at the
+/// right channel.
+pub fn navigate_with<F>(
+    layout_of: F,
+    page: usize,
+    focus: Option<usize>,
+    dir: Direction,
+    total: usize,
+) -> NavigateOutcome
+where
+    F: Fn(usize) -> GridLayout,
+{
     if total == 0 {
         return NavigateOutcome::Blocked;
     }
 
+    let mut count = 1;
+    let mut start = 0;
+    loop {
+        let capacity = layout_of(count - 1).capacity();
+        let end = (start + capacity).min(total);
+        if end >= total {
+            break;
+        }
+        start = end;
+        count += 1;
+    }
+    let page = page.min(count - 1);
+    let mut start = 0;
+    for index in 0..page {
+        start += layout_of(index).capacity();
+    }
+    let layout = layout_of(page);
     let capacity = layout.capacity();
-    let pages = page_count(total, capacity);
-    let page = page.min(pages - 1);
+    let end = (start + capacity).min(total);
 
     // Normalise the focus so that it always points inside `page`.
     let focus = match focus {
-        Some(focus) if page_of(focus, capacity) == page => focus,
-        _ => page * capacity,
+        Some(focus) if focus >= start && focus < end => focus,
+        _ => start,
     };
-    let cell = focus - page * capacity;
+    let cell = focus - start;
 
-    let visible_len = |page: usize| -> usize {
-        let start = page * capacity;
+    let visible_len = |start: usize, capacity: usize| -> usize {
         (start + capacity).min(total).saturating_sub(start)
     };
-    let len = visible_len(page);
+    let len = visible_len(start, capacity);
     if len == 0 {
         return NavigateOutcome::Blocked;
     }
     let cell = cell.min(len - 1);
 
     if let Some(target) = neighbour(layout, cell, dir, len) {
-        return NavigateOutcome::Moved { focus: page * capacity + target };
+        return NavigateOutcome::Moved { focus: start + target };
     }
 
     match dir {
@@ -998,12 +1034,14 @@ pub fn navigate(
         // to the bars above and below.
         Direction::Up | Direction::Down => NavigateOutcome::Blocked,
         Direction::Right => {
-            if page + 1 >= pages {
+            if page + 1 >= count {
                 NavigateOutcome::Blocked
             } else {
                 let next = page + 1;
-                let cell = page_entry(layout, cell, true, visible_len(next));
-                NavigateOutcome::PageTurned { page: next, focus: next * capacity + cell }
+                let next_start = end;
+                let next_len = visible_len(next_start, layout_of(next).capacity());
+                let cell = page_entry(layout, cell, true, next_len);
+                NavigateOutcome::PageTurned { page: next, focus: next_start + cell }
             }
         }
         Direction::Left => {
@@ -1011,8 +1049,13 @@ pub fn navigate(
                 NavigateOutcome::Blocked
             } else {
                 let previous = page - 1;
-                let cell = page_entry(layout, cell, false, visible_len(previous));
-                NavigateOutcome::PageTurned { page: previous, focus: previous * capacity + cell }
+                let mut previous_start = 0;
+                for index in 0..previous {
+                    previous_start += layout_of(index).capacity();
+                }
+                let previous_len = visible_len(previous_start, layout_of(previous).capacity());
+                let cell = page_entry(layout, cell, false, previous_len);
+                NavigateOutcome::PageTurned { page: previous, focus: previous_start + cell }
             }
         }
     }

@@ -80,7 +80,19 @@ impl XgViewApp {
         // The grid, the page and the cursor all belong to the orientation
         // being drawn. Turning the wall parks this side before the other side
         // is loaded, so neither can overwrite the other's place.
-        self.config.group_mut().set_view(self.orientation.is_portrait(), layout, page, focus);
+        //
+        // The per-page grids are written back only while the mode is on: a wall
+        // that has the mode off never restored them into the planner, and
+        // copying the planner's empty list back would erase what the
+        // configuration kept for the day the switch goes on again.
+        let portrait = self.orientation.is_portrait();
+        let layouts = (self.config.workspace && !portrait)
+            .then(|| self.scheduler.layouts().to_vec());
+        let group = self.config.group_mut();
+        group.set_view(portrait, layout, page, focus);
+        if let Some(layouts) = layouts {
+            group.page_layouts = layouts;
+        }
     }
 
     pub(super) fn save_now(&mut self) {
@@ -642,7 +654,14 @@ impl XgViewApp {
             // The document being imported carries its own advanced layout mode;
             // the planner has to hear about it before the first schedule, the
             // same way it does at start-up.
-            self.scheduler.set_page_layouts_enabled(self.config.workspace);
+            let portrait = self.orientation.is_portrait();
+            self.scheduler
+                .set_page_layouts_enabled(self.config.workspace && !portrait);
+            self.scheduler.restore_layouts(if portrait {
+                Vec::new()
+            } else {
+                self.config.group().page_layouts.clone()
+            });
             // Cameras no longer on the wall's plan. A scheduler built from
             // scratch remembers no plan, so the first `refresh` can only say
             // what to start: a channel that is on the new page is activated and

@@ -216,7 +216,10 @@ impl XgViewApp {
                 .tracked(ui.checkbox(&mut workspace, monitor_i18n::tr("settings-workspace")));
             if response.changed() {
                 self.config.workspace = workspace;
-                self.scheduler.set_page_layouts_enabled(workspace);
+                // Per-page grids belong to the landscape side; a phone standing
+                // upright keeps the single grid it has.
+                self.scheduler
+                    .set_page_layouts_enabled(workspace && !self.is_portrait());
                 dirty = true;
             }
             ui.label(

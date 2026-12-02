@@ -67,9 +67,16 @@ impl XgViewApp {
     pub(super) fn park_group_view(&mut self) {
         let (layout, page, focus) =
             (self.scheduler.layout(), self.scheduler.page(), self.scheduler.focus());
-        self.config
-            .group_mut()
-            .set_view(self.orientation.is_portrait(), layout, page, focus);
+        let portrait = self.orientation.is_portrait();
+        // The per-page grids are part of the view being parked, but they only
+        // exist on the landscape side; upright keeps the single grid the view
+        // already carries.
+        let layouts = (!portrait).then(|| self.scheduler.layouts().to_vec());
+        let group = self.config.group_mut();
+        group.set_view(portrait, layout, page, focus);
+        if let Some(layouts) = layouts {
+            group.page_layouts = layouts;
+        }
     }
 
     /// Loads the active group's view into the scheduler. The cameras follow on
@@ -91,7 +98,16 @@ impl XgViewApp {
         // the one being left would otherwise have its page and its focus cut
         // down to the old size - and `sync` would write the loss back.
         self.scheduler.set_channel_count(self.config.enabled_count());
-        self.scheduler.set_layout(layout);
+        // Whatever the group being left kept is replaced whole, and the mode
+        // follows: per-page grids belong to the landscape side.
+        let portrait = self.orientation.is_portrait();
+        self.scheduler.set_page_layouts_enabled(self.config.workspace && !portrait);
+        self.scheduler.restore_layouts(if portrait {
+            Vec::new()
+        } else {
+            self.config.group().page_layouts.clone()
+        });
+        self.scheduler.set_base_layout(layout);
         self.scheduler.set_page(page);
         self.scheduler.set_focus(focus);
         self.needs_sync = true;

@@ -1,3 +1,4 @@
+use crate::config::LayoutScope;
 use crate::layout::{self, Direction, GridLayout, NavigateOutcome, PageInfo};
 use crate::model::{
     TalkMode,CameraSource, ConnectionMode, RtspTransport, StreamKind};
@@ -359,11 +360,59 @@ impl Scheduler {
     }
 
     pub fn page_count(&self) -> usize {
-        layout::page_count(self.channel_count, self.layout.capacity())
+        let mut count = 1;
+        let mut start = 0;
+        loop {
+            let capacity = self.layout_at(count - 1).capacity();
+            let end = (start + capacity).min(self.channel_count);
+            if end >= self.channel_count {
+                return count;
+            }
+            start = end;
+            count += 1;
+        }
     }
 
     pub fn page_info(&self) -> PageInfo {
-        layout::page_info(self.page, self.layout, self.channel_count)
+        self.info_at(self.page)
+    }
+
+    /// Where page `page` starts and ends, and how many cells it holds.
+    ///
+    /// Two linear passes and no allocation: this runs for every window on every
+    /// frame, and once per page the widths can differ it cannot be a
+    /// multiplication any more. The first pass counts the pages by walking the
+    /// channels through them, the second walks to the one asked for, which is
+    /// clamped to the last page.
+    pub fn info_at(&self, page: usize) -> PageInfo {
+        self.page_layout_info(page, self.channel_count)
+    }
+
+    /// [`Self::info_at`] against a channel count the caller already has.
+    ///
+    /// A schedule is built from the camera list it is handed, which is the same
+    /// list the channel count was taken from - passing it in only keeps the two
+    /// from disagreeing if a refresh ever runs between the two.
+    fn page_layout_info(&self, page: usize, total: usize) -> PageInfo {
+        let mut count = 1;
+        let mut start = 0;
+        loop {
+            let capacity = self.layout_at(count - 1).capacity();
+            let end = (start + capacity).min(total);
+            if end >= total {
+                break;
+            }
+            start = end;
+            count += 1;
+        }
+        let page = page.min(count - 1);
+        let mut start = 0;
+        for index in 0..page {
+            start += self.layout_at(index).capacity();
+        }
+        let capacity = self.layout_at(page).capacity();
+        let end = (start + capacity).min(total);
+        PageInfo { page, page_count: count, capacity, total, start, end }
     }
 
     pub fn is_zoomed(&self) -> bool {
@@ -398,15 +447,56 @@ impl Scheduler {
         self.suspended
     }
 
-    pub fn set_layout(&mut self, layout: GridLayout) {
+    /// Applies a layout the viewer just chose.
+    ///
+    /// Where it lands depends on the mode and on the scope the settings hold:
+    /// with the per-page grids off, or with every page in scope, the group's
+    /// own grid takes it and the per-page ones are dropped - the viewer has
+    /// just said they want no difference between pages. Otherwise only the page
+    /// on screen takes it, and the group's grid follows along as the base every
+    /// unset page falls back to.
+    ///
+    /// The test is the mode flag, not whether the list is empty: the first
+    /// layout press after turning the mode on must land on the page, and a list
+    /// that happens to be empty would send it to the base instead - the exact
+    /// confusion the community patch caused.
+    pub fn set_layout(&mut self, layout: GridLayout, scope: LayoutScope) {
+        if !self.page_layouts_enabled || scope == LayoutScope::AllPages {
+            self.layout = layout;
+            self.page_layouts.clear();
+        } else {
+            self.set_page_layout(self.page, layout);
+            self.layout = layout;
+        }
+        self.normalize();
+    }
+
+    /// Sets the group's own grid without touching the per-page ones.
+    ///
+    /// This is restoring a group, not a layout press: the base and the
+    /// per-page grids arrive together and neither may erase the other.
+    pub fn set_base_layout(&mut self, layout: GridLayout) {
         self.layout = layout;
         self.normalize();
     }
 
+    /// Gives one page its own grid, leaving the others on the base.
+    ///
+    /// Gaps up to `page` are filled with `None` rather than with the current
+    /// base: a page nobody set apart must keep following the base, not freeze
+    /// the grid that happened to be up when its neighbour was set.
+    pub fn set_page_layout(&mut self, page: usize, layout: GridLayout) {
+        if self.page_layouts.len() <= page {
+            self.page_layouts.resize(page + 1, None);
+        }
+        self.page_layouts[page] = Some(layout);
+        self.normalize();
+    }
+
     /// Cycles 1x1 -> 2x2 -> 3x3 -> 4x4 (or the reverse).
-    pub fn cycle_layout(&mut self, forward: bool) {
+    pub fn cycle_layout(&mut self, forward: bool, scope: LayoutScope) {
         let layout = if forward { self.layout.next() } else { self.layout.prev() };
-        self.set_layout(layout);
+        self.set_layout(layout, scope);
     }
 
     pub fn set_page(&mut self, page: usize) -> bool {
@@ -453,7 +543,13 @@ impl Scheduler {
 
     /// Moves the focus; turns the page when the focus leaves the current page.
     pub fn navigate(&mut self, dir: Direction) -> NavigateOutcome {
-        let outcome = layout::navigate(self.layout, self.page, self.focus, dir, self.channel_count);
+        let outcome = layout::navigate_with(
+            |page| self.layout_at(page),
+            self.page,
+            self.focus,
+            dir,
+            self.channel_count,
+        );
         match outcome {
             NavigateOutcome::Moved { focus } => self.focus = Some(focus),
             NavigateOutcome::PageTurned { page, focus } => {
@@ -553,8 +649,27 @@ impl Scheduler {
         };
         self.focus = Some(next);
         self.zoom = Some(next);
-        self.page = layout::page_of(next, self.layout.capacity());
+        self.page = self.page_of(next);
         true
+    }
+
+    /// The page a channel is shown on.
+    ///
+    /// Walking the pages rather than dividing: once each page has its own grid,
+    /// the width of the page a channel falls on is not the width of a fixed
+    /// one.
+    pub fn page_of(&self, index: usize) -> usize {
+        let mut start = 0;
+        let mut page = 0;
+        loop {
+            let capacity = self.layout_at(page).capacity();
+            let end = (start + capacity).min(self.channel_count);
+            if index < end || end >= self.channel_count {
+                return page;
+            }
+            start = end;
+            page += 1;
+        }
     }
 
     pub fn toggle_zoom(&mut self) -> bool {
@@ -570,7 +685,8 @@ impl Scheduler {
     /// Builds the decoding schedule for the given (enabled) cameras.
     pub fn schedule(&self, cameras: &[CameraSource]) -> Schedule {
         let total = cameras.len();
-        let page_info = layout::page_info(self.page, self.layout, total);
+        let page_info = self.page_layout_info(self.page, total);
+        let layout = self.layout_at(page_info.page);
 
         let zoom = match self.zoom {
             Some(index) if index < total => Some(index),
@@ -602,7 +718,7 @@ impl Scheduler {
             }
             None => {
                 let indices: Vec<usize> = (page_info.start..page_info.end).collect();
-                let mut cells = vec![None; self.layout.capacity()];
+                let mut cells = vec![None; page_info.capacity];
                 for (slot, index) in indices.iter().enumerate() {
                     cells[slot] = Some(*index);
                 }
@@ -661,7 +777,7 @@ impl Scheduler {
             .collect();
 
         Schedule {
-            layout: self.layout,
+            layout,
             page: page_info.page,
             page_info,
             zoom,
@@ -1098,5 +1214,100 @@ mod tests {
         assert_eq!(scheduler.layout_at(0), GridLayout::G2x2);
         // Off does not forget: the grid is still there for the day it goes back on.
         assert_eq!(scheduler.layouts(), &[Some(GridLayout::G3x3)]);
+    }
+
+    /// With no page given its own grid, every page lookup must be exactly the
+    /// arithmetic it was before pages could have grids - for every layout and
+    /// every length a wall can have.
+    #[test]
+    fn page_lookup_matches_the_old_arithmetic_for_every_layout() {
+        let mut layouts = GridLayout::ALL.to_vec();
+        layouts.extend(GridLayout::PORTRAIT);
+        for layout in layouts {
+            for total in 1..=64 {
+                let scheduler = Scheduler::new(layout, 0, Some(0), total);
+                assert_eq!(
+                    scheduler.page_count(),
+                    layout::page_count(total, layout.capacity()),
+                    "layout {layout:?} total {total}"
+                );
+                for page in 0..scheduler.page_count() {
+                    assert_eq!(
+                        scheduler.info_at(page),
+                        layout::page_info(page, layout, total),
+                        "layout {layout:?} total {total} page {page}"
+                    );
+                }
+                // A page past the end clamps to the last one, as before.
+                assert_eq!(
+                    scheduler.info_at(usize::MAX),
+                    layout::page_info(usize::MAX, layout, total),
+                );
+            }
+        }
+    }
+
+    /// Where a layout press lands: the base while the mode is off, the page on
+    /// screen while it is on, and the base again - with the per-page grids
+    /// dropped - when the scope says every page.
+    #[test]
+    fn a_layout_press_lands_where_the_mode_and_scope_say() {
+        let mut scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), 10);
+        scheduler.set_layout(GridLayout::G3x3, LayoutScope::ThisPage);
+        assert_eq!(scheduler.layout(), GridLayout::G3x3);
+        assert!(scheduler.layouts().is_empty(), "off stores nothing per page");
+
+        let mut scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), 10);
+        scheduler.set_page_layouts_enabled(true);
+        // A page that was given its own grid keeps it when a neighbour is
+        // changed; one that never was follows the base, which the press moved.
+        scheduler.set_page_layout(0, GridLayout::G2x2);
+        scheduler.set_page(1);
+        scheduler.set_layout(GridLayout::G4x4, LayoutScope::ThisPage);
+        assert_eq!(scheduler.layout_at(0), GridLayout::G2x2, "the other page is untouched");
+        assert_eq!(scheduler.layout_at(1), GridLayout::G4x4);
+        assert_eq!(scheduler.layout_at(2), GridLayout::G4x4);
+
+        scheduler.set_layout(GridLayout::G1x1, LayoutScope::AllPages);
+        assert!(scheduler.layouts().is_empty(), "every page means no overrides left");
+        assert_eq!(scheduler.layout_at(0), GridLayout::G1x1);
+        assert_eq!(scheduler.layout_at(1), GridLayout::G1x1);
+    }
+
+    /// A page can be set apart on its own, and the pages in between keep
+    /// following the base rather than freezing the grid that was up when the
+    /// neighbour was set.
+    #[test]
+    fn pages_between_the_base_and_a_set_page_follow_the_base() {
+        let mut scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), 40);
+        scheduler.set_page_layouts_enabled(true);
+        scheduler.set_page_layout(2, GridLayout::G1x1);
+        assert_eq!(
+            scheduler.layouts(),
+            &[None, None, Some(GridLayout::G1x1)]
+        );
+        assert_eq!(scheduler.layout_at(0), GridLayout::G2x2);
+
+        scheduler.set_base_layout(GridLayout::G4x4);
+        assert_eq!(scheduler.layout_at(0), GridLayout::G4x4);
+        assert_eq!(scheduler.layout_at(1), GridLayout::G4x4);
+        assert_eq!(scheduler.layout_at(2), GridLayout::G1x1, "its own grid survives");
+    }
+
+    /// Turning the mode off stops reading the kept grids, and a press while it
+    /// is off - which is the viewer saying they want one grid - drops them.
+    #[test]
+    fn grids_kept_per_page_are_ignored_and_dropped_while_the_mode_is_off() {
+        let mut scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), 10);
+        scheduler.set_page_layouts_enabled(true);
+        scheduler.set_page_layout(1, GridLayout::N10);
+        assert_eq!(scheduler.layout_at(1), GridLayout::N10);
+        assert_eq!(scheduler.layout(), GridLayout::G2x2, "the base itself did not move");
+
+        scheduler.set_page_layouts_enabled(false);
+        assert_eq!(scheduler.layout_at(1), GridLayout::G2x2, "nothing reads it now");
+        scheduler.set_layout(GridLayout::G3x3, LayoutScope::ThisPage);
+        assert_eq!(scheduler.layout_at(1), GridLayout::G3x3);
+        assert!(scheduler.layouts().is_empty(), "the press unifies the pages");
     }
 }
