@@ -3,6 +3,7 @@
 //! * [`app`]     – application state, navigation, render loop.
 //! * [`controls`] – value controls that adjust with the sideways keys.
 //! * [`dialogs`] – device discovery and camera import dialogs.
+//! * [`displays`] – the screens a window may stand on (Windows).
 //! * [`fonts`]   – system font fallback for the characters egui does not ship.
 //! * [`grid`]    – grid geometry and tile painting.
 //! * [`icons`]   – the shapes the controls carry.
@@ -26,6 +27,7 @@ pub(crate) mod backend;
 pub mod blackout;
 pub mod controls;
 pub mod dialogs;
+pub mod displays;
 #[cfg(juanz)]
 #[path = "../../../priv/juanz/mod.rs"]
 pub mod juanz;

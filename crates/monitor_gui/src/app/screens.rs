@@ -15,7 +15,9 @@
 
 use super::*;
 
-use monitor_core::workspace::{WindowRect, WindowState, WindowsFile};
+use monitor_core::workspace::{
+    self, Placement, Screen, WindowRect, WindowState, WindowsFile,
+};
 
 /// How many windows the wall may have open at once.
 ///
@@ -27,11 +29,19 @@ pub(super) const MAX_WINDOWS: usize = 4;
 /// The smallest a window may be.
 ///
 /// The bar is one row of controls and needs this much before it would have to
-/// wrap; a wrapped bar costs a row of the wall to say nothing more.
-const MIN_SIZE: egui::Vec2 = egui::vec2(420.0, 270.0);
+/// wrap; a wrapped bar costs a row of the wall to say nothing more. The number
+/// lives with the placement rules, which have to squeeze a saved rectangle into
+/// a screen and may not squeeze it below this.
+const MIN_SIZE: egui::Vec2 = egui::vec2(
+    monitor_core::workspace::MIN_WINDOW.0,
+    monitor_core::workspace::MIN_WINDOW.1,
+);
 
 /// The size a window opens at.
-const DEFAULT_SIZE: egui::Vec2 = egui::vec2(960.0, 540.0);
+const DEFAULT_SIZE: egui::Vec2 = egui::vec2(
+    monitor_core::workspace::DEFAULT_WINDOW.0,
+    monitor_core::workspace::DEFAULT_WINDOW.1,
+);
 
 /// How long a change waits before the window memory is written.
 ///
@@ -39,6 +49,55 @@ const DEFAULT_SIZE: egui::Vec2 = egui::vec2(960.0, 540.0);
 /// would churn the disk for nothing, and the last one is the only one that
 /// matters.
 const WINDOW_WRITE_COALESCE: Duration = Duration::from_millis(800);
+
+/// How long the wall keeps looking for a display that was not there yet.
+///
+/// A machine switched on at the plug can take a second or two before every
+/// display answers: the HDMI run through an amplifier, the dock, the virtual
+/// display of a hypervisor. A window placed while its screen was missing would
+/// stay on the wrong one until a person moved it, which is exactly what an
+/// unattended wall cannot rely on.
+const RESTORE_SETTLE: Duration = Duration::from_secs(10);
+
+/// How often the displays are asked again while settling.
+const SETTLE_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How far a window may be from where the wall put it before the viewer is
+/// taken to have moved it.
+///
+/// The platform reports the window's own rectangle, decorations and all, so a
+/// couple of points of drift are its own doing. Beyond this, the viewer's hands
+/// have been on it, and the wall stops moving it back.
+const MOVED_TOLERANCE: f32 = 4.0;
+
+/// How long after the wall asks for a rectangle it stops being suspicious of
+/// what the platform reports.
+///
+/// A window does not move in the same frame it is asked to: the platform has to
+/// carry the request out, and until it has the old rectangle comes back - which
+/// would read as the viewer having dragged it.
+const SETTLE_QUIET: Duration = Duration::from_secs(2);
+
+/// How long a rectangle has to keep disagreeing with the wall's belief before
+/// the viewer is taken to have moved the window.
+///
+/// A drag reports a new rectangle every frame and never repeats one, so it does
+/// not need long. The two readings a viewport hands back - the parent's pass and
+/// its own - alternate between the same pair and would keep any per-frame test
+/// rattling; staying power is what tells them apart.
+const MOVED_TOLERANCE_TIME: Duration = Duration::from_millis(700);
+
+/// Where the wall is in putting its windows back.
+///
+/// The windows are opened before the first frame, so a start looks settled
+/// rather than jumping into place. The second phase is for the displays that
+/// were not there yet; when it ends, moving stops for good - a wall somebody is
+/// watching must not rearrange itself under them.
+pub(super) enum RestorePhase {
+    Initial,
+    Settling { until: Instant, checked: Instant },
+    Done,
+}
 
 /// One window, apart from the state it borrows while it is painted.
 pub(super) struct WallWindow {
@@ -68,6 +127,37 @@ pub(super) struct WallWindow {
     /// window is full screen, where the rectangle is the screen's and would
     /// take the window's own size and place away.
     geometry: Option<egui::Rect>,
+    /// What the file said about this window, kept while the wall is still
+    /// waiting to see whether the display it belongs on turns up.
+    saved: Option<WindowState>,
+    /// The screen it belongs on, while the wall knows.
+    screen: Option<usize>,
+    /// True while it stands on a fallback screen: what is here is not where it
+    /// belongs, and must not be written back over where it belongs.
+    degraded: bool,
+    /// The viewer has moved or resized it. From then on the wall keeps out of
+    /// the way, and what the viewer chose is what is remembered.
+    moved: bool,
+    /// Whether the platform has been told it is full screen yet.
+    fullscreen_sent: bool,
+    /// Commands to hand this window on its next frame: a window cannot be moved
+    /// from outside its own viewport.
+    pending: Vec<egui::ViewportCommand>,
+    /// A move in progress, for a window that already exists.
+    ///
+    /// It takes two frames, and that is not an accident. The platform carries
+    /// out what it is given in points using the scaling the window has at that
+    /// moment: the position is acted on while the window is still on the screen
+    /// it is leaving, so it has to be given in that screen's points; the size is
+    /// acted on after the window has arrived, so it has to be given in the new
+    /// screen's. One frame each, and the window comes out the same apparent
+    /// size on either screen.
+    pending_move: Option<PendingMove>,
+    /// When the wall last put it somewhere, so the platform has a moment to
+    /// carry the request out before what it reports is read as a drag.
+    placed_at: Instant,
+    /// When the rectangle first disagreed with the wall's belief, if it does.
+    drift_since: Option<Instant>,
 }
 
 impl WallWindow {
@@ -79,29 +169,105 @@ impl WallWindow {
     /// What has to survive a restart: where it stood, whether it was full
     /// screen, and the page the viewer chose - the wish, not the clamp, so a
     /// page hidden by a layout change is still the page it goes back to.
-    fn state(&self) -> WindowState {
-        WindowState {
-            geometry: self.geometry.map(|rect| WindowRect {
-                x: rect.min.x,
-                y: rect.min.y,
-                width: rect.width(),
-                height: rect.height(),
-            }),
+    ///
+    /// A window standing on a fallback screen reports what the file already
+    /// said about it: a display switched off at the plug is not a wall
+    /// rearranged, and writing the fallback down would lose the arrangement for
+    /// good (6.4.1 ⑥). Once the viewer has moved it, their hands win.
+    fn state(&self, screens: &[Screen], remembers_place: bool) -> WindowState {
+        if !remembers_place {
+            // Nothing was positioned by this program, so there is nothing to
+            // remember about where it stands - and recording a rectangle that
+            // was never applied would be a promise nothing keeps.
+            return WindowState { fullscreen: self.fullscreen, ..Default::default() };
+        }
+        if self.degraded && !self.moved {
+            let mut state = self.saved.clone().unwrap_or_default();
+            state.fullscreen = self.fullscreen;
+            return state;
+        }
+        // To whole points. The platform reports half-point positions and sizes,
+        // so a window that has not moved comes back a little different every
+        // start - which would be a write for nothing, and a file that never
+        // settles. A point is finer than anyone can see.
+        let geometry = self.geometry.map(|rect| WindowRect {
+            x: rect.min.x.round(),
+            y: rect.min.y.round(),
+            width: rect.width().round(),
+            height: rect.height().round(),
+        });
+        let mut state = WindowState {
+            geometry,
             fullscreen: self.fullscreen,
             ..Default::default()
+        };
+        if let Some(rect) = geometry {
+            // The screen showing most of it, not the first one it touches: a
+            // window straddling the join between two displays belongs to the
+            // one it is mostly on.
+            if let Some(index) = workspace::screen_at(rect, screens) {
+                let screen = &screens[index];
+                state.monitor = screen.name.clone();
+                state.monitor_edid = screen.id.clone();
+                state.monitor_rect =
+                    Some([screen.work.x, screen.work.y, screen.work.width, screen.work.height]);
+                state.fraction = Some(workspace::fraction_of(rect, screen));
+            }
         }
+        state
     }
 
-    fn restore(id: u64, page: usize, state: &WindowState) -> Self {
+    fn restore(id: u64, page: usize, state: &WindowState, remembers_place: bool) -> Self {
         let mut window = Self::new(id, page);
-        window.geometry = state.geometry.map(|rect| {
-            egui::Rect::from_min_size(
-                egui::pos2(rect.x, rect.y),
-                egui::vec2(rect.width, rect.height),
-            )
-        });
+        // A compositor that places windows itself would ignore the request, so
+        // the window is not given one: only the count, the page and the full
+        // screen flag are honoured there, and those it can honour.
+        if remembers_place {
+            window.geometry = state.geometry.map(rect_to_egui);
+        }
         window.fullscreen = state.fullscreen;
+        window.saved = Some(state.clone());
         window
+    }
+
+    /// Records where the window belongs, for one that does not exist yet.
+    ///
+    /// The builder is given this rectangle when the viewport is created, and
+    /// the platform creates the window on the screen that rectangle names - so
+    /// nothing has to be moved afterwards, and a start does not show a window
+    /// jumping into place.
+    fn place(&mut self, placement: Placement) {
+        self.geometry = Some(rect_to_egui(placement.rect));
+        self.screen = Some(placement.screen);
+        self.degraded = placement.degraded;
+        self.moved = false;
+        self.placed_at = Instant::now();
+        self.drift_since = None;
+        self.fullscreen_sent = false;
+    }
+
+    /// Moves a window that is already up, for a display that turned up late.
+    fn move_to(&mut self, placement: Placement) {
+        // A full screen window has to leave full screen to be moved: the
+        // platform will not move one, and its rectangle is the screen's.
+        if self.fullscreen {
+            self.pending.push(egui::ViewportCommand::Fullscreen(false));
+        }
+        self.pending_move = Some(PendingMove {
+            rect: placement.rect,
+            scale: placement.scale,
+            positioned: false,
+        });
+        if self.fullscreen {
+            self.pending.push(egui::ViewportCommand::Fullscreen(true));
+        }
+        self.geometry = Some(rect_to_egui(placement.rect));
+        self.screen = Some(placement.screen);
+        self.degraded = placement.degraded;
+        self.moved = false;
+        self.placed_at = Instant::now();
+        self.drift_since = None;
+        self.fullscreen_sent = self.fullscreen;
     }
 
     fn new(id: u64, page: usize) -> Self {
@@ -125,8 +291,44 @@ impl WallWindow {
             title: String::new(),
             idle_since: Instant::now(),
             geometry: None,
+            saved: None,
+            screen: None,
+            degraded: false,
+            moved: false,
+            fullscreen_sent: false,
+            pending: Vec::new(),
+            pending_move: None,
+            placed_at: Instant::now(),
+            drift_since: None,
         }
     }
+}
+
+/// A window being moved from one screen to another, one frame at a time.
+struct PendingMove {
+    /// Where it goes, in points at the target screen's scaling.
+    rect: WindowRect,
+    /// That screen's scaling, for the frame that gives the position in physical
+    /// pixels.
+    scale: f32,
+    /// Whether the position has been sent: the size goes on the frame after.
+    positioned: bool,
+}
+
+fn rect_of(rect: egui::Rect) -> WindowRect {
+    WindowRect {
+        x: rect.min.x,
+        y: rect.min.y,
+        width: rect.width(),
+        height: rect.height(),
+    }
+}
+
+fn rect_to_egui(rect: WindowRect) -> egui::Rect {
+    egui::Rect::from_min_size(
+        egui::pos2(rect.x, rect.y),
+        egui::vec2(rect.width, rect.height),
+    )
 }
 
 /// The wall's state a window borrows while it is painted.
@@ -173,9 +375,38 @@ impl XgViewApp {
         let page = (0..pages)
             .find(|page| !shown.contains(page))
             .unwrap_or(pages.saturating_sub(1));
+        // A display may have been plugged in since the last look: the window
+        // should go where the desk is now, not where it was at start up.
+        self.refresh_screens();
         let id = self.next_window_id;
         self.next_window_id += 1;
-        self.windows.push(WallWindow::new(id, page));
+        let mut window = WallWindow::new(id, page);
+        // Where to put it: the screens answer when the platform can be asked.
+        // When it cannot - a compositor places windows itself - the platform
+        // chooses, and the only thing worth saying is "not exactly on top of
+        // the wall".
+        let open: Vec<WindowRect> = self
+            .windows
+            .iter()
+            .filter_map(|other| other.geometry)
+            .map(rect_of)
+            .collect();
+        match workspace::place_new_window(&self.screens, self.main_rect.map(rect_of), &open) {
+            Some(placement) => {
+                window.place(placement);
+            }
+            None => {
+                if let (Some(main), true) = (self.main_rect, self.caps.remembers_place()) {
+                    let step = 32.0 * (self.windows.len() as f32 + 1.0);
+                    let rect = egui::Rect::from_min_size(
+                        main.min + egui::vec2(step, step),
+                        DEFAULT_SIZE,
+                    );
+                    window.geometry = Some(rect);
+                }
+            }
+        }
+        self.windows.push(window);
         // The page it shows comes alive with it: the plan is the union of every
         // window's page, and this one has just joined it.
         self.needs_sync = true;
@@ -254,13 +485,17 @@ impl XgViewApp {
 
     /// Opens the windows the last run left behind.
     ///
-    /// Only the count, the pages and each window's own rectangle: which screen
-    /// a window belongs on is a question the platform answers, and this step
-    /// does not ask it yet. A wall that has never had a window opens none.
+    /// The count, each window's page, and where it stood. Where it stood is
+    /// worked out against the displays that are here now - the same display
+    /// under another name, a display of the same size in the same place, the
+    /// relative place inside it - so a change of resolution or of the desk's
+    /// arrangement still lands somewhere the viewer can see. A wall that has
+    /// never had a window opens none.
     pub(super) fn restore_windows(&mut self) {
         if !self.config.workspace {
             return;
         }
+        self.refresh_screens();
         let path = self.windows_path();
         let Some(file) = WindowsFile::load(&path) else {
             self.windows_persisted = Some(WindowsFile::default());
@@ -273,13 +508,99 @@ impl XgViewApp {
             let page = pages.get(index).copied().unwrap_or(0).min(total.saturating_sub(1));
             let id = self.next_window_id;
             self.next_window_id += 1;
-            self.windows.push(WallWindow::restore(id, page, state));
+            let mut window = WallWindow::restore(id, page, state, self.caps.remembers_place());
+            if let Some(placement) = file.place(index, &self.screens) {
+                window.place(placement);
+            }
+            self.windows.push(window);
         }
         if !self.windows.is_empty() {
             // Their pages are part of the plan from the first frame.
             self.needs_sync = true;
+            // A display can still be answering when the wall starts; the
+            // windows are watched for a few seconds in case it turns up.
+            self.restore_phase = RestorePhase::Settling {
+                until: Instant::now() + RESTORE_SETTLE,
+                checked: Instant::now(),
+            };
         }
         self.windows_persisted = Some(file);
+    }
+
+    /// Asks the platform which displays are here, when it can answer.
+    pub(super) fn refresh_screens(&mut self) {
+        if !self.caps.can_enumerate {
+            return;
+        }
+        let screens = crate::displays::screens();
+        if screens != self.screens {
+            self.screens = screens;
+        }
+    }
+
+    /// Keeps an eye on the displays for a few seconds after a start.
+    ///
+    /// A window that could not find the display it belongs on is put there the
+    /// moment that display answers - once. A window the viewer has touched is
+    /// left alone, and the whole watch ends after `RESTORE_SETTLE`: a wall in
+    /// use must not rearrange itself under the person watching it.
+    pub(super) fn settle_windows(&mut self) {
+        let RestorePhase::Settling { until, checked } = self.restore_phase else {
+            return;
+        };
+        if Instant::now() >= until {
+            self.restore_phase = RestorePhase::Done;
+            return;
+        }
+        if checked.elapsed() < SETTLE_INTERVAL {
+            return;
+        }
+        self.restore_phase = RestorePhase::Settling { until, checked: Instant::now() };
+        if !self.caps.can_enumerate {
+            self.restore_phase = RestorePhase::Done;
+            return;
+        }
+        let fresh = crate::displays::screens();
+        if fresh == self.screens {
+            return;
+        }
+        self.screens = fresh;
+        for window in &mut self.windows {
+            if window.moved {
+                continue;
+            }
+            let Some(saved) = window.saved.clone() else {
+                continue;
+            };
+            let Some(placement) = workspace::place_window(&saved, &self.screens) else {
+                continue;
+            };
+            // Only worth moving when it now belongs somewhere it is not.
+            if placement.degraded || window.screen == Some(placement.screen) {
+                continue;
+            }
+            let same_place = window
+                .geometry
+                .map(|rect| {
+                    (rect.min.x - placement.rect.x).abs() < 0.5
+                        && (rect.min.y - placement.rect.y).abs() < 0.5
+                })
+                .unwrap_or(false);
+            if same_place {
+                window.screen = Some(placement.screen);
+                window.degraded = false;
+                continue;
+            }
+            tracing::info!(
+                target: "xgview::workspace",
+                window = window.id,
+                screen = placement.screen,
+                "the display it belongs on answered; moving it there"
+            );
+            // The page it shows does not change, so the plan does not either:
+            // only the screen it is drawn on.
+            window.move_to(placement);
+        }
     }
 
     /// Where the window memory lives: beside the configuration.
@@ -290,7 +611,13 @@ impl XgViewApp {
     /// What the wall would write right now.
     fn window_snapshot(&self) -> WindowsFile {
         let mut file = WindowsFile::default();
-        file.set_windows(self.windows.iter().map(WallWindow::state).collect());
+        let remembers_place = self.caps.remembers_place();
+        file.set_windows(
+            self.windows
+                .iter()
+                .map(|window| window.state(&self.screens, remembers_place))
+                .collect(),
+        );
         file.group_pages = self.group_pages.clone();
         for (index, window) in self.windows.iter().enumerate() {
             file.set_page(self.config.active_index(), index, window.wanted_page);
@@ -411,6 +738,40 @@ impl XgViewApp {
                     closed = true;
                     return;
                 }
+                // Anything the wall decided from outside: a window cannot be
+                // moved from another window's frame, so it is asked here, in
+                // the order the decisions were made.
+                if let Some(mut moving) = window.pending_move.take() {
+                    if moving.positioned {
+                        // The window is on the new screen now, and this frame's
+                        // scaling is that screen's: the size it should have is
+                        // the one the placement asked for, in those points.
+                        child.send_viewport_cmd(egui::ViewportCommand::InnerSize(
+                            egui::vec2(moving.rect.width, moving.rect.height).max(MIN_SIZE),
+                        ));
+                    } else {
+                        // Still on the screen it is leaving, which is the
+                        // scaling this frame speaks: the place is given in
+                        // physical pixels, divided by that scaling.
+                        let now = child.pixels_per_point().max(0.1);
+                        child.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                            moving.rect.x * moving.scale / now,
+                            moving.rect.y * moving.scale / now,
+                        )));
+                        moving.positioned = true;
+                        window.pending_move = Some(moving);
+                    }
+                }
+                for command in window.pending.drain(..) {
+                    child.send_viewport_cmd(command);
+                }
+                if window.fullscreen && !window.fullscreen_sent {
+                    // After the rectangle is in place: a full screen window
+                    // fills the screen it is on, so the order decides which
+                    // screen that is.
+                    child.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
+                    window.fullscreen_sent = true;
+                }
                 if child.input(|input| input.viewport().focused.unwrap_or(false)) {
                     self.active_view = Some(window.id);
                 }
@@ -421,7 +782,7 @@ impl XgViewApp {
                 }
                 // Where the platform says the window is. Full screen answers
                 // with the screen, which is not the window's own size and place.
-                if !window.fullscreen {
+                if !window.fullscreen && self.caps.remembers_place() {
                     let (outer, inner) = child.input(|input| {
                         (input.viewport().outer_rect, input.viewport().inner_rect)
                     });
@@ -432,7 +793,46 @@ impl XgViewApp {
                         // frame's window bigger than the last by its decorations.
                         let rect = egui::Rect::from_min_size(outer.min, inner.size());
                         if rect.width() >= MIN_SIZE.x && rect.height() >= MIN_SIZE.y {
-                            window.geometry = Some(rect);
+                            let known = window.geometry;
+                            let moved_away = known.is_some_and(|known| {
+                                (known.min.x - rect.min.x).abs() > MOVED_TOLERANCE
+                                    || (known.min.y - rect.min.y).abs() > MOVED_TOLERANCE
+                                    || (known.width() - rect.width()).abs() > MOVED_TOLERANCE
+                                    || (known.height() - rect.height()).abs() > MOVED_TOLERANCE
+                            });
+                            if !moved_away {
+                                // Where the wall expects it. Nothing to decide.
+                                window.drift_since = None;
+                                window.geometry = Some(rect);
+                            } else if window.placed_at.elapsed() > SETTLE_QUIET {
+                                // A rectangle that disagrees with the wall's
+                                // belief is either the viewer's hands or the
+                                // platform's bookkeeping, and the two are told
+                                // apart by staying power: a drag keeps reporting
+                                // a *different* rectangle every frame, while the
+                                // two views a viewport is drawn from alternate
+                                // between the same pair and never settle on
+                                // anything. So a disagreement is believed only
+                                // once it has held for a while.
+                                let since = *window.drift_since.get_or_insert_with(Instant::now);
+                                if since.elapsed() > MOVED_TOLERANCE_TIME {
+                                    if !window.moved {
+                                        tracing::info!(
+                                            target: "xgview::workspace",
+                                            window = window.id,
+                                            "moved by hand; it will stay where it is put"
+                                        );
+                                    }
+                                    // The viewer's hands: the wall keeps out of
+                                    // the way, and what they chose is what is
+                                    // remembered - including the screen it is
+                                    // now on.
+                                    window.moved = true;
+                                    window.degraded = false;
+                                    window.drift_since = None;
+                                    window.geometry = Some(rect);
+                                }
+                            }
                         }
                     }
                 }

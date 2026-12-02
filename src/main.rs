@@ -37,6 +37,8 @@ Options:
   --install-autostart  Register XGView for start-on-boot and exit
   --remove-autostart   Remove the start-on-boot registration and exit
   --print-schedule     Print the resolved grid / channel schedule and exit
+  --workspace-doctor   Print the displays, the window memory and the placement
+                       the wall would give each window, then exit
   --supervise          Keep the viewer running: start it again if it dies
   --console            Open a console window for log output (Windows only)
   -h, --help           Print this help
@@ -64,6 +66,20 @@ fn main() -> Result<()> {
     #[cfg(windows)]
     unsafe {
         time_begin_period(1);
+    }
+
+    // Per-monitor scaling, declared before anything asks the system about a
+    // display. The windowing library sets this too, but only once it starts -
+    // and the switches that print and exit never get that far, so their
+    // rectangles would be the virtualised ones: a 200% display reported as
+    // 100%, which reads as a different desk entirely. Asking for exactly what
+    // the windowing library asks for keeps the two answers the same.
+    #[cfg(windows)]
+    unsafe {
+        use windows_sys::Win32::UI::HiDpi::{
+            SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
+        };
+        SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     }
 
     if args.iter().any(|arg| arg == "-h" || arg == "--help") {
@@ -104,6 +120,10 @@ fn main() -> Result<()> {
 
     if args.iter().any(|arg| arg == "--print-schedule") {
         print_schedule(&config, &config_path);
+        return Ok(());
+    }
+    if args.iter().any(|arg| arg == "--workspace-doctor") {
+        print_workspace(&config, &config_path);
         return Ok(());
     }
 
@@ -298,6 +318,97 @@ fn print_schedule(config: &AppConfig, path: &Path) {
         }
     }
 }
+
+/// Prints the displays this machine reports, the windows the wall remembers and
+/// where each of them would go, then exits.
+///
+/// The wall's placement rules are hard to check on a machine that cannot be
+/// lifted onto another desk: a display switched off at the plug, a resolution
+/// changed, a monitor moved to another port. This asks the same questions the
+/// start does, and says the answers, so a deployment that landed on the wrong
+/// screen can be diagnosed without reading a log.
+fn print_workspace(config: &AppConfig, path: &Path) {
+    use monitor_core::workspace::{self, WindowsFile};
+
+    cli_print(&format!("configuration : {}\n", path.display()));
+    let caps = workspace::caps();
+    cli_print(&format!(
+        "capabilities  : position {}, enumerate {}\n",
+        yes_no(caps.can_position),
+        yes_no(caps.can_enumerate)
+    ));
+
+    let screens = monitor_gui::displays::screens();
+    cli_print(&format!("displays      : {}\n", screens.len()));
+    for (index, screen) in screens.iter().enumerate() {
+        let work = screen.work_in_points();
+        cli_print(&format!(
+            "  #{index}  {:<14} {}{}\n",
+            screen.name.as_deref().unwrap_or("-"),
+            if screen.primary { "primary " } else { "" },
+            format_args!(
+                "{}x{} at ({}, {})  {:.0}%  work {}x{} pt",
+                screen.work.width,
+                screen.work.height,
+                screen.work.x,
+                screen.work.y,
+                screen.scale * 100.0,
+                work.width,
+                work.height
+            )
+        ));
+        if let Some(id) = &screen.id {
+            cli_print(&format!("      id {id}\n"));
+        }
+    }
+    for (name, description) in monitor_gui::displays::adapters() {
+        cli_print(&format!("  adapter {name}  {description}\n"));
+    }
+
+    let sidecar = WindowsFile::beside(path);
+    cli_print(&format!("\nwindow memory : {}\n", sidecar.display()));
+    if !config.workspace {
+        cli_print("  the advanced layout mode is off; windows are not remembered\n");
+        return;
+    }
+    let Some(file) = WindowsFile::load(&sidecar) else {
+        cli_print("  nothing remembered\n");
+        return;
+    };
+    cli_print(&format!("  {} window(s)\n", file.windows.len()));
+    for index in 0..file.windows.len() {
+        let state = &file.windows[index];
+        let page = file.pages(config.active_group).get(index).copied().unwrap_or(0);
+        match file.place(index, &screens) {
+            Some(placement) => {
+                cli_print(&format!(
+                    "  #{index} page {}: screen #{} at ({}, {}) {}x{} pt{}\n",
+                    page + 1,
+                    placement.screen,
+                    placement.rect.x.round(),
+                    placement.rect.y.round(),
+                    placement.rect.width.round(),
+                    placement.rect.height.round(),
+                    if placement.degraded { "  [fallback: its display is not here]" } else { "" }
+                ));
+            }
+            None => cli_print(&format!(
+                "  #{index} page {}: the platform places windows itself{}\n",
+                page + 1,
+                if state.geometry.is_some() { "" } else { ", nothing remembered" }
+            )),
+        }
+    }
+}
+
+fn yes_no(value: bool) -> &'static str {
+    if value {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
 
 /// Reads `--flag value` from the command line.
 fn flag_value(args: &[String], flag: &str) -> Option<String> {

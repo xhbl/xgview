@@ -108,12 +108,6 @@ pub const MIN_WINDOW: (f32, f32) = (420.0, 270.0);
 /// The size a window opens at when nothing is remembered.
 pub const DEFAULT_WINDOW: (f32, f32) = (960.0, 540.0);
 
-/// How far a window may hang off its screen and still count as being on it.
-///
-/// Used to decide whether a window the wall placed is still where it put it,
-/// not as a placement rule: a placed window is put wholly inside the work area.
-pub const VISIBLE_MARGIN: f32 = 24.0;
-
 /// One display, as the platform describes it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Screen {
@@ -217,6 +211,12 @@ pub struct Placement {
     pub rect: WindowRect,
     /// Which of the screens it landed on.
     pub screen: usize,
+    /// That screen's scaling, in physical pixels per point.
+    ///
+    /// Carried along because a window moved from another screen has to be told
+    /// where to go in physical pixels: the platform converts what it is given
+    /// with the scaling the window has *now*, which is the screen it is leaving.
+    pub scale: f32,
     /// True when the screen the window was saved on is not among the ones the
     /// platform reports, so what is placed is a fallback.
     ///
@@ -513,7 +513,13 @@ pub fn place_window(state: &WindowState, screens: &[Screen]) -> Option<Placement
     let screen = &screens[index];
     let mut rect = landing(state, screen, matched);
     rect = fit(rect, screen);
-    Some(Placement { rect, screen: index, degraded: !matched })
+    // A window that never named a display has nothing to miss: it came from a
+    // file written before displays were remembered, or from a platform that
+    // does not report them. Only a window whose own display is gone is a
+    // fallback.
+    let named_a_screen = state.monitor_edid.is_some() || state.monitor.is_some();
+    let degraded = named_a_screen && !matched;
+    Some(Placement { rect, screen: index, scale: screen.points_per_physical(), degraded })
 }
 
 /// Which screen the window belongs on, and whether that was decided on
@@ -654,15 +660,32 @@ pub fn place_new_window(
                     width: half,
                     height: main.height,
                 };
-                return Some(Placement { rect: fit(rect, screen), screen: 0, degraded: false });
+                let scale = screen.points_per_physical();
+        return Some(Placement { rect: fit(rect, screen), screen: 0, scale, degraded: false });
             }
         }
-        return Some(Placement { rect: cascade(&work, open.len()), screen: 0, degraded: false });
+        let scale = screen.points_per_physical();
+        return Some(Placement { rect: cascade(&work, open.len()), screen: 0, scale, degraded: false });
     }
     // The screen with the least on it. The wall counts as one window on the
     // screen it mostly covers, so the first new window does not join it.
     let mut load = vec![0usize; screens.len()];
-    for rect in main.iter().chain(open.iter()) {
+    match main {
+        Some(rect) => {
+            if let Some(index) = screen_at(rect, screens) {
+                load[index] += 1;
+            }
+        }
+        // Before the wall has drawn its first frame nobody knows which screen
+        // it is on, and the system's answer is the one it was put on: the
+        // primary display. Counting it keeps the first window off that screen.
+        None => {
+            if let Some(index) = screens.iter().position(|screen| screen.primary) {
+                load[index] += 1;
+            }
+        }
+    }
+    for rect in open {
         if let Some(index) = screen_at(*rect, screens) {
             load[index] += 1;
         }
@@ -686,7 +709,12 @@ pub fn place_new_window(
         .chain(main.iter())
         .filter(|rect| screen.overlap(**rect) > 0.0)
         .count();
-    Some(Placement { rect: fit(cascade_from(base, taken), screen), screen: index, degraded: false })
+    Some(Placement {
+        rect: fit(cascade_from(base, taken), screen),
+        screen: index,
+        scale: screen.points_per_physical(),
+        degraded: false,
+    })
 }
 
 /// Steps down and across from a starting rectangle, so a window never opens
@@ -1034,5 +1062,11 @@ mod tests {
         let second = place_new_window(&screens, Some(main), &[first.rect]).unwrap();
         assert_eq!(second.screen, 0, "the second screen is taken, so back to the first");
         assert_ne!(second.rect, main, "and not on top of the wall");
+
+        // Before the wall has drawn a frame its rectangle is not known, and the
+        // system will have put it on the primary display: the first window
+        // still goes to the other one.
+        let blind = place_new_window(&screens, None, &[]).unwrap();
+        assert_eq!(blind.screen, 1);
     }
 }

@@ -25,6 +25,7 @@ use monitor_core::model::{
 };
 use monitor_core::pipeline::{CallFailure, ChannelManager, Diagnostic, StreamEvent, StreamStats};
 use monitor_core::scheduler::{Scheduler, ViewDemand};
+use monitor_core::workspace::{self, Caps, Screen};
 use monitor_core::talk::{TalkRoute, ToneFailure};
 use monitor_core::{CameraSource, Direction};
 
@@ -1586,6 +1587,17 @@ pub struct XgViewApp {
     /// The wall's own rectangle on the desktop, in points, when the platform
     /// reports one. A new window is placed relative to it.
     main_rect: Option<Rect>,
+    /// The displays the windows may stand on, as the platform last described
+    /// them. Empty on a platform that places windows itself.
+    screens: Vec<Screen>,
+    /// What this build can do on the session it is running in.
+    ///
+    /// Read once, at start up: a session does not become Wayland while the wall
+    /// runs, and asking the environment every frame would be asking the same
+    /// question.
+    caps: Caps,
+    /// Where the wall is in putting its windows back.
+    restore_phase: RestorePhase,
     /// The window the layout picker was opened from, if it was opened from one.
     ///
     /// The picker is drawn on the screen that asked for it and writes the grid
@@ -1786,7 +1798,7 @@ mod recording;
 use download::{DownloadChoice, DownloadState};
 mod pickers;
 mod screens;
-use screens::WallWindow;
+use screens::{RestorePhase, WallWindow};
 mod settings;
 mod streams;
 mod wall;
@@ -2203,6 +2215,9 @@ impl XgViewApp {
             active_view: None,
             window_view: None,
             main_rect: None,
+            screens: Vec::new(),
+            caps: workspace::caps(),
+            restore_phase: RestorePhase::Initial,
             layout_picker_target: None,
             group_pages: Vec::new(),
             windows_persisted: None,
@@ -3231,6 +3246,10 @@ impl XgViewApp {
         }
         self.draw_chrome(ctx);
         self.draw_wall(ctx);
+        // A display that was still answering when the wall started has a few
+        // seconds to turn up, and a window that had to be placed without it is
+        // moved once it does.
+        self.settle_windows();
         // The wall's other windows paint into viewports of their own. Drawn
         // after the wall so the wall has laid itself out - a new window is
         // placed relative to it - and so a press on the wall is answered before

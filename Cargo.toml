@@ -39,7 +39,16 @@ monitor_gui = { path = "crates/monitor_gui" }
 monitor_i18n = { path = "crates/monitor_i18n" }
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Threading"] }
+windows-sys = { version = "0.52", features = [
+    "Win32_Foundation",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_Threading",
+    # Declaring per-monitor scaling before the windowing library starts, so the
+    # switches that print a schedule or a diagnosis see the same pixels the
+    # viewer will.
+    "Win32_UI_HiDpi",
+] }
 
 # The application icon and the version block are compiled into the
 # executable's resource section at link time. It is a build dependency because
@@ -59,7 +68,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "2.4.14"
+version = "2.4.15"
 authors = ["XHBL <newxhbl@hotmail.com>"]
 description = "A grid viewer for surveillance cameras"
 license = "MIT"
