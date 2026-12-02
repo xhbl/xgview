@@ -262,6 +262,14 @@ pub struct Scheduler {
     /// as it did before pages could have grids of their own, including the one
     /// that would otherwise read a list left over from a time the mode was on.
     page_layouts_enabled: bool,
+    /// The page the viewer asked for.
+    ///
+    /// `page` is this one clamped to the pages there are at this moment. A
+    /// layout or a camera list can take pages away and later give them back;
+    /// keeping the wish means the wall returns to the page the viewer chose
+    /// instead of sticking to the first one, which is what a wall that clamped
+    /// the wish itself did.
+    wanted_page: usize,
     page: usize,
     focus: Option<usize>,
     zoom: Option<usize>,
@@ -294,6 +302,7 @@ impl Scheduler {
             layout,
             page_layouts: Vec::new(),
             page_layouts_enabled: false,
+            wanted_page: page,
             page,
             focus,
             zoom: None,
@@ -515,6 +524,7 @@ impl Scheduler {
     pub fn set_page(&mut self, page: usize) -> bool {
         let target = page.min(self.page_count().saturating_sub(1));
         let changed = target != self.page;
+        self.wanted_page = target;
         self.page = target;
         self.normalize();
         changed
@@ -524,6 +534,7 @@ impl Scheduler {
         if self.page + 1 >= self.page_count() {
             return false;
         }
+        self.wanted_page = self.page + 1;
         self.page += 1;
         self.normalize();
         true
@@ -533,6 +544,7 @@ impl Scheduler {
         if self.page == 0 {
             return false;
         }
+        self.wanted_page = self.page - 1;
         self.page -= 1;
         self.normalize();
         true
@@ -567,6 +579,7 @@ impl Scheduler {
             NavigateOutcome::Moved { focus } => self.focus = Some(focus),
             NavigateOutcome::PageTurned { page, focus } => {
                 self.page = page;
+                self.wanted_page = page;
                 self.focus = Some(focus);
             }
             NavigateOutcome::Blocked => {}
@@ -663,6 +676,7 @@ impl Scheduler {
         self.focus = Some(next);
         self.zoom = Some(next);
         self.page = self.page_of(next);
+        self.wanted_page = self.page;
         true
     }
 
@@ -862,9 +876,11 @@ impl Scheduler {
     /// Clamps page / focus / zoom to the current channel count and layout.
     pub fn normalize(&mut self) {
         let pages = self.page_count();
-        if self.page >= pages {
-            self.page = pages - 1;
-        }
+        // The wish is kept, the drawn page is clamped: a layout that takes
+        // pages away only hides them, and giving them back returns the viewer
+        // to the page they chose.
+        self.wanted_page = self.wanted_page.min(crate::config::MAX_PAGES - 1);
+        self.page = self.wanted_page.min(pages - 1);
         if self.channel_count == 0 {
             self.focus = None;
             self.zoom = None;
@@ -1429,5 +1445,40 @@ mod tests {
         assert!(plan.mode_of(1).is_suspended(), "the magnified page's own rest is parked");
         assert_eq!(plan.mode_of(8), ChannelMode::Decode(StreamKind::Sub));
         assert_eq!(plan.mode_of(9), ChannelMode::Decode(StreamKind::Sub));
+    }
+
+    /// A page taken away by a layout change comes back when the pages do: the
+    /// wall clamps what it draws, not what the viewer asked for. Clamping the
+    /// wish is what left the community patch's second window stuck on the first
+    /// page for good.
+    #[test]
+    fn a_page_taken_away_is_remembered_and_comes_back() {
+        let mut scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), 10);
+        assert_eq!(scheduler.page_count(), 3);
+        scheduler.set_page(2);
+        assert_eq!(scheduler.page(), 2);
+
+        // Five cells over ten channels is two pages: the third has nowhere to
+        // show, so the wall stands on the last one.
+        scheduler.set_layout(GridLayout::N5, LayoutScope::AllPages);
+        assert_eq!(scheduler.page_count(), 2);
+        assert_eq!(scheduler.page(), 1, "clamped to the last page that exists");
+
+        scheduler.set_layout(GridLayout::G2x2, LayoutScope::AllPages);
+        assert_eq!(scheduler.page_count(), 3);
+        assert_eq!(scheduler.page(), 2, "the page the viewer chose is back");
+    }
+
+    /// A page turn is a wish too: the arrows move to the page that exists, and
+    /// that is the page the wall returns to afterwards.
+    #[test]
+    fn turning_a_page_moves_the_wish_with_it() {
+        let mut scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), 10);
+        assert!(scheduler.next_page());
+        assert_eq!(scheduler.page(), 1);
+        scheduler.set_layout(GridLayout::N5, LayoutScope::AllPages);
+        assert_eq!(scheduler.page(), 1);
+        scheduler.set_layout(GridLayout::G2x2, LayoutScope::AllPages);
+        assert_eq!(scheduler.page(), 1, "where the arrows left it, not the first page");
     }
 }
