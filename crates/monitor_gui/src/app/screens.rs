@@ -608,6 +608,33 @@ impl XgViewApp {
         WindowsFile::beside(&self.config_path)
     }
 
+    /// Forgets where the windows stood, on the viewer's word.
+    ///
+    /// The windows themselves stay where they are: what is cleared is the
+    /// memory, so the next start lays them out afresh instead of putting them
+    /// back somewhere the desk no longer has. The file and both of its copies
+    /// go, because a `.prev` left behind would be read as the memory.
+    pub(super) fn clear_window_memory(&mut self) {
+        let path = self.windows_path();
+        for extension in ["json", "json.prev", "json.tmp"] {
+            match std::fs::remove_file(path.with_extension(extension)) {
+                Ok(()) => {}
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => tracing::warn!(
+                    target: "xgview::workspace",
+                    path = %path.display(),
+                    %err,
+                    "cannot forget the window memory"
+                ),
+            }
+        }
+        // Whatever is on screen now is the new truth, and it will be written
+        // again as soon as it changes.
+        self.windows_persisted = None;
+        self.windows_dirty_at = None;
+        self.flash(monitor_i18n::tr("settings-workspace-forgotten"), ToastKind::Info);
+    }
+
     /// What the wall would write right now.
     fn window_snapshot(&self) -> WindowsFile {
         let mut file = WindowsFile::default();

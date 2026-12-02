@@ -219,12 +219,18 @@ impl XgViewApp {
                 // goes off: turning it back on finds the screens as they were.
                 if !workspace {
                     self.flush_windows();
+                    self.close_all_windows();
                 }
                 self.config.workspace = workspace;
                 // Per-page grids belong to the landscape side; a phone standing
                 // upright keeps the single grid it has.
                 self.scheduler
                     .set_page_layouts_enabled(workspace && !self.is_portrait());
+                // Switched back on: the screens the last run left behind come
+                // back, rather than the viewer having to open each one again.
+                if workspace {
+                    self.restore_windows();
+                }
                 dirty = true;
             }
             ui.label(
@@ -251,6 +257,14 @@ impl XgViewApp {
                         dirty = true;
                     }
                 });
+                ui.add_space(theme::space::XS);
+                // The one thing the viewer can do about a wall that opens its
+                // windows in the wrong places. It clears the memory, not the
+                // windows: they stay where they are until the next start.
+                let clear = ui.button(monitor_i18n::tr("settings-workspace-forget"));
+                if self.nav.tracked(clear).clicked() {
+                    self.clear_window_memory();
+                }
             }
         }
         ui.add_space(theme::space::S);
