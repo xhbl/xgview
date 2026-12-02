@@ -488,10 +488,35 @@ impl Scheduler {
             self.layout = layout;
             self.page_layouts.clear();
         } else {
+            // The pages this press is not about are given the grid they are
+            // drawn in before it lands. Without that they follow the group's
+            // grid, and the group's grid is what the press moves: a window
+            // showing one of them would change because a window on another page
+            // was given a new grid - the viewer asking for one page and getting
+            // several. The scope switch is how every page is asked for at once.
+            self.pin_layouts();
             self.set_page_layout(self.page, layout);
             self.layout = layout;
         }
         self.normalize();
+    }
+
+    /// Gives each page that follows the group's grid an entry of its own,
+    /// holding the grid it is drawn in now.
+    ///
+    /// The pages are the ones the wall has at this moment. A page that appears
+    /// later - a camera added, a grid that cuts the wall into more pages - has
+    /// no entry and follows the group's grid, which is the grid last pressed.
+    fn pin_layouts(&mut self) {
+        let pages = self.page_count();
+        if self.page_layouts.len() < pages {
+            self.page_layouts.resize(pages, None);
+        }
+        for page in 0..pages {
+            if self.page_layouts[page].is_none() {
+                self.page_layouts[page] = Some(self.layout);
+            }
+        }
     }
 
     /// Sets the group's own grid without touching the per-page ones.
@@ -503,11 +528,14 @@ impl Scheduler {
         self.normalize();
     }
 
-    /// Gives one page its own grid, leaving the others on the base.
+    /// Gives one page its own grid, leaving the others as they are.
     ///
-    /// Gaps up to `page` are filled with `None` rather than with the current
-    /// base: a page nobody set apart must keep following the base, not freeze
-    /// the grid that happened to be up when its neighbour was set.
+    /// Gaps up to `page` are filled with `None`, not with the grid that happened
+    /// to be up: this is the raw setter, used to restore what a configuration
+    /// holds, and a page without an entry is a page that follows the group's
+    /// grid. A layout press does not come here directly - it goes through
+    /// [`Self::set_layout`], which pins the other pages first, so that the grid
+    /// it moves cannot reach them.
     pub fn set_page_layout(&mut self, page: usize, layout: GridLayout) {
         if self.page_layouts.len() <= page {
             self.page_layouts.resize(page + 1, None);
@@ -517,8 +545,16 @@ impl Scheduler {
     }
 
     /// Cycles 1x1 -> 2x2 -> 3x3 -> 4x4 (or the reverse).
+    ///
+    /// Starts from the grid on screen, not the group's: with per-page grids a
+    /// page can be showing a different one, and stepping should move on from
+    /// what the viewer sees.
     pub fn cycle_layout(&mut self, forward: bool, scope: LayoutScope) {
-        let layout = if forward { self.layout.next() } else { self.layout.prev() };
+        let layout = if forward {
+            self.layout().next()
+        } else {
+            self.layout().prev()
+        };
         self.set_layout(layout, scope);
     }
 
@@ -1325,19 +1361,72 @@ mod tests {
 
         let mut scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), 10);
         scheduler.set_page_layouts_enabled(true);
-        // A page that was given its own grid keeps it when a neighbour is
-        // changed; one that never was follows the base, which the press moved.
+        // Every page keeps the grid it was drawn in; the press lands on one.
         scheduler.set_page_layout(0, GridLayout::G2x2);
         scheduler.set_page(1);
         scheduler.set_layout(GridLayout::G4x4, LayoutScope::ThisPage);
         assert_eq!(scheduler.layout_at(0), GridLayout::G2x2, "the other page is untouched");
         assert_eq!(scheduler.layout_at(1), GridLayout::G4x4);
-        assert_eq!(scheduler.layout_at(2), GridLayout::G4x4);
+        assert_eq!(scheduler.layout_at(2), GridLayout::G2x2, "so is the one after it");
 
         scheduler.set_layout(GridLayout::G1x1, LayoutScope::AllPages);
         assert!(scheduler.layouts().is_empty(), "every page means no overrides left");
         assert_eq!(scheduler.layout_at(0), GridLayout::G1x1);
         assert_eq!(scheduler.layout_at(1), GridLayout::G1x1);
+    }
+
+    /// A grid pressed on one page is that page's business alone: every page
+    /// beside it - including the ones that had never been given a grid of their
+    /// own and were following the group's - keeps the grid it is drawn in.
+    ///
+    /// This is what a window showing one page must be promised when a window
+    /// showing another page has its grid pressed.
+    #[test]
+    fn a_layout_press_leaves_every_other_page_drawn_as_it_was() {
+        let mut scheduler = Scheduler::new(GridLayout::G3x3, 0, Some(0), 40);
+        scheduler.set_page_layouts_enabled(true);
+        scheduler.set_page_layout(1, GridLayout::G2x2);
+        let pages = scheduler.page_count();
+        assert!(pages >= 5, "the wall needs pages that follow the group's grid");
+        let before: Vec<GridLayout> = (0..pages).map(|page| scheduler.layout_at(page)).collect();
+
+        scheduler.set_page(2);
+        scheduler.set_layout(GridLayout::G4x4, LayoutScope::ThisPage);
+
+        assert_eq!(scheduler.layout_at(2), GridLayout::G4x4, "the page pressed takes it");
+        let after = scheduler.page_count();
+        for page in 0..after.min(pages) {
+            if page != 2 {
+                assert_eq!(
+                    scheduler.layout_at(page),
+                    before[page],
+                    "page {page} was drawn {before:?} before the press"
+                );
+            }
+        }
+        // The group's own grid still follows the press: it is where a page that
+        // appears later - one more camera, one grid finer than any here - starts
+        // from.
+        assert_eq!(scheduler.layout_at(200), GridLayout::G4x4);
+    }
+
+    /// Stepping a grid starts from the one on screen, even when the group's
+    /// grid has moved on with a press on some other page.
+    #[test]
+    fn stepping_a_grid_starts_from_the_page_shown() {
+        let mut scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), 40);
+        scheduler.set_page_layouts_enabled(true);
+        scheduler.set_layout(GridLayout::G3x3, LayoutScope::ThisPage);
+        scheduler.set_page(1);
+        assert_eq!(scheduler.layout(), GridLayout::G2x2, "this page stayed behind");
+
+        scheduler.cycle_layout(true, LayoutScope::ThisPage);
+        assert_eq!(
+            scheduler.layout_at(1),
+            GridLayout::G3x3,
+            "one step forward from 2x2, not from the group's 3x3"
+        );
+        assert_eq!(scheduler.layout_at(0), GridLayout::G3x3, "the other page still has its own");
     }
 
     /// A page can be set apart on its own, and the pages in between keep
