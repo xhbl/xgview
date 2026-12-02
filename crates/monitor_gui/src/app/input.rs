@@ -1334,30 +1334,54 @@ impl XgViewApp {
         ctx.memory_mut(|memory| memory.request_focus(target));
     }
 
+    /// Walk the grid with the arrow keys, whichever surface owns the keys.
+    ///
+    /// The wall and a secondary window read the same keys against the same
+    /// planner. They differ only in *how* a step is delivered: the wall may have
+    /// to hand a media key to the window in front (`navigate_command`), while a
+    /// window's keys arrive in its own context with its page already borrowed,
+    /// so it steps its scheduler directly. Passing the step in keeps the order
+    /// and the blocked-edge test in one place; the caller decides what a blocked
+    /// up or down leads to, because its bars are its own.
+    ///
+    /// Returns the outcome of a vertical press that hit the top or bottom edge,
+    /// if any - the signal to hand the keys to the bar above or below.
+    pub(super) fn walk_grid<F>(&mut self, keys: &Keys, mut step: F) -> Option<Direction>
+    where
+        F: FnMut(&mut Self, Direction) -> NavigateOutcome,
+    {
+        if keys.left {
+            step(self, Direction::Left);
+        }
+        if keys.right {
+            step(self, Direction::Right);
+        }
+        let down_blocked = keys.down && step(self, Direction::Down) == NavigateOutcome::Blocked;
+        let up_blocked = keys.up && step(self, Direction::Up) == NavigateOutcome::Blocked;
+        if up_blocked {
+            Some(Direction::Up)
+        } else if down_blocked {
+            Some(Direction::Down)
+        } else {
+            None
+        }
+    }
+
     /// The wall's own arrows: they walk the grid, and the confirm key magnifies
     /// what has the focus.
     fn keys_of_the_grid(&mut self, ctx: &egui::Context, keys: &Keys) {
-        if keys.left {
-            self.navigate_command(Direction::Left);
-        }
-        if keys.right {
-            self.navigate_command(Direction::Right);
-        }
         // A window has no bar above or below its page to step into: a blocked
         // arrow there is the end of the walk, not an invitation to the wall's
         // own bars.
         let on_the_wall = self.active_view.is_none();
-        if keys.down
-            && self.navigate_command(Direction::Down) == NavigateOutcome::Blocked
-            && on_the_wall
-        {
-            self.hand_off(ctx, Bar::Status);
-        }
-        if keys.up
-            && self.navigate_command(Direction::Up) == NavigateOutcome::Blocked
-            && on_the_wall
-        {
-            self.hand_off(ctx, Bar::Toolbar);
+        if let Some(edge) = self.walk_grid(keys, |app, dir| app.navigate_command(dir)) {
+            if on_the_wall {
+                match edge {
+                    Direction::Up => self.hand_off(ctx, Bar::Toolbar),
+                    Direction::Down => self.hand_off(ctx, Bar::Status),
+                    _ => {}
+                }
+            }
         }
         if keys.enter {
             self.magnify_command();

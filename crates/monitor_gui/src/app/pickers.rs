@@ -43,6 +43,40 @@ pub(super) fn layout_picker_scopes() -> Vec<(&'static str, ScopeDef)> {
 }
 
 impl XgViewApp {
+    /// What the toolbar's "more layouts" button does, on either bar.
+    ///
+    /// `owner` is `None` for the wall and the window's id for a secondary bar.
+    /// One picker is shared by all of them, and `layout_picker_target` says who
+    /// owns it. A press toggles it shut when this bar owns it; otherwise it
+    /// takes the picker over, closing nothing but replacing the payload. The
+    /// two bars used to spell this out with opposite tests - the wall asked
+    /// "is the target empty", a window asked "is it me" - and a change to one
+    /// left the other handing the picker to nobody. Asking the same question
+    /// here, with the owner supplied, keeps the hand-off in one place.
+    pub(super) fn layout_picker_button(&mut self, more: &egui::Response, owner: Option<u64>) {
+        if !more.clicked() {
+            return;
+        }
+        let mine = self.layout_picker.is_open() && self.layout_picker_target == owner;
+        if mine {
+            self.layout_picker.close();
+            self.layout_picker_target = None;
+        } else {
+            // `open` replaces the payload, so a picker held by the other bar
+            // is taken over without an intervening close. The target says
+            // which bar paints it from the next frame on.
+            self.layout_picker.open(());
+            self.layout_picker_tab = None;
+            self.layout_picker_target = owner;
+        }
+        // Only for a press that came from the keyboard or a remote: a pointer
+        // does not move the focus anywhere else in this program, so it must
+        // not appear to move it here either. A close left no picker to focus.
+        self.layout_picker.from = (self.layout_picker.is_open()
+            && !more.clicked_by(egui::PointerButton::Primary))
+        .then_some(more.id);
+    }
+
     /// The picker that offers the layouts with no button of their own.
     ///
     /// A modal over the wall, the way "Add devices" is: it centres itself, its

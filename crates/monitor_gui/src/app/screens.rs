@@ -1417,13 +1417,7 @@ impl XgViewApp {
         }
 
         if keys.fullscreen {
-            window.fullscreen = !window.fullscreen;
-            window.fullscreen_sent = true;
-            window.bars_hidden_now = self.window_hides_on_fullscreen();
-            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(window.fullscreen));
-            // Full screen is a state of this window, kept in its sidecar row:
-            // leaving it on should come back full screen next time.
-            self.mark_dirty();
+            self.toggle_window_fullscreen(ctx, window);
         }
 
         if nav_owns {
@@ -1455,52 +1449,31 @@ impl XgViewApp {
             self.ring_aimed = true;
         }
 
-        // The page has the keyboard. Its tiles walk with the grid planner, and
-        // an arrow off the top or bottom steps into the window's own bar.
-        let direction = if keys.left {
-            Some(Direction::Left)
-        } else if keys.right {
-            Some(Direction::Right)
-        } else if keys.up {
-            Some(Direction::Up)
-        } else if keys.down {
-            Some(Direction::Down)
-        } else {
-            None
-        };
-        if let Some(direction) = direction {
-            let page = self.scheduler.page();
-            let focus = self.scheduler.focus();
-            match self.scheduler.navigate(direction) {
-                NavigateOutcome::Moved { .. } => {}
-                NavigateOutcome::PageTurned { .. } => {
-                    // Only the sideways arrows turn a page, and a window keeps
-                    // the one it was opened on: put the page and focus back.
-                    self.scheduler.set_page(page);
-                    self.scheduler.set_wanted_page(page);
-                    self.scheduler.set_focus(focus);
-                }
-                NavigateOutcome::Blocked => {
-                    // The vertical arrows stop at the wall: the planner says
-                    // `Blocked`, never `PageTurned`, for an Up or a Down off the
-                    // top or bottom cell. That block is exactly the wall's cue
-                    // to hand the keys to the bar above or below - see
-                    // `keys_of_the_grid` - and this window has its own bars to
-                    // hand them to. Reading `PageTurned` here instead left the
-                    // press swallowed and the focus standing on the grid.
-                    let to = if direction == Direction::Up {
-                        Some("toolbar")
-                    } else if direction == Direction::Down {
-                        Some("status")
-                    } else {
-                        None
-                    };
-                    if let Some(scope) = to {
-                        if let Some(id) = self.nav.first_in_scope(scope) {
-                            ctx.memory_mut(|memory| memory.request_focus(id));
-                        }
-                    }
-                }
+        // The page has the keyboard. Its tiles walk with the same planner the
+        // wall uses; only the step and what a blocked edge reaches are ours.
+        // A step that would turn the page is undone - a window shows the page
+        // it was opened on - which the step closure does as it goes.
+        let edge = self.walk_grid(&keys, |app, dir| {
+            let page = app.scheduler.page();
+            let focus = app.scheduler.focus();
+            let outcome = app.scheduler.navigate(dir);
+            if matches!(outcome, NavigateOutcome::PageTurned { .. }) {
+                app.scheduler.set_page(page);
+                app.scheduler.set_wanted_page(page);
+                app.scheduler.set_focus(focus);
+            }
+            outcome
+        });
+        // A vertical arrow off the top or bottom hands the keys to this
+        // window's own bar. The planner reports `Blocked` at the edge, never
+        // `PageTurned` - that is the wall's cue too, see `keys_of_the_grid`.
+        if let Some(scope) = match edge {
+            Some(Direction::Up) => Some("toolbar"),
+            Some(Direction::Down) => Some("status"),
+            _ => None,
+        } {
+            if let Some(id) = self.nav.first_in_scope(scope) {
+                ctx.memory_mut(|memory| memory.request_focus(id));
             }
         }
         if keys.back {
@@ -1557,33 +1530,13 @@ impl XgViewApp {
                                         }),
                                     );
                                     if fullscreen.clicked() {
-                                        window.fullscreen = !window.fullscreen;
-                                        window.fullscreen_sent = true;
-                                        window.bars_hidden_now = self.window_hides_on_fullscreen();
-                                        ui.ctx().send_viewport_cmd(egui::ViewportCommand::Fullscreen(
-                                            window.fullscreen,
-                                        ));
-                                        self.mark_dirty();
+                                        self.toggle_window_fullscreen(ui.ctx(), window);
                                     }
                                     items.push((fullscreen.id, fullscreen.rect));
                                 });
                                 self.name(&more, "toolbar-layout-more");
                                 items.push((more.id, more.rect));
-                                if more.clicked() {
-                                    if self.layout_picker.is_open()
-                                        && self.layout_picker_target == Some(window.id)
-                                    {
-                                        self.layout_picker.close();
-                                        self.layout_picker_target = None;
-                                    } else {
-                                        self.layout_picker.open(());
-                                        self.layout_picker_tab = None;
-                                        self.layout_picker_target = Some(window.id);
-                                        self.layout_picker.from = (!more
-                                            .clicked_by(egui::PointerButton::Primary))
-                                        .then_some(more.id);
-                                    }
-                                }
+                                self.layout_picker_button(&more, Some(window.id));
                                 for (response, layout) in layouts {
                                     self.name(&response, layout_hint(layout));
                                     items.push((response.id, response.rect));
@@ -1655,6 +1608,22 @@ impl XgViewApp {
         self.config.clean_view_fullscreen
             && self.config.chrome_idle_secs.is_finite()
             && self.config.chrome_idle_secs > 0.0
+    }
+
+    /// Flip a window's full screen, from F11 or from the bar's button.
+    ///
+    /// The two routes used to carry the same six lines, which is how they
+    /// drifted - one would hide the bar and the other forget to. There is one
+    /// answer: the flag the platform is told, the bar's first frame, and the
+    /// sidecar the state is kept in all change together here.
+    fn toggle_window_fullscreen(&mut self, ctx: &egui::Context, window: &mut WallWindow) {
+        window.fullscreen = !window.fullscreen;
+        window.fullscreen_sent = true;
+        window.bars_hidden_now = self.window_hides_on_fullscreen();
+        ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(window.fullscreen));
+        // Full screen is a state of this window, kept in its sidecar row:
+        // leaving it on should come back full screen next time.
+        self.mark_dirty();
     }
 }
 

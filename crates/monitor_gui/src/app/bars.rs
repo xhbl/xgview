@@ -665,33 +665,7 @@ impl XgViewApp {
         let ToolbarMoreBackPaint { items: drawn, more, back } = paint;
         items.extend(drawn);
         self.name(&more, "toolbar-layout-more");
-        if more.clicked() {
-            // The picker belongs to one bar at a time. A window's button hands
-            // it over by closing it and opening it on itself (see
-            // `window_toolbar`); the wall's button has to do the same in
-            // reverse. Without the target check a press here only shut a
-            // window's picker and left this bar with none - the two buttons
-            // disagreed about what a click means. Closing also clears the
-            // owner: `draw_windows` reads it to decide which bar paints the
-            // picker, and a stale one keeps it off both.
-            if self.layout_picker.is_open() && self.layout_picker_target.is_none() {
-                // It is this bar's own picker: the button toggles it shut.
-                self.layout_picker.close();
-            } else {
-                // Either none was up, or a window owned it. `open` replaces
-                // the payload, so this takes the picker over from that window
-                // and the cleared target gives it back to this bar to paint.
-                self.layout_picker_target = None;
-                self.layout_picker.open(());
-                self.layout_picker_tab = None;
-            }
-            // Only for a press that came from the keyboard or a remote: a
-            // pointer does not move the focus anywhere else in this program,
-            // so it must not appear to move it here either.
-            self.layout_picker.from = (self.layout_picker.is_open()
-                && !more.clicked_by(egui::PointerButton::Primary))
-            .then_some(more.id);
-        }
+        self.layout_picker_button(&more, None);
         if let Some(back) = back {
             self.name(&back, "toolbar-back-grid");
             if back.clicked() {
