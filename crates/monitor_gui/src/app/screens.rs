@@ -458,12 +458,6 @@ impl XgViewApp {
                         if self.layout_picker_target == Some(window.id) {
                             self.draw_layout_picker(ui.ctx());
                         }
-                        // The layout picker belongs to the screen it was
-                        // opened from: a viewer choosing a grid in a window
-                        // should see the grid they are choosing.
-                        if self.layout_picker_target == Some(window.id) {
-                            self.draw_layout_picker(ui.ctx());
-                        }
                         self.return_view(&mut window, borrowed);
                     });
             });

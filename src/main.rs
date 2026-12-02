@@ -270,8 +270,7 @@ fn print_schedule(config: &AppConfig, path: &Path) {
             scheduler.restore_layouts(group.page_layouts.clone());
             let pages = scheduler.page_count();
             cli_print(&format!(
-                "  saved wall, standing on page {} of {pages}:
-",
+                "  saved wall, standing on page {} of {pages}:\n",
                 scheduler.page().min(pages - 1) + 1
             ));
             for page in 0..pages {
@@ -288,8 +287,7 @@ fn print_schedule(config: &AppConfig, path: &Path) {
                     })
                     .collect::<Vec<_>>();
                 cli_print(&format!(
-                    "    {:<4} page {}/{}: {} live channel(s) [{}]
-",
+                    "    {:<4} page {}/{}: {} live channel(s) [{}]\n",
                     scheduler.layout_at(page).label(),
                     page + 1,
                     pages,
