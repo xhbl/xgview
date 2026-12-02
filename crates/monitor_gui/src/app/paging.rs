@@ -133,7 +133,7 @@ impl XgViewApp {
             let outgoing = PageView {
                 layout,
                 first: info.start,
-                cells: grid::page_cells_at(layout, info.start, total),
+                cells: grid::page_cells(layout, info.start, total),
             };
             self.slide.start(if forward { 1.0 } else { -1.0 }, Some(outgoing));
             self.needs_sync = true;
@@ -165,7 +165,7 @@ impl XgViewApp {
             Some(PageView {
                 layout,
                 first: info.start,
-                cells: grid::page_cells_at(layout, info.start, total),
+                cells: grid::page_cells(layout, info.start, total),
             })
         } else {
             None

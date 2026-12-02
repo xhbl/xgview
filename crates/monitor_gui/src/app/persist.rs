@@ -82,13 +82,12 @@ impl XgViewApp {
         // being drawn. Turning the wall parks this side before the other side
         // is loaded, so neither can overwrite the other's place.
         //
-        // The per-page grids are written back only while the mode is on: a wall
-        // that has the mode off never restored them into the planner, and
-        // copying the planner's empty list back would erase what the
-        // configuration kept for the day the switch goes on again.
+        // The landscape side owns the per-page grids, whether the mode is on or
+        // not: they were restored into the planner when the group was loaded,
+        // and a layout press with the mode off drops them on purpose. Upright
+        // keeps none of them, so nothing is written back from there.
         let portrait = self.orientation.is_portrait();
-        let layouts = (self.config.workspace && !portrait)
-            .then(|| self.scheduler.layouts().to_vec());
+        let layouts = (!portrait).then(|| self.scheduler.layouts().to_vec());
         let group = self.config.group_mut();
         group.set_view(portrait, layout, page, focus);
         if let Some(layouts) = layouts {

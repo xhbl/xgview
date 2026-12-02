@@ -75,18 +75,7 @@ impl Tier {
 
 /// Channels visible on a page: one entry per grid cell (the vector length is
 /// always the layout capacity, `None` marks a cell past the last channel).
-pub fn page_cells(layout: GridLayout, page: usize, total: usize) -> Vec<Option<usize>> {
-    let capacity = layout.capacity();
-    page_cells_at(layout, page * capacity, total)
-}
-
-/// The cells of a page that starts at `start`.
-///
-/// Once pages can each keep their own grid, a page no longer starts at page
-/// times capacity: the planner says where it starts, and this fills the grid
-/// from there. `page_cells` stays for the pages whose grid is still counted by
-/// multiplication.
-pub fn page_cells_at(layout: GridLayout, start: usize, total: usize) -> Vec<Option<usize>> {
+pub fn page_cells(layout: GridLayout, start: usize, total: usize) -> Vec<Option<usize>> {
     let capacity = layout.capacity();
     (0..capacity)
         .map(|slot| {

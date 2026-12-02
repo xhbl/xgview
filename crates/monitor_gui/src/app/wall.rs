@@ -19,7 +19,7 @@ impl XgViewApp {
                 PageView {
                     layout,
                     first: info.start,
-                    cells: grid::page_cells_at(layout, info.start, total),
+                    cells: grid::page_cells(layout, info.start, total),
                 }
             }
         }
@@ -45,7 +45,7 @@ impl XgViewApp {
         Some(PageView {
             layout,
             first: info.start,
-            cells: grid::page_cells_at(layout, info.start, total),
+            cells: grid::page_cells(layout, info.start, total),
         })
     }
 
