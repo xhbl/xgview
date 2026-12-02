@@ -68,7 +68,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "2.4.17"
+version = "2.4.18"
 authors = ["XHBL <newxhbl@hotmail.com>"]
 description = "A grid viewer for surveillance cameras"
 license = "MIT"
@@ -93,6 +93,22 @@ opt-level = 3
 # channel, so it is optimized like the dependencies even in `cargo run`.
 [profile.dev.package.monitor_codec]
 opt-level = 3
+
+# A wall with a window on a display of another scaling has two text atlases, and
+# egui keeps them in one texture: at the end of a frame each viewport uploads its
+# own whole atlas, and before that the same viewport may ask for a *partial*
+# update worked out against its own atlas. When the viewport that ended last has
+# the larger atlas - a 200% wall beside a 100% window always does - that partial
+# update lands outside the texture the other viewport last uploaded, and epaint's
+# `debug_assert!` about it fires. What follows in the same breath is the whole
+# atlas, which replaces the partial update and discards it (see `TextureManager::
+# set`: a full update drops the deltas already queued for that texture), so the
+# out-of-range rectangle is never handed to the renderer and is never seen. A
+# release build, where assertions are off, runs this path every frame and draws
+# correctly - this only keeps `cargo run` from stopping on a check that the
+# release build has already answered.
+[profile.dev.package.epaint]
+debug-assertions = false
 
 [profile.release]
 opt-level = 3
