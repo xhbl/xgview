@@ -2856,20 +2856,34 @@ impl XgViewApp {
 
     fn advance_animations(&mut self, ctx: &egui::Context) {
         let dt = ctx.input(|input| input.stable_dt).clamp(0.0, 0.05);
-        if !self.slide.dragging && self.slide.drag != 0.0 {
-            self.slide.drag *= 1.0 - (dt * 16.0).min(1.0);
-            if self.slide.drag.abs() < 0.5 {
-                self.slide.drag = 0.0;
-            }
-        }
-        if self.slide.offset != 0.0 {
-            self.slide.offset -= self.slide.offset * (dt * 11.0).min(1.0);
-            if self.slide.offset.abs() < 0.002 {
-                self.slide.offset = 0.0;
-                self.slide.outgoing = None;
-            }
+        Self::settle_slide(&mut self.slide, dt);
+        // A window turns its own pages, and a turn is the same slide the wall
+        // makes - so every window's slide has to be settled too. Left to the
+        // wall's alone, a window's page turn stopped one page short of arriving:
+        // the incoming page was drawn a whole page away for ever, and what the
+        // window showed was the page it had just left.
+        for window in &mut self.windows {
+            window.settle_animations(dt);
         }
         self.blackout.advance(dt);
+    }
+
+    /// Brings one slide to rest: the finger's own displacement first, then the
+    /// page's.
+    fn settle_slide(slide: &mut Slide, dt: f32) {
+        if !slide.dragging && slide.drag != 0.0 {
+            slide.drag *= 1.0 - (dt * 16.0).min(1.0);
+            if slide.drag.abs() < 0.5 {
+                slide.drag = 0.0;
+            }
+        }
+        if slide.offset != 0.0 {
+            slide.offset -= slide.offset * (dt * 11.0).min(1.0);
+            if slide.offset.abs() < 0.002 {
+                slide.offset = 0.0;
+                slide.outgoing = None;
+            }
+        }
     }
 
     /// Settles whether the wall is blank on this frame, and keeps the rest of
@@ -3033,6 +3047,12 @@ impl XgViewApp {
             return true;
         }
         if self.slide.is_animating() || self.discovery.running || self.discovery.synology_busy {
+            return true;
+        }
+        // A window's page turn settles on its own clock, and the wall is what
+        // repaints it: without this the slide would be drawn once and then wait
+        // for the next picture to move it.
+        if self.windows.iter().any(|window| window.is_animating()) {
             return true;
         }
         // A channel that is live keeps repainting: the pictures arrive on the

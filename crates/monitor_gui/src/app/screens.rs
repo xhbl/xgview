@@ -331,6 +331,20 @@ impl WallWindow {
         self.hidden = false;
     }
 
+    /// Settles this window's own page slide, one frame's worth.
+    ///
+    /// A window turns its own pages with the same slide the wall does, and the
+    /// slide is the window's: the wall settles its own and this one's alike,
+    /// because a slide left alone is a page that never arrives.
+    pub(super) fn settle_animations(&mut self, dt: f32) {
+        XgViewApp::settle_slide(&mut self.slide, dt);
+    }
+
+    /// Whether a page of this window is still moving.
+    pub(super) fn is_animating(&self) -> bool {
+        self.slide.is_animating()
+    }
+
     fn new(id: u64, page: usize) -> Self {
         Self {
             id,
