@@ -40,6 +40,11 @@ impl XgViewApp {
             self.scheduler.set_channel_count(count);
         }
 
+        // A layout press can take pages away. Close the windows on those
+        // pages before the plan is made, so no channel is decoded for a
+        // screen that no longer shows it.
+        self.prune_windows();
+
         let cameras = self.config.active_cameras();
         let demands = self.view_demands();
         let changes = self.scheduler.refresh(&cameras, &demands);
@@ -656,7 +661,7 @@ impl XgViewApp {
             // same way it does at start-up.
             let portrait = self.orientation.is_portrait();
             self.scheduler
-                .set_page_layouts_enabled(self.config.workspace && !portrait);
+                .set_page_layouts_enabled(self.config.per_page_layouts(portrait));
             self.scheduler.restore_layouts(if portrait {
                 Vec::new()
             } else {

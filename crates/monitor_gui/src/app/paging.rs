@@ -99,7 +99,7 @@ impl XgViewApp {
         // mode is switched off on the way in and its grids restored on the way
         // back. Neither side may read the other's.
         self.scheduler
-            .set_page_layouts_enabled(self.config.workspace && !wanted.is_portrait());
+            .set_page_layouts_enabled(self.config.per_page_layouts(wanted.is_portrait()));
         self.scheduler.restore_layouts(if wanted.is_portrait() {
             Vec::new()
         } else {

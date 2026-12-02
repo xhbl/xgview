@@ -1976,7 +1976,7 @@ impl XgViewApp {
         // from the first frame: it decides whether a page reads its own grid or
         // the group's. It belongs to the landscape side, which is the only side
         // a desktop wall ever stands on.
-        scheduler.set_page_layouts_enabled(config.workspace && !orientation.is_portrait());
+        scheduler.set_page_layouts_enabled(config.per_page_layouts(orientation.is_portrait()));
         scheduler.restore_layouts(if orientation.is_portrait() {
             Vec::new()
         } else {

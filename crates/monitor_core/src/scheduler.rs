@@ -485,8 +485,14 @@ impl Scheduler {
     /// confusion the community patch caused.
     pub fn set_layout(&mut self, layout: GridLayout, scope: LayoutScope) {
         if !self.page_layouts_enabled || scope == LayoutScope::AllPages {
+            // Every page follows the group's grid while the per-page scope is
+            // off, but the grids kept for each page stay untouched: turning
+            // the scope back on brings them back rather than giving everyone
+            // the grid that was pressed last.
+            if scope == LayoutScope::AllPages {
+                self.page_layouts_enabled = false;
+            }
             self.layout = layout;
-            self.page_layouts.clear();
         } else {
             // The pages this press is not about are given the grid they are
             // drawn in before it lands. Without that they follow the group's
@@ -1350,8 +1356,8 @@ mod tests {
     }
 
     /// Where a layout press lands: the base while the mode is off, the page on
-    /// screen while it is on, and the base again - with the per-page grids
-    /// dropped - when the scope says every page.
+    /// screen while it is on, and the base again when the scope says every
+    /// page. The per-page grids are kept aside in both of the base cases.
     #[test]
     fn a_layout_press_lands_where_the_mode_and_scope_say() {
         let mut scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), 10);
@@ -1370,9 +1376,14 @@ mod tests {
         assert_eq!(scheduler.layout_at(2), GridLayout::G2x2, "so is the one after it");
 
         scheduler.set_layout(GridLayout::G1x1, LayoutScope::AllPages);
-        assert!(scheduler.layouts().is_empty(), "every page means no overrides left");
         assert_eq!(scheduler.layout_at(0), GridLayout::G1x1);
         assert_eq!(scheduler.layout_at(1), GridLayout::G1x1);
+        assert_eq!(scheduler.layouts()[0], Some(GridLayout::G2x2), "the saved grids stay");
+
+        scheduler.set_page_layouts_enabled(false);
+        assert_eq!(scheduler.layout_at(0), GridLayout::G1x1, "still unified");
+        scheduler.set_page_layouts_enabled(true);
+        assert_eq!(scheduler.layout_at(0), GridLayout::G2x2, "the old grid came back");
     }
 
     /// A grid pressed on one page is that page's business alone: every page
@@ -1449,10 +1460,11 @@ mod tests {
         assert_eq!(scheduler.layout_at(2), GridLayout::G1x1, "its own grid survives");
     }
 
-    /// Turning the mode off stops reading the kept grids, and a press while it
-    /// is off - which is the viewer saying they want one grid - drops them.
+    /// Turning the mode off stops reading the kept grids. A press while it is
+    /// off gives every page the group's grid for now, without throwing the
+    /// saved ones away: the box can be ticked again to get them back.
     #[test]
-    fn grids_kept_per_page_are_ignored_and_dropped_while_the_mode_is_off() {
+    fn grids_kept_per_page_are_ignored_but_kept_while_the_mode_is_off() {
         let mut scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), 10);
         scheduler.set_page_layouts_enabled(true);
         scheduler.set_page_layout(1, GridLayout::N10);
@@ -1463,7 +1475,9 @@ mod tests {
         assert_eq!(scheduler.layout_at(1), GridLayout::G2x2, "nothing reads it now");
         scheduler.set_layout(GridLayout::G3x3, LayoutScope::ThisPage);
         assert_eq!(scheduler.layout_at(1), GridLayout::G3x3);
-        assert!(scheduler.layouts().is_empty(), "the press unifies the pages");
+        assert_eq!(scheduler.layouts()[1], Some(GridLayout::N10), "the press unifies for now");
+        scheduler.set_page_layouts_enabled(true);
+        assert_eq!(scheduler.layout_at(1), GridLayout::N10, "the old grid came back");
     }
 
     /// One window's demand produces exactly the schedule a single-window wall

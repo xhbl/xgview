@@ -222,10 +222,13 @@ impl XgViewApp {
                     self.close_all_windows();
                 }
                 self.config.workspace = workspace;
-                // Per-page grids belong to the landscape side; a phone standing
-                // upright keeps the single grid it has.
+                // Per-page grids belong to the landscape side, and to the
+                // checkbox below: a phone standing upright keeps the single
+                // grid it has, and an unchecked box reads none either.
+                let portrait = self.is_portrait();
                 self.scheduler
-                    .set_page_layouts_enabled(workspace && !self.is_portrait());
+                    .set_page_layouts_enabled(self.config.per_page_layouts(portrait));
+                self.needs_sync = true;
                 // Switched back on: the screens the last run left behind come
                 // back, rather than the viewer having to open each one again.
                 if workspace {
@@ -239,24 +242,27 @@ impl XgViewApp {
                     .color(theme::TEXT_DIM),
             );
             if self.config.workspace {
-                ui.horizontal(|ui| {
-                    ui.label(monitor_i18n::tr("settings-workspace-scope"));
-                    let options = [LayoutScope::ThisPage, LayoutScope::AllPages];
-                    let label = |scope: &LayoutScope| match scope {
-                        LayoutScope::ThisPage => monitor_i18n::tr("settings-workspace-scope-page"),
-                        LayoutScope::AllPages => monitor_i18n::tr("settings-workspace-scope-all"),
+                let mut per_page = self.config.workspace_scope == LayoutScope::ThisPage;
+                let response = self
+                    .nav
+                    .tracked(ui.checkbox(&mut per_page, monitor_i18n::tr("settings-workspace-per-page")));
+                if response.changed() {
+                    self.config.workspace_scope = if per_page {
+                        LayoutScope::ThisPage
+                    } else {
+                        LayoutScope::AllPages
                     };
-                    let button = controls::cycle_button(
-                        &mut self.nav,
-                        ui,
-                        &options,
-                        &mut self.config.workspace_scope,
-                        label,
-                    );
-                    if button.changed() {
-                        dirty = true;
-                    }
-                });
+                    // The saved grids are left exactly where they are. What
+                    // changes is whether they are read: unchecked, every page
+                    // follows the wall's grid; checked again, each page takes
+                    // back the grid it had. The windows are redrawn and their
+                    // channels rescheduled on this same frame.
+                    let portrait = self.is_portrait();
+                    self.scheduler
+                        .set_page_layouts_enabled(self.config.per_page_layouts(portrait));
+                    self.needs_sync = true;
+                    dirty = true;
+                }
                 ui.add_space(theme::space::XS);
                 // The one thing the viewer can do about a wall that opens its
                 // windows in the wrong places. It clears the memory, not the

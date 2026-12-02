@@ -442,7 +442,24 @@ impl XgViewApp {
         if self.scheduler.page_count() <= 1 {
             return Some("window-one-page");
         }
+        if self.free_page().is_none() {
+            return Some("window-all-shown");
+        }
         None
+    }
+
+    /// The first page with no window on it, if there is one.
+    ///
+    /// The wall counts as showing its page, and a window whose page was
+    /// squeezed away still counts: it will come back to that page when the
+    /// pages return, so opening another window there would show the same
+    /// picture twice.
+    fn free_page(&self) -> Option<usize> {
+        let pages = self.scheduler.page_count();
+        let shown: Vec<usize> = std::iter::once(self.scheduler.wanted_page())
+            .chain(self.windows.iter().map(|window| window.wanted_page))
+            .collect();
+        (0..pages).find(|page| !shown.contains(page))
     }
 
     /// The reason the control is muted, in the viewer's language, if it is.
@@ -453,19 +470,17 @@ impl XgViewApp {
     /// Opens a window on the first page no window is showing.
     ///
     /// A one-off starting point, not an arrangement: once open it turns its own
-    /// pages, and two windows on the same page are allowed - a wall may repeat
-    /// a page on purpose.
+    /// pages. When every page already has a window there is nothing to open -
+    /// falling back to the last page would put a second window on it.
     pub(super) fn open_window(&mut self) {
         if self.window_blocker().is_some() {
             return;
         }
-        let pages = self.scheduler.page_count();
-        let shown: Vec<usize> = std::iter::once(self.scheduler.page())
-            .chain(self.windows.iter().map(|window| window.page))
-            .collect();
-        let page = (0..pages)
-            .find(|page| !shown.contains(page))
-            .unwrap_or(pages.saturating_sub(1));
+        // The blocker already asked this, but a caller that opens windows
+        // directly must not be able to duplicate the last page either.
+        let Some(page) = self.free_page() else {
+            return;
+        };
         // A display may have been plugged in since the last look: the window
         // should go where the desk is now, not where it was at start up.
         self.refresh_screens();
@@ -516,6 +531,44 @@ impl XgViewApp {
             .and_then(|rect| workspace::screen_at(rect_of(rect), &self.screens))
             .or_else(|| self.screens.iter().position(|screen| screen.primary));
         self.screens.get(index?).map(|screen| screen.scale)
+    }
+
+    /// Closes windows showing pages the group no longer has.
+    ///
+    /// A layout change can take pages away: 2x2 may need three pages and 3x3
+    /// only one. A window on a page that is gone has nothing to draw but the
+    /// page it is clamped to, so it is closed with the others. Windows that
+    /// still have a page keep their place - including the page the viewer
+    /// moved them to, which is why this looks at the page chosen rather than
+    /// the one last drawn.
+    pub(super) fn prune_windows(&mut self) {
+        if self.windows.is_empty() {
+            return;
+        }
+        let pages = self.scheduler.page_count();
+        let mut changed = false;
+        let mut index = 0;
+        while index < self.windows.len() {
+            if self.windows[index].wanted_page < pages {
+                index += 1;
+                continue;
+            }
+            self.windows.remove(index);
+            for row in &mut self.group_pages {
+                if index < row.len() {
+                    row.remove(index);
+                }
+            }
+            changed = true;
+        }
+        if changed {
+            if self.active_view.is_some_and(|id| !self.windows.iter().any(|w| w.id == id)) {
+                self.active_view = None;
+            }
+            self.flush_windows();
+            self.needs_sync = true;
+            self.mark_dirty();
+        }
     }
 
     /// Closes every window, for the switch that turns the whole mode off.

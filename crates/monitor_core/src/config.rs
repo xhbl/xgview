@@ -651,7 +651,8 @@ pub enum LayoutScope {
     /// The page on screen keeps the grid; other pages keep theirs.
     #[default]
     ThisPage,
-    /// Every page takes the same grid, and the per-page ones are dropped.
+    /// Every page follows the group's grid for now. Grids saved per page are
+    /// kept aside and come back when this page scope is chosen again.
     AllPages,
 }
 
@@ -903,6 +904,16 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Whether pages read their own saved grids.
+    ///
+    /// Turning the checkbox off does not throw the saved grids away: it only
+    /// stops using them, so every page follows the group's grid for now and
+    /// checking the box again finds the grids just as they were left. Upright
+    /// never has a landscape wall's grids, whether the box is ticked or not.
+    pub fn per_page_layouts(&self, portrait: bool) -> bool {
+        self.workspace && self.workspace_scope == LayoutScope::ThisPage && !portrait
+    }
+
     /// Loads the configuration from an explicit path.
     ///
     /// A missing file yields the default configuration so that a fresh install

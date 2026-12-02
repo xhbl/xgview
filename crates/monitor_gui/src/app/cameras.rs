@@ -101,7 +101,7 @@ impl XgViewApp {
         // Whatever the group being left kept is replaced whole, and the mode
         // follows: per-page grids belong to the landscape side.
         let portrait = self.orientation.is_portrait();
-        self.scheduler.set_page_layouts_enabled(self.config.workspace && !portrait);
+        self.scheduler.set_page_layouts_enabled(self.config.per_page_layouts(portrait));
         self.scheduler.restore_layouts(if portrait {
             Vec::new()
         } else {
