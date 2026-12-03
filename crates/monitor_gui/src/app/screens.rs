@@ -727,6 +727,16 @@ impl XgViewApp {
         self.windows.clear();
         for id in gone {
             self.relinquish_window_zoom(id);
+            let kind = SurfaceKind::Window(id);
+            if self.layout_picker.is_open_on(kind) {
+                self.layout_picker.close();
+            }
+            if self.camera_edit.is_open_on(kind) {
+                self.camera_edit.close();
+            }
+            if self.remove_confirm.is_open_on(kind) {
+                self.remove_confirm.close();
+            }
         }
         self.active_view = None;
         // Their pages are nobody's now, and the plan has to let them go.
@@ -1262,9 +1272,13 @@ impl XgViewApp {
                 // strip did nothing in a window even though the same click on
                 // the wall worked.
                 self.track_tap(Surface::window(child, window.id));
-                // A window that is showing a modal answers the modal: the
-                // arrows and the page keys belong to it until it is gone.
-                if self.layout_picker_target != Some(window.id) {
+                // A window showing a modal lets the modal answer its keys.
+                // This used to ask only about the layout picker; the camera
+                // form and the removal question are now owned the same way,
+                // so one owner-aware question covers all three. Every other
+                // frame runs the same key pipeline as the wall.
+                let modal_owns_keys = self.modal_is_up_on(SurfaceKind::Window(window.id));
+                if !modal_owns_keys {
                     self.window_keys(child, &mut window);
                 }
                 // Read where the wall reads it: after keys and restored focus
@@ -1306,6 +1320,14 @@ impl XgViewApp {
                     .show(child, |ui| {
                         let borrowed = self.borrow_view(&mut window);
                         self.draw_grid(ui);
+                        // A modal here stands the rest of the pipeline down,
+                        // but Back is the only way out of a form for a remote.
+                        // Answer it inside the borrow: `typing` has to see the
+                        // field just drawn in this window's layer, or a
+                        // Backspace in a name would close the form instead.
+                        if modal_owns_keys {
+                            self.back_out_of_modal(surface);
+                        }
                         // A ring anchored by a switch of the recording strip
                         // goes on the control it names with *this* viewport's
                         // context: the control was drawn here. The wall's frame
@@ -1318,10 +1340,18 @@ impl XgViewApp {
                         }
                         // The layout picker belongs to the screen it was
                         // opened from: a viewer choosing a grid in a window
-                        // should see the grid they are choosing.
-                        if self.layout_picker_target == Some(window.id) {
+                        // should see the grid they are choosing. The camera
+                        // form and the removal question follow the same rule,
+                        // through the same owner check and the same painter
+                        // the wall uses.
+                        if self.layout_picker.is_open_on(SurfaceKind::Window(window.id)) {
                             self.draw_layout_picker(ui.ctx());
                         }
+                        self.draw_camera_modals_for(ui.ctx(), SurfaceKind::Window(window.id));
+                        // A form opened from here takes the ring on its first
+                        // control in this viewport, the same way the wall's
+                        // `end_frame` does for a form opened there.
+                        self.hand_off_modals(child, SurfaceKind::Window(window.id));
                         // Close the frame while this window's page is still
                         // lent to the app. The greyed-control hand-off asks
                         // which row the strip shows, and that answer comes
@@ -1336,7 +1366,7 @@ impl XgViewApp {
                             child,
                             focus_before,
                             self.file_dialog_open(),
-                            self.panel_anchor(),
+                            self.panel_anchor_on(SurfaceKind::Window(window.id)),
                         ) {
                             child.memory_mut(|memory| memory.request_focus(next));
                             self.reveal_next.insert(Some(window.id), next);
@@ -1379,10 +1409,18 @@ impl XgViewApp {
                 if self.active_view == Some(window.id) {
                     self.active_view = None;
                 }
-                // Its picker has no screen left to be drawn on.
-                if self.layout_picker_target == Some(window.id) {
+                // Its picker and camera forms have no screen left to be
+                // drawn on. Asking `close` rather than just clearing a target
+                // keeps the same rule for all three: a closed window forgets
+                // its owner along with its payload.
+                if self.layout_picker.is_open_on(SurfaceKind::Window(window.id)) {
                     self.layout_picker.close();
-                    self.layout_picker_target = None;
+                }
+                if self.camera_edit.is_open_on(SurfaceKind::Window(window.id)) {
+                    self.camera_edit.close();
+                }
+                if self.remove_confirm.is_open_on(SurfaceKind::Window(window.id)) {
+                    self.remove_confirm.close();
                 }
                 // The page keeps the window that was on it, even as the window
                 // goes away, so opening that page again brings it back whole.
@@ -1600,8 +1638,7 @@ impl XgViewApp {
                                 // the same control the wall's bar puts them behind.
                                 let more = ui.selectable_label(
                                     (!current.is_standard() && !self.scheduler.is_zoomed())
-                                        || (self.layout_picker.is_open()
-                                            && self.layout_picker_target == Some(window.id)),
+                                        || self.layout_picker.is_open_on(SurfaceKind::Window(window.id)),
                                     current.toolbar_label(),
                                 );
                                 ui.separator();
@@ -1686,7 +1723,7 @@ impl XgViewApp {
     /// fades once it is full screen and Clean View is allowed to hide it. An
     /// open picker keeps its own trigger on screen.
     fn window_bars_visible(&mut self, window: &mut WallWindow) -> bool {
-        if self.layout_picker.is_open() && self.layout_picker_target == Some(window.id) {
+        if self.layout_picker.is_open_on(SurfaceKind::Window(window.id)) {
             return true;
         }
         let may_hide = Self::mode_may_hide(

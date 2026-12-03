@@ -973,10 +973,13 @@ impl XgViewApp {
                     ring,
                 );
             let response = grid::paint(ui, rect, &tile);
-            // A window shows pages; it does not edit them. The camera menu
-            // belongs to the wall - it changes the group, which every screen
-            // shares - so it is not offered from a window at all.
-            if interactive && !playing_back && self.window_view.is_none() {
+            // A window shows one page of the same group, and a camera can be
+            // edited or removed from here as well as from the wall. The form
+            // is painted on the surface that asked for it; only the actions
+            // that would interrupt a recording are withheld. The configuration
+            // is shared, so a change made here is a change everywhere - the
+            // same answer the wall's menu has always given.
+            if interactive && !playing_back {
                 if let Some(camera_index) = *index {
                     // Re-right-clicking the same tile while its menu is open
                     // would otherwise close it on the same frame: egui sees a
@@ -1410,17 +1413,19 @@ impl XgViewApp {
             if let Some(index) = actions.edit_camera {
                 if let Some(&slot) = slots.get(index) {
                     if let Some(draft) = self.config.cameras.get(slot).map(CameraDraft::from_source) {
-                        self.camera_edit.open(CameraEdit { slot, draft });
+                        let owner = self.window_view;
+                        self.camera_edit.open_on(CameraEdit { slot, draft }, owner);
                         self.camera_edit.from = None;
                     }
                 }
             } else if let Some(index) = actions.delete_camera {
                 if let Some(&slot) = slots.get(index) {
                     if let Some(camera) = self.config.cameras.get(slot) {
-                        self.remove_confirm.open(RemoveConfirm {
-                            slot,
-                            name: camera.name.clone(),
-                        });
+                        let owner = self.window_view;
+                        self.remove_confirm.open_on(
+                            RemoveConfirm { slot, name: camera.name.clone() },
+                            owner,
+                        );
                         self.remove_confirm.from = None;
                     }
                 }
@@ -1770,26 +1775,33 @@ impl XgViewApp {
                 // the bar stays drawn behind it. This guard is the counterpart
                 // of the one on the manual confirm-key branch in `handle_keys`.
                 if !self.modal_is_up() && !self.tile_bar.ignoring(now) {
-                    // Was the ring on a control, or still on the seat? The
-                    // difference is whether the remote is driving the bar.
+                    // Was the ring on one of the row's controls? The seat, or
+                    // a focus on the timeline or a panel, is not a ring. A
+                    // pointer press made from there keeps no ring: writing
+                    // `control(0)` for it would put a visible ring on a row the
+                    // viewer never aimed at.
                     let driven = ui
                         .ctx()
                         .memory(|memory| memory.focused())
-                        .is_some_and(|id| id != tilebar::seat());
+                        .and_then(tilebar::index_of)
+                        .is_some();
                     let talking = self.talking;
                     self.tile_bar.touch(now);
+                    let mut ring_moved = false;
                     if let Some((_, action)) = entries.get(index) {
                         let bar_surface = self.tap_surface(ui.ctx());
-                        self.activate_bar_action(BarPress::on(bar_surface), *action);
+                        let press = BarPress::on(bar_surface);
+                        ring_moved = self.activate_bar_action(press, *action);
                     }
-                    if self.talking != talking {
+                    if self.talking != talking && !ring_moved {
                         // The microphone has become the handset and the ring goes
                         // with it: a call the remote started is hung up by the
-                        // same key, without a walk. A press that started it is
-                        // not aiming with a ring, and keeps the cursor on the
-                        // seat. See `tilebar::seat`.
-                        let target =
-                            if driven { tilebar::control(0) } else { tilebar::seat() };
+                        // same key, without a walk. When the press already put
+                        // the ring on the new control, that is where it stays -
+                        // falling back to `control(0)` here would move a ring
+                        // that was on the microphone onto the picture fit. A
+                        // press that started it with no ring keeps the seat.
+                        let target = if driven { tilebar::control(0) } else { tilebar::seat() };
                         ui.ctx().memory_mut(|memory| memory.request_focus(target));
                     }
                 }
@@ -2380,19 +2392,26 @@ impl XgViewApp {
     /// keyboard leaves the focus where the pointer rules put it, and the drawn
     /// bar answers that press itself - see the pointer branch of
     /// `tile_bar_overlay`, which asks the same question for a finger.
-    pub(super) fn ring_follows_the_call(&mut self, press: BarPress, action: TileBarAction) {
+    pub(super) fn ring_follows_the_call(&mut self, press: BarPress, action: TileBarAction) -> bool {
         if !matches!(action, TileBarAction::Mic | TileBarAction::Hangup) {
-            return;
+            return false;
         }
-        if !press.focused.is_some_and(tilebar::owns) {
-            return;
+        // Only a ring on one of the row's controls follows the switch. The
+        // seat is where egui puts the focus when a strip is opened by a finger
+        // or a touch: it is the strip's landing place, not a keyboard ring.
+        // Counting it here made a switch made with a mouse put a ring on a
+        // row the viewer had never aimed at.
+        if press.focused.and_then(tilebar::index_of).is_none() {
+            return false;
         }
         let turned_into = if self.talking { TileBarAction::Hangup } else { TileBarAction::Mic };
         let index =
             self.tile_bar_entries().0.iter().position(|(_, entry)| *entry == turned_into);
         if let Some(index) = index {
             self.deliver_focus(press, tilebar::control(index));
+            return true;
         }
+        false
     }
 
     /// A focus answer answers the surface that drew the control, even when the
@@ -2441,7 +2460,10 @@ impl XgViewApp {
     /// the picture the viewer is looking at, not to whichever frame is running,
     /// so the surface is carried only to read the focus that was on the row.
     fn ring_follows_the_switch(&mut self, press: BarPress, action: TileBarAction) {
-        if !self.tile_bar.is_open() || !press.focused.is_some_and(tilebar::owns) {
+        // The same question the other row change asks: a ring only exists if
+        // the focus was on one of the controls. The seat a pointer left it on
+        // is not a ring, so a recording opened by hand keeps no anchor.
+        if !self.tile_bar.is_open() || press.focused.and_then(tilebar::index_of).is_none() {
             return;
         }
         let Some(channel) = self.effective_zoom() else {
@@ -2470,10 +2492,11 @@ impl XgViewApp {
 
     /// One entrance for a press on the strip, whether it came from a key, a
     /// pointer or a system media control. All three keep the ring the same way.
-    pub(super) fn activate_bar_action(&mut self, press: BarPress, action: TileBarAction) {
+    pub(super) fn activate_bar_action(&mut self, press: BarPress, action: TileBarAction) -> bool {
         self.tile_bar_activate(action, press.ctx);
-        self.ring_follows_the_call(press, action);
+        let ring_moved = self.ring_follows_the_call(press, action);
         self.ring_follows_the_switch(press, action);
+        ring_moved
     }
 
     /// Puts the ring on the control its anchor names, if the row carries it.
@@ -2724,8 +2747,12 @@ mod tests {
             "the wall must know a recording is playing"
         );
         assert!(
-            source.contains("if interactive && !playing_back && self.window_view.is_none()"),
+            source.contains("if interactive && !playing_back {"),
             "a playing recording must not paint the camera context menu"
+        );
+        assert!(
+            !source.contains("!playing_back && self.window_view.is_none()"),
+            "the menu is no longer withheld from a secondary window"
         );
         // The click/drag block that follows must still run during playback: it
         // is the picture's own interaction, not the camera menu.
@@ -2733,7 +2760,7 @@ mod tests {
         // well below the menu. Find it by the action it produces, then check
         // it is outside the menu's `playing_back` guard by looking at where
         // the guard closes.
-        let menu = source.find("if interactive && !playing_back && self.window_view.is_none()").unwrap();
+        let menu = source.find("if interactive && !playing_back {").unwrap();
         let press = source.find("response.double_clicked()").unwrap();
         assert!(press > menu, "the double-click path follows the menu guard");
         let guard = &source[menu..press];

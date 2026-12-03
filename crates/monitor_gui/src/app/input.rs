@@ -1778,8 +1778,9 @@ impl XgViewApp {
                 // editor and then backing out of the picker still has to
                 // return the ring to it. Clearing this here lost it forever.
             } else if self.layout_picker.is_open() {
+                let owner = self.layout_picker.owner();
                 let restore_focus = self.layout_picker.close_restoring();
-                self.set_restore_focus(restore_focus, SurfaceKind::Wall);
+                self.set_restore_focus(restore_focus, owner);
             } else if self.portrait_aspect_picker.is_open() {
                 let restore_focus = self.portrait_aspect_picker.close_restoring();
                 self.set_restore_focus(restore_focus, SurfaceKind::Wall);
@@ -1918,6 +1919,55 @@ impl XgViewApp {
     /// the confirm key, the recording's timeline and the layered Back in one
     /// place: a secondary window used to carry a shortened copy of this body,
     /// and every rule added here had to be rediscovered there.
+    /// Back closes the innermost application window, in the context that
+    /// painted it. One entrance for the full pipeline and for a surface whose
+    /// own modal has stood the rest of the pipeline down: without the second
+    /// call a form opened in a secondary window had no Back at all, because
+    /// the wall's context never sees that viewport's key events.
+    ///
+    /// Only the owner answers. A Back pressed on the wall must not close a
+    /// form another screen is looking at.
+    pub(super) fn back_out_of_modal(&mut self, surface: Surface) -> bool {
+        let ctx = surface.ctx;
+        let kind = surface.kind;
+        let mine = |owner: SurfaceKind| owner == kind;
+        let any = (self.passphrase.payload.as_ref().is_some_and(|prompt| !prompt.working)
+            && mine(SurfaceKind::Wall))
+            || (self.camera_edit.is_open() && mine(self.camera_edit.owner()))
+            || (self.remove_confirm.is_open() && mine(self.remove_confirm.owner()))
+            || (self.system_confirm.is_open() && mine(SurfaceKind::Wall))
+            || (self.download_panel.is_open() && mine(SurfaceKind::Wall));
+        if !any || !self.dialog_back_pressed(ctx) {
+            return false;
+        }
+        if self.passphrase.is_open() && kind == SurfaceKind::Wall {
+            self.passphrase.close();
+            // Backing out of it leaves the export or import unasked for, and
+            // the button behind the prompt takes the focus again.
+            let restore_focus = self.file_dialog_anchor.take().or(self.restore_focus);
+            self.set_restore_focus(restore_focus, SurfaceKind::Wall);
+        } else if self.remove_confirm.is_open_on(kind) {
+            // The focus goes back to the button that opened it, which is then
+            // forgotten: a closed window does not keep pointing at one. It
+            // goes back in that same surface's context - a focus requested in
+            // the wall would name a widget the wall never drew.
+            let owner = self.remove_confirm.owner();
+            let restore_focus = self.remove_confirm.close_restoring();
+            self.set_restore_focus(restore_focus, owner);
+        } else if self.system_confirm.is_open() && kind == SurfaceKind::Wall {
+            let restore_focus = self.system_confirm.close_restoring();
+            self.set_restore_focus(restore_focus, SurfaceKind::Wall);
+        } else if self.camera_edit.is_open_on(kind) {
+            let owner = self.camera_edit.owner();
+            let restore_focus = self.camera_edit.close_restoring();
+            self.set_restore_focus(restore_focus, owner);
+        } else if self.download_panel.is_open() && kind == SurfaceKind::Wall {
+            let restore_focus = self.download_panel.close_restoring();
+            self.set_restore_focus(restore_focus, SurfaceKind::Wall);
+        }
+        true
+    }
+
     pub(super) fn handle_keys_on(&mut self, surface: Surface) {
         let ctx = surface.ctx;
         // A panel drawn on the wall has no copy in a secondary window. Its keys
@@ -1925,7 +1975,10 @@ impl XgViewApp {
         // these branches would move the focus of a widget this context never
         // drew. The settings and the device window are the exception: F1/F2 are
         // application keys and their guards decide when one may close.
-        if !surface.is_wall() && self.any_panel_is(Self::WALL_ONLY_PANELS) {
+        if !surface.is_wall()
+            && (self.any_panel_is(Self::WALL_ONLY_PANELS)
+                || self.foreign_modal_is_up(surface.kind))
+        {
             return;
         }
         // The ring a direction press asked for, put down before anything of this
@@ -2025,34 +2078,7 @@ impl XgViewApp {
         // A prompt whose passphrase is being stretched is the exception: it is
         // the one thing on this side of the answer that cannot be backed out of,
         // because the answer would then have nowhere to go.
-        if ((self.passphrase.payload.as_ref().is_some_and(|prompt| !prompt.working))
-            || self.camera_edit.is_open()
-            || self.remove_confirm.is_open()
-            || self.system_confirm.is_open()
-            || self.download_panel.is_open())
-            && self.dialog_back_pressed(ctx)
-        {
-            if self.passphrase.is_open() {
-                self.passphrase.close();
-                // Backing out of it leaves the export or import unasked for, and
-                // the button behind the prompt takes the focus again.
-                let restore_focus = self.file_dialog_anchor.take().or(self.restore_focus);
-                self.set_restore_focus(restore_focus, SurfaceKind::Wall);
-            } else if self.remove_confirm.is_open() {
-                // The focus goes back to the button that opened it, which is
-                // then forgotten: a closed window does not keep pointing at one.
-                let restore_focus = self.remove_confirm.close_restoring();
-                self.set_restore_focus(restore_focus, SurfaceKind::Wall);
-            } else if self.system_confirm.is_open() {
-                let restore_focus = self.system_confirm.close_restoring();
-                self.set_restore_focus(restore_focus, SurfaceKind::Wall);
-            } else if self.camera_edit.is_open() {
-                let restore_focus = self.camera_edit.close_restoring();
-                self.set_restore_focus(restore_focus, SurfaceKind::Wall);
-            } else if self.download_panel.is_open() {
-                let restore_focus = self.download_panel.close_restoring();
-                self.set_restore_focus(restore_focus, SurfaceKind::Wall);
-            }
+        if self.back_out_of_modal(surface) {
             return;
         }
 

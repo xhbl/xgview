@@ -718,11 +718,23 @@ struct Modal<T> {
     /// a camera row that is no longer there - has nothing to give the focus back
     /// to, and keeps it until the next `open` replaces it.
     from: Option<Id>,
+    /// The surface whose context painted this window. `None` is the wall; a
+    /// window that asked for a camera form keeps its id here, so the form is
+    /// painted in that viewport and gives its focus back there. One field on
+    /// the shared type replaces a separate target beside each modal, which is
+    /// how the layout picker used to be special and every other window was not.
+    target: Option<u64>,
 }
 
 impl<T> Default for Modal<T> {
     fn default() -> Self {
-        Self { payload: None, handoff: Handoff::default(), anchor: None, from: None }
+        Self {
+            payload: None,
+            handoff: Handoff::default(),
+            anchor: None,
+            from: None,
+            target: None,
+        }
     }
 }
 
@@ -763,15 +775,46 @@ impl<T> Modal<T> {
         self.payload.is_some()
     }
 
-    /// Opens the window on `payload`, replacing whatever it was showing.
+    /// Opens the window on the wall, replacing whatever it was showing.
+    /// An owner has to be asked for explicitly; taking over a window that a
+    /// secondary surface still holds must not inherit that surface by accident.
     fn open(&mut self, payload: T) {
+        self.open_on(payload, None);
+    }
+
+    /// Opens the window on `owner`, replacing whatever it was showing.
+    fn open_on(&mut self, payload: T, owner: Option<u64>) {
         self.payload = Some(payload);
+        self.target = owner;
+    }
+
+    /// Puts a payload back after it was taken for drawing, keeping the owner
+    /// the window was opened on. `modal_lifecycle` uses this; an `open` there
+    /// would move a window that a secondary surface still owns to the wall.
+    fn reopen(&mut self, payload: T) {
+        self.payload = Some(payload);
+    }
+
+    /// The surface this window belongs to.
+    fn owner(&self) -> SurfaceKind {
+        self.target.map(SurfaceKind::Window).unwrap_or(SurfaceKind::Wall)
+    }
+
+    /// Whether this window is up on `kind`.
+    fn is_open_on(&self, kind: SurfaceKind) -> bool {
+        self.is_open() && self.owner() == kind
+    }
+
+    /// Whether this window is up somewhere the caller is not painting.
+    fn is_open_elsewhere(&self, kind: SurfaceKind) -> bool {
+        self.is_open() && self.owner() != kind
     }
 
     /// Closes the window, and drops the control it had put the focus on.
     fn close(&mut self) {
         self.payload = None;
         self.anchor = None;
+        self.target = None;
     }
 
     /// Closes the window and hands back the control the focus came from.
@@ -782,6 +825,7 @@ impl<T> Modal<T> {
     fn close_restoring(&mut self) -> Option<Id> {
         self.payload = None;
         self.anchor = None;
+        self.target = None;
         self.from.take()
     }
 
@@ -800,6 +844,35 @@ impl<T> Modal<T> {
     /// the same ids on every visit - see [`Handoff::takes_focus`].
     fn hand_off(&mut self, ctx: &egui::Context, fresh_caret: bool) -> bool {
         self.hand_off_when(ctx, self.payload.is_some(), fresh_caret)
+    }
+
+    /// The opening hand-off, answered only on the surface that painted the
+    /// window. Another surface must not call `entering` for it at all: a false
+    /// there would reset the watch and the owner's frame would hand the focus
+    /// over a second time.
+    fn hand_off_on(&mut self, ctx: &egui::Context, kind: SurfaceKind, fresh_caret: bool) -> bool {
+        // Feed the watch from the surface that owns this window, on every
+        // frame. `Handoff` only notices an opening on the frame `open` goes
+        // false to true, so skipping the closed frames left it stuck at true
+        // after the first use and every later opening handed the focus to
+        // nothing. The wall is the default owner, so it resets the watch for
+        // a window that has since closed and forgotten its owner.
+        let open = self.payload.is_some();
+        let owner = self.owner();
+        if kind != owner && !(kind == SurfaceKind::Wall && !open) {
+            return false;
+        }
+        let entering = self.handoff.entering(open);
+        if !entering || kind != owner {
+            return false;
+        }
+        if let Some(id) = self.anchor {
+            if fresh_caret {
+                egui::TextEdit::store_state(ctx, id, Default::default());
+            }
+            ctx.memory_mut(|memory| memory.request_focus(id));
+        }
+        true
     }
 
     /// [`hand_off`](Self::hand_off) for a window whose rows are drawn a frame
@@ -1672,11 +1745,6 @@ pub struct XgViewApp {
     caps: Caps,
     /// Where the wall is in putting its windows back.
     restore_phase: RestorePhase,
-    /// The window the layout picker was opened from, if it was opened from one.
-    ///
-    /// The picker is drawn on the screen that asked for it and writes the grid
-    /// to that screen's page; `None` is the wall's own.
-    layout_picker_target: Option<u64>,
     /// The page each window was left on, per group.
     ///
     /// A group is a configuration, not a window: switching to another one and
@@ -1926,13 +1994,13 @@ impl XgViewApp {
         };
         let answer = draw(self, &mut payload);
         if answer.keep {
-            slot(self).open(payload);
+            slot(self).reopen(payload);
         } else if answer.restore {
-            let from = slot(self).close_restoring();
-            // A picker can be drawn in the window that opened it. Its focus
-            // belongs there, not to the wall's context that ran this frame.
-            let restore_focus = from;
-            let owner = self.layout_picker_target.map(SurfaceKind::Window).unwrap_or(SurfaceKind::Wall);
+            // Read the owner before closing: a closed window has forgotten
+            // where it was painted, and the focus has to go back to that same
+            // surface's context.
+            let owner = slot(self).owner();
+            let restore_focus = slot(self).close_restoring();
             self.set_restore_focus(restore_focus, owner);
         } else {
             slot(self).close();
@@ -2299,7 +2367,6 @@ impl XgViewApp {
             screens: Vec::new(),
             caps: workspace::caps(),
             restore_phase: RestorePhase::Initial,
-            layout_picker_target: None,
             group_pages: Vec::new(),
             windows_persisted: None,
             windows_dirty_at: None,
@@ -2381,41 +2448,7 @@ impl XgViewApp {
     /// being left without a focus, and at the start of one to give the focus
     /// back the moment a key says the viewer is on the keyboard again.
     fn panel_anchor(&self) -> Option<Id> {
-        if self.passphrase.is_open() {
-            self.passphrase.anchor
-        } else if self.remove_confirm.is_open() {
-            self.remove_confirm.anchor
-        } else if self.system_confirm.is_open() {
-            self.system_confirm.anchor
-        } else if self.camera_edit.is_open() {
-            self.camera_edit.anchor
-        } else if self.discovery.open {
-            self.discovery.focus_anchor
-        } else if self.layout_editor.is_open() {
-            self.layout_editor.anchor
-        } else if self.layout_picker.is_open() {
-            self.layout_picker.anchor
-        } else if self.portrait_aspect_picker.is_open() {
-            self.portrait_aspect_picker.anchor
-        } else if self.combined_info_picker.is_open() {
-            self.combined_info_picker.anchor
-        } else if self.download_panel.is_open() {
-            // The save panel is opened from the recording's bar, and the bar is
-            // still on screen behind it - `tile_bar.is_open()` is true the whole
-            // time. The rule at the end of the frame that puts a stray focus
-            // back on the bar's seat does so only while this answers `None`, so
-            // leaving the panel out of here took the focus out of it on every
-            // frame: the arrows walked nothing, and Enter pressed the control
-            // the ring was on behind the window, which reopened the panel and
-            // threw away its anchor. See `Handoff`.
-            self.download_panel.anchor
-        } else if self.reorder.is_some() {
-            self.reorder_anchor
-        } else if self.show_settings {
-            self.settings_anchor
-        } else {
-            None
-        }
+        self.panel_anchor_on(SurfaceKind::Wall)
     }
 
     /// What every window on the wall is asking the planner for.
@@ -3854,13 +3887,10 @@ impl XgViewApp {
     /// application keys whose own guards decide when one may close.
     const WALL_ONLY_PANELS: &'static [PanelKind] = &[
         PanelKind::FilePicker,
-        PanelKind::LayoutPicker,
         PanelKind::LayoutEditor,
         PanelKind::PortraitPicker,
         PanelKind::CombinedInfo,
         PanelKind::Passphrase,
-        PanelKind::CameraEdit,
-        PanelKind::RemoveConfirm,
         PanelKind::SystemConfirm,
         PanelKind::DownloadPanel,
     ];
@@ -3907,6 +3937,68 @@ impl XgViewApp {
         panels.iter().copied().any(|panel| self.panel_is(panel))
     }
 
+    /// Whether a window a surface can paint is owned by another surface.
+    /// The three modals that can be opened from either place carry their owner
+    /// themselves; asking them here keeps the keyboard guard and the frame's
+    /// paint decision on the same question. A window whose modal is up elsewhere
+    /// must not answer keys into a form its context never drew.
+    fn foreign_modal_is_up(&self, kind: SurfaceKind) -> bool {
+        self.layout_picker.is_open_elsewhere(kind)
+            || self.camera_edit.is_open_elsewhere(kind)
+            || self.remove_confirm.is_open_elsewhere(kind)
+    }
+
+    /// Whether a modal painted on `kind` is up. Its own keys are answered by
+    /// the modal while it is up, so that surface's key pipeline stands down -
+    /// the same question the old layout-picker gate asked, now covering the
+    /// camera windows as well with one owner-aware answer.
+    fn modal_is_up_on(&self, kind: SurfaceKind) -> bool {
+        self.layout_picker.is_open_on(kind)
+            || self.camera_edit.is_open_on(kind)
+            || self.remove_confirm.is_open_on(kind)
+    }
+
+    /// The anchor of a panel painted on `kind`, for the frame that has to put
+    /// a lost ring back. A panel owned by another surface has no control in
+    /// this context, so its anchor must not be borrowed here.
+    fn panel_anchor_on(&self, kind: SurfaceKind) -> Option<Id> {
+        if self.passphrase.is_open() && self.passphrase.owner() == SurfaceKind::Wall {
+            self.passphrase.anchor
+        } else if self.remove_confirm.is_open_on(kind) {
+            self.remove_confirm.anchor
+        } else if self.system_confirm.is_open() && self.system_confirm.owner() == SurfaceKind::Wall {
+            self.system_confirm.anchor
+        } else if self.camera_edit.is_open_on(kind) {
+            self.camera_edit.anchor
+        } else if self.discovery.open && kind == SurfaceKind::Wall {
+            self.discovery.focus_anchor
+        } else if self.layout_editor.is_open() && self.layout_editor.owner() == SurfaceKind::Wall {
+            self.layout_editor.anchor
+        } else if self.layout_picker.is_open_on(kind) {
+            self.layout_picker.anchor
+        } else if self.portrait_aspect_picker.is_open() && self.portrait_aspect_picker.owner() == SurfaceKind::Wall {
+            self.portrait_aspect_picker.anchor
+        } else if self.combined_info_picker.is_open() && self.combined_info_picker.owner() == SurfaceKind::Wall {
+            self.combined_info_picker.anchor
+        } else if self.download_panel.is_open() && self.download_panel.owner() == SurfaceKind::Wall {
+            // The save panel is opened from the recording's bar, and the bar is
+            // still on screen behind it - `tile_bar.is_open()` is true the whole
+            // time. The rule at the end of the frame that puts a stray focus
+            // back on the bar's seat does so only while this answers `None`, so
+            // leaving the panel out of here took the focus out of it on every
+            // frame: the arrows walked nothing, and Enter pressed the control
+            // the ring was on behind the window, which reopened the panel and
+            // threw away its anchor. See `Handoff`.
+            self.download_panel.anchor
+        } else if kind == SurfaceKind::Wall && self.reorder.is_some() {
+            self.reorder_anchor
+        } else if kind == SurfaceKind::Wall && self.show_settings {
+            self.settings_anchor
+        } else {
+            None
+        }
+    }
+
     fn effective_zoom(&self) -> Option<usize> {
         // While a window is borrowed for drawing it is taken out of `windows`
         // (see `draw_windows`), and its zoom has been lent into the scheduler.
@@ -3926,13 +4018,25 @@ impl XgViewApp {
         self.effective_zoom().is_some()
     }
 
+    /// Hands the ring to the first control of a modal that has just opened,
+    /// on whichever surface owns it. The wall and each window call this with
+    /// their own context; the owner carried by the modal decides which frame
+    /// gets to spend the hand-off, so a form opened from a window is reachable
+    /// there without a second copy of this block.
+    fn hand_off_modals(&mut self, ctx: &egui::Context, kind: SurfaceKind) -> bool {
+        let mut opened = false;
+        opened |= self.layout_picker.hand_off_on(ctx, kind, false);
+        opened |= self.camera_edit.hand_off_on(ctx, kind, true);
+        opened |= self.remove_confirm.hand_off_on(ctx, kind, false);
+        opened
+    }
+
     fn end_frame(&mut self, ctx: &egui::Context, start: FrameStart, focus_before: Option<Id>) {
         // A panel that appears takes the remote's focus, once: without it the
         // arrows would go on walking the wall behind it, which is the one thing
         // a viewer cannot see happening. See `Handoff`.
         self.settings_handoff
             .takes_focus(ctx, self.show_settings, self.settings_anchor, false);
-        self.layout_picker.hand_off(ctx, false);
         self.portrait_aspect_picker.hand_off(ctx, false);
         self.combined_info_picker.hand_off(ctx, false);
         self.dialog_handoff
@@ -3940,10 +4044,8 @@ impl XgViewApp {
         // The four a press on a control opens. The confirm key that opened one
         // is still in flight for a frame or two, and would confirm the control
         // the window has just been given. See `swallow_confirm`.
-        let mut opened = false;
+        let mut opened = self.hand_off_modals(ctx, SurfaceKind::Wall);
         opened |= self.layout_editor.hand_off(ctx, false);
-        opened |= self.camera_edit.hand_off(ctx, true);
-        opened |= self.remove_confirm.hand_off(ctx, false);
         opened |= self.system_confirm.hand_off(ctx, false);
         opened |= self.passphrase.hand_off(ctx, true);
         // The save panel is asked for by a control on the bar and drawn on the
@@ -4401,11 +4503,11 @@ impl XgViewApp {
         let press = BarPress::for_kind(ctx, surface, self.focus_at_end_on(surface));
 
         match command {
-            MediaCommand::StepBack => self.activate_bar_action(press, TileBarAction::StepBack),
-            MediaCommand::StepForward => self.activate_bar_action(press, TileBarAction::StepForward),
-            MediaCommand::PrevEvent => self.activate_bar_action(press, TileBarAction::PrevEvent),
-            MediaCommand::NextEvent => self.activate_bar_action(press, TileBarAction::NextEvent),
-            MediaCommand::PlayPause => self.activate_bar_action(press, TileBarAction::PlayPause),
+            MediaCommand::StepBack => { self.activate_bar_action(press, TileBarAction::StepBack); },
+            MediaCommand::StepForward => { self.activate_bar_action(press, TileBarAction::StepForward); },
+            MediaCommand::PrevEvent => { self.activate_bar_action(press, TileBarAction::PrevEvent); },
+            MediaCommand::NextEvent => { self.activate_bar_action(press, TileBarAction::NextEvent); },
+            MediaCommand::PlayPause => { self.activate_bar_action(press, TileBarAction::PlayPause); },
             MediaCommand::Mute => self.toggle_mute(),
             MediaCommand::VolUp => self.adjust_volume(0.05),
             MediaCommand::VolDown => self.adjust_volume(-0.05),
@@ -4837,6 +4939,20 @@ impl XgViewApp {
 
     /// The wall, the panel over it, the windows and the pickers, and the save that
     /// ends the drawing.
+    /// The camera form and the removal question belong to the surface that
+    /// asked for them. Both frames call this with their own context; a modal
+    /// owned elsewhere is left for that surface, never painted here. Keeping
+    /// the paint and its dirty marking in one place is what lets a window open
+    /// the same dialog a tile on the wall opens.
+    fn draw_camera_modals_for(&mut self, ctx: &egui::Context, kind: SurfaceKind) {
+        if self.camera_edit.is_open_on(kind) && self.camera_edit_window(ctx) {
+            self.mark_dirty();
+        }
+        if self.remove_confirm.is_open_on(kind) && self.remove_confirm_window(ctx) {
+            self.mark_dirty();
+        }
+    }
+
     pub(super) fn draw_wall(&mut self, ctx: &egui::Context) {
         if self.show_settings {
             egui::SidePanel::right("xgview-settings")
@@ -4910,12 +5026,7 @@ impl XgViewApp {
             }
         }
 
-        if self.camera_edit_window(ctx) {
-            self.mark_dirty();
-        }
-        if self.remove_confirm_window(ctx) {
-            self.mark_dirty();
-        }
+        self.draw_camera_modals_for(ctx, SurfaceKind::Wall);
         self.system_confirm_window(ctx);
         if self.passphrase_window(ctx) {
             self.mark_dirty();
@@ -4925,10 +5036,10 @@ impl XgViewApp {
         // The picker is drawn by the window it belongs to while it belongs to
         // one; here it is the wall's own. A picker whose window has gone is
         // closed rather than left invisible.
-        if self.layout_picker_target.is_none() {
+        if self.layout_picker.owner() == SurfaceKind::Wall {
             self.draw_layout_picker(ctx);
         } else if !self.layout_picker.is_open() {
-            self.layout_picker_target = None;
+            self.layout_picker.close();
         }
         // The editor sits above the picker: a confirm writes the preview into
         // its slot, Delete clears the slot, and changes to the wall happen
@@ -6706,13 +6817,13 @@ mod tests {
         );
         let wall = include_str!("wall.rs");
         let start = wall.find("fn ring_follows_the_call(").unwrap();
-        let body = &wall[start..(start + 1200).min(wall.len())];
+        let body = &wall[start..(start + 1900).min(wall.len())];
         assert!(
             body.contains("TileBarAction::Mic | TileBarAction::Hangup"),
             "only the two ends of the call replace the row"
         );
         assert!(
-            body.contains("press.focused.is_some_and(tilebar::owns)"),
+            body.contains("press.focused.and_then(tilebar::index_of).is_none()"),
             "a press that never took the keyboard is given no ring"
         );
         assert!(
@@ -6765,7 +6876,7 @@ mod tests {
         let start = wall.find("fn ring_follows_the_switch(").unwrap();
         let body = &wall[start..(start + 2200).min(wall.len())];
         assert!(
-            body.contains("!press.focused.is_some_and(tilebar::owns)"),
+            body.contains("press.focused.and_then(tilebar::index_of).is_none()"),
             "any strip that is up, and only a ring that was on one of its controls"
         );
         assert!(
@@ -6903,14 +7014,15 @@ mod tests {
             tail.contains("self.tile_bar.release(Instant::now())"),
             "and so does the box saying there is nothing to play"
         );
-        // A press with a finger is the same question the remote asks, and it
-        // gets the same answer: the ring follows the switch.
+        // A finger takes the same strip action a key does, but the ring is
+        // only kept when the press came with one: the shared entrance asks
+        // `index_of`, so a strip opened by hand keeps no ring.
         let wall = include_str!("wall.rs");
-        let at = wall.find("self.activate_bar_action(BarPress::on(bar_surface), *action);").unwrap();
-        let tail = &wall[at..(at + 600).min(wall.len())];
+        let at = wall.find("let press = BarPress::on(bar_surface);").unwrap();
+        let tail = &wall[at..(at + 240).min(wall.len())];
         assert!(
-            tail.contains("activate_bar_action"),
-            "a finger on the strip keeps the ring too"
+            tail.contains("ring_moved = self.activate_bar_action(press, *action)"),
+            "a finger runs the same entrance, with its own ring answer"
         );
     }
 
@@ -7948,7 +8060,11 @@ mod tests {
             "the media key has no second entrance"
         );
         assert!(wall.contains("fn ring_follows_the_call(") && wall.contains("fn ring_follows_the_switch("));
-        assert!(!wall.contains("_on("), "no duplicated ring helper remains");
+        assert!(
+            !wall.contains("ring_follows_the_call_on")
+                && !wall.contains("ring_follows_the_switch_on"),
+            "no duplicated ring helper remains"
+        );
         let app = include_str!("mod.rs");
         let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
         assert!(app.contains("let press = BarPress::for_kind(ctx, surface,"));
@@ -8007,6 +8123,244 @@ mod tests {
         assert!(
             !editor.contains("app.restore_focus ="),
             "every focus promise names the surface that drew it"
+        );
+    }
+
+    /// The owner of a modal lives on the modal. There is no second target
+    /// beside it, so a window-opened camera form and the wall-opened one take
+    /// the same paint, hand-off and focus-return paths.
+    /// The three modals that can be opened from either surface are no longer
+    /// wall-only keys, but they still hide the picture wherever they are.
+    /// Losing that second list once made the wall answer keys behind an open
+    /// picker and left Android's picture layer covering half of it.
+    #[test]
+    fn the_owned_modals_are_hidden_but_not_wall_only() {
+        let app = include_str!("mod.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
+        let at = app.find("const SCREEN_PANELS:").unwrap();
+        let screen = &app[at..(at + 500).min(app.len())];
+        for name in ["LayoutPicker", "CameraEdit", "RemoveConfirm"] {
+            assert!(screen.contains(&format!("PanelKind::{name}")), "{name} hides the picture");
+        }
+        let at = app.find("const WALL_ONLY_PANELS:").unwrap();
+        let wall_only = &app[at..(at + 500).min(app.len())];
+        for name in ["LayoutPicker", "CameraEdit", "RemoveConfirm"] {
+            assert!(
+                !wall_only.contains(&format!("PanelKind::{name}")),
+                "{name} is no longer wall-only"
+            );
+        }
+    }
+
+    /// A window's modal Back is answered inside the borrow, with that window's
+    /// navigation layer in place, so a Backspace in a field stays a Backspace.
+    #[test]
+    fn a_windows_modal_back_is_answered_inside_the_borrow() {
+        let screens = include_str!("screens.rs");
+        let screens = &screens[..screens.find("#[cfg(test)]").unwrap_or(screens.len())];
+        let borrow = screens.find("let borrowed = self.borrow_view(&mut window);").unwrap();
+        let grid = borrow + screens[borrow..].find("self.draw_grid(ui);").unwrap();
+        let back = grid + screens[grid..].find("self.back_out_of_modal(surface);").unwrap();
+        assert!(borrow < grid && grid < back, "the Back answer follows the draw inside the borrow");
+        let input = include_str!("input.rs");
+        let input = &input[..input.find("#[cfg(test)]").unwrap_or(input.len())];
+        assert!(
+            input.contains("pub(super) fn back_out_of_modal("),
+            "one Back answer serves both surfaces"
+        );
+        assert!(input.contains("self.typing(ctx)"), "the answer still checks for a field");
+    }
+
+    /// A ring is a keyboard thing. A strip opened by a pointer or a touch
+    /// leaves egui's focus on its seat, which is a landing place, not a ring.
+    /// Both row changes must ask `index_of`, the same question the single-window
+    /// viewer's `bar_has_focus` asked; counting the seat made a recording
+    /// opened by hand come back with a ring nobody aimed.
+    #[test]
+    fn a_strips_seat_is_not_a_keyboard_ring() {
+        let wall = include_str!("wall.rs");
+        let wall = &wall[..wall.find("#[cfg(test)]").unwrap_or(wall.len())];
+        for name in ["ring_follows_the_call", "ring_follows_the_switch"] {
+            let at = wall.find(&format!("fn {name}(")).unwrap();
+            let body = &wall[at..(at + 1300).min(wall.len())];
+            assert!(
+                body.contains("press.focused.and_then(tilebar::index_of)"),
+                "{name} counts only a ring on a control"
+            );
+            assert!(
+                !body.contains("is_some_and(tilebar::owns)"),
+                "{name} must not count the seat"
+            );
+        }
+        // The pointer branch's call hand-off asks the same question: a focus
+        // on the timeline or a panel is not a ring, and a call that already
+        // moved the ring is not overwritten with the first control.
+        let at = wall.find("let driven = ui").unwrap();
+        let driven = &wall[at..(at + 900).min(wall.len())];
+        assert!(
+            driven.contains("and_then(tilebar::index_of)"),
+            "a pointer press only counts a ring on a control"
+        );
+        assert!(
+            driven.contains("if self.talking != talking && !ring_moved"),
+            "a ring already moved onto the new control is left there"
+        );
+        // The hand-off's answer has to travel all the way out: a moved ring
+        // suppresses the pointer branch's fallback. A `return true` that
+        // silently became false would put the ring back on the first control.
+        let at = wall.find("pub(super) fn ring_follows_the_call(").unwrap();
+        let call = &wall[at..(at + 1900).min(wall.len())];
+        assert!(
+            call.contains("self.deliver_focus(press, tilebar::control(index));")
+                && call.contains("return true;"),
+            "a call that moved the ring reports it"
+        );
+        let at = wall.find("pub(super) fn activate_bar_action(").unwrap();
+        let act = &wall[at..(at + 400).min(wall.len())];
+        assert!(
+            act.contains("let ring_moved = self.ring_follows_the_call(press, action);")
+                && act.contains("ring_moved"),
+            "the shared entrance passes that answer back"
+        );
+
+        // The seat still has its own jobs: keeping the strip's arrows and
+        // putting the ring back on an anchor. Those keep `owns`.
+        let input = include_str!("input.rs");
+        let input = &input[..input.find("#[cfg(test)]").unwrap_or(input.len())];
+        assert!(input.contains("is_some_and(tilebar::owns)"));
+        let playback = include_str!("playback.rs");
+        assert!(playback.contains("self.bar_focus().and_then(tilebar::index_of).is_some()"));
+    }
+
+    #[test]
+    fn a_modal_carries_the_surface_that_owns_it() {
+        let app = include_str!("mod.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
+        assert!(app.contains("target: Option<u64>,"));
+        assert!(!app.contains("layout_picker_target"), "no second owner field");
+        assert!(app.contains("fn open_on(&mut self, payload: T, owner: Option<u64>)"));
+        assert!(app.contains("fn reopen(&mut self, payload: T)"));
+        let at = app.find("fn modal_lifecycle<T>(").unwrap();
+        let body = &app[at..(at + 1600).min(app.len())];
+        assert!(body.contains("let owner = slot(self).owner();"));
+        assert!(
+            body.find("let owner = slot(self).owner();")
+                < body.find("slot(self).close_restoring()"),
+            "the owner is read before closing forgets it"
+        );
+        assert!(body.contains("slot(self).reopen(payload)"));
+        let input = include_str!("input.rs");
+        let input = &input[..input.find("#[cfg(test)]").unwrap_or(input.len())];
+        // The two camera windows share the Back answer with the rest of the
+        // pipeline; the picker keeps its older branch. Both must read the
+        // owner before closing forgets it.
+        let back = input.find("pub(super) fn back_out_of_modal(").unwrap();
+        let back = &input[back..(back + 3200).min(input.len())];
+        for name in ["remove_confirm", "camera_edit"] {
+            let at = back.find(&format!("}} else if self.{name}.is_open_on(kind) {{")).unwrap();
+            let owner = back[at..].find("let owner = self.").unwrap() + at;
+            let close = back[owner..].find("close_restoring()").unwrap() + owner;
+            let body = &back[close..(close + 160).min(back.len())];
+            assert!(
+                body.contains("self.set_restore_focus(restore_focus, owner)"),
+                "{name} gives its focus back in its own surface"
+            );
+        }
+        let at = input.find("} else if self.layout_picker.is_open() {").unwrap();
+        let body = &input[at..(at + 300).min(input.len())];
+        assert!(
+            body.contains("let owner = self.layout_picker.owner();")
+                && body.contains("self.set_restore_focus(restore_focus, owner)"),
+            "the picker gives its focus back in its own surface"
+        );
+    }
+
+    /// One painter and one hand-off for the camera windows, filtered by the
+    /// owner each carries. Both surfaces call the same two entrances.
+    /// A modal on a surface answers that surface's keys; a modal elsewhere
+    /// leaves its keys to its own frame. The gate is one owner-aware question
+    /// for all three windows, not a copy per modal.
+    #[test]
+    fn a_surface_with_its_own_modal_stands_down_from_the_key_pipeline() {
+        let app = include_str!("mod.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
+        let at = app.find("fn modal_is_up_on(").unwrap();
+        let body = &app[at..(at + 500).min(app.len())];
+        assert_eq!(body.matches("is_open_on(kind)").count(), 3);
+        let screens = include_str!("screens.rs");
+        let screens = &screens[..screens.find("#[cfg(test)]").unwrap_or(screens.len())];
+        assert!(
+            screens.contains("let modal_owns_keys = self.modal_is_up_on(SurfaceKind::Window(window.id));"),
+            "the gate stands down only for a window's own modal"
+        );
+        assert!(
+            !screens.contains("if self.foreign_modal_is_up(SurfaceKind::Window(window.id)) {"),
+            "the gate must not be inverted: no modal means the keys still run"
+        );
+        let input = include_str!("input.rs");
+        let input = &input[..input.find("#[cfg(test)]").unwrap_or(input.len())];
+        assert!(
+            input.contains("self.foreign_modal_is_up(surface.kind)"),
+            "a modal owned elsewhere still early-returns inside the pipeline"
+        );
+    }
+
+    #[test]
+    fn the_camera_windows_are_painted_and_handed_off_by_the_same_entrance() {
+        let app = include_str!("mod.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
+        assert_eq!(app.matches("fn draw_camera_modals_for(").count(), 1);
+        assert_eq!(app.matches("fn hand_off_modals(").count(), 1);
+        assert!(app.contains("if self.camera_edit.is_open_on(kind)"));
+        assert!(app.contains("if self.remove_confirm.is_open_on(kind)"));
+        assert!(
+            app.contains("self.draw_camera_modals_for(ctx, SurfaceKind::Wall)"),
+            "the wall paints through the same entrance"
+        );
+        assert!(
+            app.contains("self.hand_off_modals(ctx, SurfaceKind::Wall)"),
+            "the wall hands off through the same entrance"
+        );
+        let screens = include_str!("screens.rs");
+        let screens = &screens[..screens.find("#[cfg(test)]").unwrap_or(screens.len())];
+        assert!(
+            screens.contains("self.draw_camera_modals_for(ui.ctx(), SurfaceKind::Window(window.id))"),
+            "a window paints through the same entrance"
+        );
+        assert!(
+            screens.contains("self.hand_off_modals(child, SurfaceKind::Window(window.id))"),
+            "a window hands off through the same entrance"
+        );
+        assert!(
+            screens.contains("self.camera_edit.close()") && screens.contains("self.remove_confirm.close()"),
+            "a closed window forgets the forms it owned"
+        );
+    }
+
+    /// The camera menu is offered on either surface; only a recording takes it
+    /// away. Opening a form records the drawing surface as its owner.
+    #[test]
+    fn a_window_can_open_the_camera_menu_and_own_its_form() {
+        let wall = include_str!("wall.rs");
+        let wall = &wall[..wall.find("#[cfg(test)]").unwrap_or(wall.len())];
+        assert!(wall.contains("if interactive && !playing_back {"));
+        assert!(
+            !wall.contains("!playing_back && self.window_view.is_none()"),
+            "the menu is no longer wall-only"
+        );
+        assert_eq!(wall.matches("let owner = self.window_view;").count(), 2);
+        assert!(
+            wall.contains("self.camera_edit.open_on(CameraEdit { slot, draft }, owner)")
+                && wall.contains("self.remove_confirm.open_on("),
+            "a form opened from a tile belongs to that tile's surface"
+        );
+        let input = include_str!("input.rs");
+        let input = &input[..input.find("#[cfg(test)]").unwrap_or(input.len())];
+        let at = input.find("pub(super) fn handle_keys_on(").unwrap();
+        let body = &input[at..(at + 700).min(input.len())];
+        assert!(
+            body.contains("self.foreign_modal_is_up(surface.kind)"),
+            "a window with its own form still answers its own keys"
         );
     }
 

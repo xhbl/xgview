@@ -46,7 +46,7 @@ impl XgViewApp {
     /// What the toolbar's "more layouts" button does, on either bar.
     ///
     /// `owner` is `None` for the wall and the window's id for a secondary bar.
-    /// One picker is shared by all of them, and `layout_picker_target` says who
+    /// One picker is shared by all of them, and its own `target` says who
     /// owns it. A press toggles it shut when this bar owns it; otherwise it
     /// takes the picker over, closing nothing but replacing the payload. The
     /// two bars used to spell this out with opposite tests - the wall asked
@@ -57,17 +57,15 @@ impl XgViewApp {
         if !more.clicked() {
             return;
         }
-        let mine = self.layout_picker.is_open() && self.layout_picker_target == owner;
+        let mine = self.layout_picker.is_open_on(owner.map(SurfaceKind::Window).unwrap_or(SurfaceKind::Wall));
         if mine {
             self.layout_picker.close();
-            self.layout_picker_target = None;
         } else {
             // `open` replaces the payload, so a picker held by the other bar
             // is taken over without an intervening close. The target says
             // which bar paints it from the next frame on.
-            self.layout_picker.open(());
+            self.layout_picker.open_on((), owner);
             self.layout_picker_tab = None;
-            self.layout_picker_target = owner;
         }
         // Only for a press that came from the keyboard or a remote: a pointer
         // does not move the focus anywhere else in this program, so it must
