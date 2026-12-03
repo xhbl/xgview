@@ -53,6 +53,10 @@ eframe = { version = "0.32", features = ["accesskit", "glow", "wayland", "x11"] 
 [target.'cfg(target_os = "linux")'.dependencies]
 evdev = "0.13.2"
 rustix = { version = "1.1", features = ["event"] }
+# RandR monitor enumeration. An X11 client - including one running as an
+# XWayland client inside a Wayland session - can be given a position, so it
+# needs the same display list Windows builds for its window memory.
+x11rb = { version = "0.13", features = ["randr"] }
 
 [target.'cfg(windows)'.dependencies]
 # The system media controls (SMTC) route a remote's play/next keys to us even

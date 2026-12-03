@@ -1,9 +1,11 @@
 //! The displays the wall may put a window on.
 //!
-//! Only Windows answers. An X11 window manager normally honours a position
-//! request but the displays are behind `xrandr`, a Wayland compositor places
-//! windows itself, and a full screen window on macOS is a Space of its own -
-//! so everywhere else this returns nothing and the wall keeps to the count, the
+//! Windows and X11 answer. An X11 client - including XWayland one inside a
+//! Wayland session - can be given a position and can ask RandR where the
+//! displays are. A native Wayland client has neither: a compositor places
+//! windows itself and winit has no call to name the output a window belongs
+//! on. macOS puts a full screen window in a Space of its own. Where a platform
+//! cannot answer, this returns nothing and the wall keeps to the count, the
 //! pages and the full screen flags, which every platform can honour.
 //!
 //! The list answers three questions: how the work areas are laid out in
@@ -23,7 +25,11 @@ pub fn screens() -> Vec<Screen> {
     {
         windows::screens()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        x11::screens()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Vec::new()
     }
@@ -38,9 +44,415 @@ pub fn adapters() -> Vec<(String, String)> {
     {
         windows::adapters()
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "linux")]
+    {
+        x11::adapters()
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
     {
         Vec::new()
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod x11 {
+    use monitor_core::workspace::{Screen, WindowRect};
+    use x11rb::connection::Connection;
+    use x11rb::protocol::randr::{self, ConnectionExt as Randr};
+    use x11rb::protocol::xproto::{self, ConnectionExt as Xproto};
+
+    /// `GetMonitors` arrived in RandR 1.5. Older servers only describe CRTCs,
+    /// which cannot tell a monitor from two outputs cloned onto one.
+    const RANDR_VERSION: (u32, u32) = (1, 5);
+
+    pub(super) fn screens() -> Vec<Screen> {
+        let Ok((conn, number)) = x11rb::connect(None) else {
+            return Vec::new();
+        };
+        let Some(screen) = conn.setup().roots.get(number) else {
+            return Vec::new();
+        };
+        let root = screen.root;
+        let Some(version) = conn
+            .randr_query_version(RANDR_VERSION.0, RANDR_VERSION.1)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+        else {
+            return Vec::new();
+        };
+        if (version.major_version, version.minor_version) < RANDR_VERSION {
+            return Vec::new();
+        }
+        let Some(reply) = conn
+            .randr_get_monitors(root, true)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+        else {
+            return Vec::new();
+        };
+        // RandR reports the whole output. A panel along an edge is not part of
+        // the area a window may use, and EWMH names that area on the root.
+        let workarea = net_workarea(&conn, root);
+        let mut found = Vec::new();
+        for info in reply.monitors {
+            if info.width == 0 || info.height == 0 {
+                continue;
+            }
+            let full = WindowRect {
+                x: info.x as f32,
+                y: info.y as f32,
+                width: info.width as f32,
+                height: info.height as f32,
+            };
+            let work = workarea
+                .and_then(|area| clip(full, area))
+                .filter(|rect| rect.width >= 1.0 && rect.height >= 1.0)
+                .unwrap_or(full);
+            found.push(Screen {
+                work,
+                id: info.outputs.first().and_then(|output| identity(&conn, *output)),
+                name: atom_text(&conn, info.name),
+                primary: info.primary,
+                scale: scaling(
+                    &conn,
+                    root,
+                    number,
+                    info.width,
+                    info.height,
+                    info.width_in_millimeters,
+                    info.height_in_millimeters,
+                ),
+            });
+        }
+        found
+    }
+
+    /// The outputs the server reports, for the diagnostic listing.
+    pub(super) fn adapters() -> Vec<(String, String)> {
+        let Ok((conn, number)) = x11rb::connect(None) else {
+            return Vec::new();
+        };
+        let Some(screen) = conn.setup().roots.get(number) else {
+            return Vec::new();
+        };
+        let Some(resources) = conn
+            .randr_get_screen_resources_current(screen.root)
+            .ok()
+            .and_then(|cookie| cookie.reply().ok())
+        else {
+            return Vec::new();
+        };
+        let mut found = Vec::new();
+        for output in resources.outputs {
+            let Some(info) = conn
+                .randr_get_output_info(output, resources.config_timestamp)
+                .ok()
+                .and_then(|cookie| cookie.reply().ok())
+            else {
+                continue;
+            };
+            let state = match info.connection {
+                randr::Connection::CONNECTED => "connected",
+                randr::Connection::DISCONNECTED => "disconnected",
+                _ => "unknown",
+            };
+            found.push((String::from_utf8_lossy(&info.name).into_owned(), state.to_owned()));
+        }
+        found
+    }
+
+    /// The area EWMH says a window may use, or `None` when the window manager
+    /// does not publish it. Only the first desktop's rectangle is taken: the
+    /// wall does not change desktops while it is running.
+    fn net_workarea<C: Connection>(conn: &C, root: xproto::Window) -> Option<WindowRect> {
+        let atom = conn.intern_atom(false, b"_NET_WORKAREA").ok()?.reply().ok()?.atom;
+        let reply = conn
+            .get_property(false, root, atom, xproto::AtomEnum::CARDINAL, 0, 4)
+            .ok()?
+            .reply()
+            .ok()?;
+        let values: Vec<u32> = reply.value32()?.collect();
+        let values: [u32; 4] = values.as_slice().try_into().ok()?;
+        let rect = WindowRect {
+            x: values[0] as f32,
+            y: values[1] as f32,
+            width: values[2] as f32,
+            height: values[3] as f32,
+        };
+        rect.is_sane().then_some(rect)
+    }
+
+    /// The part of `inner` inside `outer`.
+    fn clip(inner: WindowRect, outer: WindowRect) -> Option<WindowRect> {
+        let x = inner.x.max(outer.x);
+        let y = inner.y.max(outer.y);
+        let right = inner.right().min(outer.right());
+        let bottom = inner.bottom().min(outer.bottom());
+        (right > x && bottom > y).then_some(WindowRect {
+            x,
+            y,
+            width: right - x,
+            height: bottom - y,
+        })
+    }
+
+    /// Physical pixels per point, by the same rules winit uses to size and
+    /// place an X11 window. A rectangle in points converted with a different
+    /// scale than the one winit applies would land somewhere else entirely, so
+    /// the order matters: the environment first, then the desktop's Xft DPI,
+    /// then what RandR says the glass measures.
+    fn scaling<C: Connection>(
+        conn: &C,
+        root: xproto::Window,
+        screen: usize,
+        width: u16,
+        height: u16,
+        mm_width: u32,
+        mm_height: u32,
+    ) -> f32 {
+        if let Ok(override_) = std::env::var("WINIT_X11_SCALE_FACTOR") {
+            if override_.eq_ignore_ascii_case("randr") {
+                return randr_scaling(width, height, mm_width, mm_height);
+            }
+            // winit panics on an invalid value; this is a reader, so an
+            // answer it cannot use is simply skipped.
+            if let Ok(value) = override_.parse::<f32>() {
+                if value.is_finite() && value > 0.0 {
+                    return value;
+                }
+            }
+        }
+        if let Some(dpi) = xsettings_dpi(conn, screen).or_else(|| resource_dpi(conn, root)) {
+            if dpi > 0.0 {
+                return dpi / 96.0;
+            }
+        }
+        randr_scaling(width, height, mm_width, mm_height)
+    }
+
+    /// winit's RandR fallback: the geometric mean of the two axes, rounded to
+    /// twelfths, never below one, and treated as unset above twenty.
+    fn randr_scaling(width: u16, height: u16, mm_width: u32, mm_height: u32) -> f32 {
+        if mm_width == 0 || mm_height == 0 {
+            return 1.0;
+        }
+        let ppmm = ((width as f64 * height as f64) / (mm_width as f64 * mm_height as f64)).sqrt();
+        let factor = (ppmm * (12.0 * 25.4 / 96.0)).round() / 12.0;
+        let factor = factor.max(1.0);
+        if factor <= 20.0 { factor as f32 } else { 1.0 }
+    }
+
+    /// `Xft/DPI` from the XSettings manager, in 1024ths of a point. This is
+    /// what a GNOME desktop with a scaling above one actually publishes.
+    fn xsettings_dpi<C: Connection>(conn: &C, screen: usize) -> Option<f32> {
+        let name = format!("_XSETTINGS_S{screen}");
+        let atom = conn.intern_atom(false, name.as_bytes()).ok()?.reply().ok()?.atom;
+        let owner = conn.get_selection_owner(atom).ok()?.reply().ok()?.owner;
+        if owner == 0 {
+            return None;
+        }
+        let settings = atom_id(conn, b"_XSETTINGS_SETTINGS")?;
+        let reply = conn
+            .get_property(false, owner, settings, xproto::AtomEnum::ANY, 0, 1 << 16)
+            .ok()?
+            .reply()
+            .ok()?;
+        let data: Vec<u8> = reply.value8()?.collect();
+        parse_xsettings_dpi(&data)
+    }
+
+    /// The integer setting named `Xft/DPI` in an XSettings block. A desktop
+    /// publishes strings and colours alongside it, and their order is not
+    /// fixed, so every kind has to be walked over rather than stopping at the
+    /// first one that is not a number.
+    fn parse_xsettings_dpi(data: &[u8]) -> Option<f32> {
+        if data.len() < 12 {
+            return None;
+        }
+        // Byte order (1), three pad bytes, then a serial: the first setting
+        // starts at twelve and every setting is four-byte aligned.
+        let little = match data[0] {
+            b'l' => true,
+            b'B' => false,
+            // winit uses the machine's order for a block that says neither.
+            _ => cfg!(target_endian = "little"),
+        };
+        let u32_at = |bytes: &[u8]| -> Option<u32> {
+            let bytes: [u8; 4] = bytes.get(..4)?.try_into().ok()?;
+            Some(if little { u32::from_le_bytes(bytes) } else { u32::from_be_bytes(bytes) })
+        };
+        let u16_at = |bytes: &[u8]| -> Option<u16> {
+            let bytes: [u8; 2] = bytes.get(..2)?.try_into().ok()?;
+            Some(if little { u16::from_le_bytes(bytes) } else { u16::from_be_bytes(bytes) })
+        };
+        let count = u32_at(&data[8..])? as usize;
+        let mut at = 12;
+        for _ in 0..count {
+            // type (1), padding (1), name length (2), name padded to four,
+            // last-change serial (4), then the value.
+            let kind = *data.get(at)?;
+            let length = u16_at(data.get(at + 2..)?)? as usize;
+            at += 4;
+            let name = data.get(at..at + length)?;
+            at += length;
+            at += (4 - length % 4) % 4;
+            at += 4;
+            match kind {
+                0 => {
+                    let value = u32_at(data.get(at..)?)?;
+                    at += 4;
+                    if name == b"Xft/DPI" {
+                        return Some(value as f32 / 1024.0);
+                    }
+                }
+                1 => {
+                    // A string is a length followed by its bytes, padded.
+                    let size = u32_at(data.get(at..)?)? as usize;
+                    at += 4 + size + (4 - size % 4) % 4;
+                }
+                2 => at += 8, // four signed 16-bit channels
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    /// `Xft.dpi` from the resource manager, for desktops without XSettings.
+    fn resource_dpi<C: Connection>(conn: &C, root: xproto::Window) -> Option<f32> {
+        let atom = atom_id(conn, b"RESOURCE_MANAGER")?;
+        let reply = conn
+            .get_property(false, root, atom, xproto::AtomEnum::ANY, 0, 1 << 16)
+            .ok()?
+            .reply()
+            .ok()?;
+        let text = String::from_utf8_lossy(&reply.value).into_owned();
+        for line in text.lines() {
+            if let Some((key, value)) = line.split_once(':') {
+                if key.trim() == "Xft.dpi" {
+                    return value.trim().parse::<f32>().ok();
+                }
+            }
+        }
+        None
+    }
+
+    fn atom_id<C: Connection>(conn: &C, name: &[u8]) -> Option<xproto::Atom> {
+        conn.intern_atom(false, name).ok()?.reply().ok().map(|reply| reply.atom)
+    }
+
+    /// The EDID of the first output, hashed so it can name the monitor even
+    /// when it is moved to another connector. An output with no EDID - a
+    /// virtual display, most often - has no identity beyond its name.
+    fn identity<C: Connection>(conn: &C, output: randr::Output) -> Option<String> {
+        let atom = conn.intern_atom(false, b"EDID").ok()?.reply().ok()?.atom;
+        let reply = conn
+            .get_property(false, output, atom, xproto::AtomEnum::ANY, 0, 128)
+            .ok()?
+            .reply()
+            .ok()?;
+        let bytes: Vec<u8> = reply.value8()?.collect();
+        if bytes.len() < 16 {
+            return None;
+        }
+        let mut hash = 0xcbf29ce484222325u64;
+        for byte in bytes {
+            hash ^= byte as u64;
+            hash = hash.wrapping_mul(0x100000001b3);
+        }
+        Some(format!("edid:{hash:016x}"))
+    }
+
+    fn atom_text<C: Connection>(conn: &C, atom: xproto::Atom) -> Option<String> {
+        let reply = conn.get_atom_name(atom).ok()?.reply().ok()?;
+        Some(String::from_utf8_lossy(&reply.name).into_owned())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::{clip, parse_xsettings_dpi, randr_scaling};
+        use monitor_core::workspace::WindowRect;
+
+        /// Build one XSettings entry: type, name, serial, then its value.
+        fn setting(little: bool, kind: u8, name: &[u8], value: &[u8]) -> Vec<u8> {
+            let word = |n: u32| if little { n.to_le_bytes().to_vec() } else { n.to_be_bytes().to_vec() };
+            let half = |n: u16| if little { n.to_le_bytes().to_vec() } else { n.to_be_bytes().to_vec() };
+            let mut out = vec![kind, 0];
+            out.extend(half(name.len() as u16));
+            out.extend_from_slice(name);
+            out.resize(out.len() + (4 - name.len() % 4) % 4, 0);
+            out.extend(word(0));
+            out.extend_from_slice(value);
+            out.resize(out.len() + (4 - value.len() % 4) % 4, 0);
+            out
+        }
+
+        fn block(little: bool, settings: &[Vec<u8>]) -> Vec<u8> {
+            let word = |n: u32| if little { n.to_le_bytes().to_vec() } else { n.to_be_bytes().to_vec() };
+            let mut out = vec![if little { b'l' } else { b'B' }, 0, 0, 0];
+            out.extend(word(0));
+            out.extend(word(settings.len() as u32));
+            for entry in settings {
+                out.extend_from_slice(entry);
+            }
+            out
+        }
+
+        #[test]
+        fn xsettings_finds_dpi_after_a_string_and_an_odd_length_name() {
+            let string = setting(
+                true,
+                1,
+                b"Net/ThemeName",
+                &{ let mut v = 7u32.to_le_bytes().to_vec(); v.extend(b"Adwaita"); v },
+            );
+            let dpi = setting(true, 0, b"Xft/DPI", &(192u32 * 1024).to_le_bytes());
+            assert_eq!(parse_xsettings_dpi(&block(true, &[string, dpi])), Some(192.0));
+        }
+
+        #[test]
+        fn xsettings_reads_big_endian_blocks_past_a_colour() {
+            let colour = setting(false, 2, b"Net/CursorColor", &[0u8; 8]);
+            let dpi = setting(false, 0, b"Xft/DPI", &(96u32 * 1024).to_be_bytes());
+            assert_eq!(parse_xsettings_dpi(&block(false, &[colour, dpi])), Some(96.0));
+        }
+
+        #[test]
+        fn xsettings_without_a_dpi_setting_is_absent() {
+            let theme = setting(true, 1, b"Gtk/FontName", &{ let mut v = 5u32.to_le_bytes().to_vec(); v.extend(b"Sans"); v });
+            assert_eq!(parse_xsettings_dpi(&block(true, &[theme])), None);
+        }
+
+        #[test]
+        fn scale_of_a_monitor_without_a_physical_size_is_neutral() {
+            assert_eq!(randr_scaling(2560, 1600, 0, 0), 1.0);
+        }
+
+        #[test]
+        fn scale_of_a_ninety_six_dpi_monitor_is_one() {
+            let mm_width = (2560.0_f32 * 25.4 / 96.0).round() as u32;
+            let mm_height = (1600.0_f32 * 25.4 / 96.0).round() as u32;
+            assert!((randr_scaling(2560, 1600, mm_width, mm_height) - 1.0).abs() < 0.01);
+        }
+
+        #[test]
+        fn a_monitor_half_the_physical_size_gets_twice_the_scale() {
+            let mm_width = (2560.0_f32 * 25.4 / 192.0).round() as u32;
+            let mm_height = (1600.0_f32 * 25.4 / 192.0).round() as u32;
+            assert!((randr_scaling(2560, 1600, mm_width, mm_height) - 2.0).abs() < 0.01);
+        }
+
+        #[test]
+        fn clipping_uses_only_the_shared_area() {
+            let monitor = WindowRect { x: 1920.0, y: 0.0, width: 1920.0, height: 1080.0 };
+            // EWMH publishes the area left by the panel, not the panel itself.
+            let work = WindowRect { x: 0.0, y: 48.0, width: 3840.0, height: 1032.0 };
+            assert_eq!(
+                clip(monitor, work),
+                Some(WindowRect { x: 1920.0, y: 48.0, width: 1920.0, height: 1032.0 })
+            );
+            let elsewhere = WindowRect { x: 0.0, y: 0.0, width: 800.0, height: 600.0 };
+            assert_eq!(clip(monitor, elsewhere), None);
+        }
     }
 }
 

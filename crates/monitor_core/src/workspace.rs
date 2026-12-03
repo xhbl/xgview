@@ -192,13 +192,28 @@ pub fn caps() -> Caps {
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     {
-        // A Wayland compositor places windows itself and ignores the request;
-        // an X11 window manager normally honours it.
-        let wayland = std::env::var_os("WAYLAND_DISPLAY").is_some()
-            || std::env::var("XDG_SESSION_TYPE")
-                .map(|kind| kind.eq_ignore_ascii_case("wayland"))
-                .unwrap_or(false);
-        return Caps { can_position: !wayland, can_enumerate: false };
+        // This has to follow the backend winit actually picks, not the kind of
+        // session the desktop says it is running. winit looks only at
+        // `WAYLAND_DISPLAY` / `WAYLAND_SOCKET` (empty counts as unset) and then
+        // at `DISPLAY`; `XDG_SESSION_TYPE` never enters its choice. An X11
+        // client is given a position even when it is an XWayland client inside
+        // a Wayland session, so treating every Wayland session as unpositioned
+        // denied a memory the platform would have kept.
+        let present = |key: &str| {
+            std::env::var_os(key).is_some_and(|value| !value.is_empty())
+        };
+        if present("WAYLAND_DISPLAY") || present("WAYLAND_SOCKET") {
+            // A compositor places windows itself: winit has no set_position on
+            // this backend and no way to ask for a particular output either.
+            return Caps { can_position: false, can_enumerate: false };
+        }
+        let x11 = present("DISPLAY");
+        // Only this target's build enumerates displays, through RandR. A
+        // position can still be honoured elsewhere, but without a display
+        // list there is no display to remember a window on. A server older
+        // than RandR 1.5 likewise answers nothing, and placement falls back
+        // without pretending otherwise.
+        return Caps { can_position: x11, can_enumerate: x11 && cfg!(target_os = "linux") };
     }
     #[allow(unreachable_code)]
     Caps { can_position: false, can_enumerate: false }
