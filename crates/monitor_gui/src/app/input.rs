@@ -346,6 +346,13 @@ impl XgViewApp {
             // bringing them back, and either is answered by the picture rather
             // than by a press in the band the bars sit in.
             egui::Event::MouseWheel { .. } | egui::Event::Zoom(_) => false,
+            // The IME being switched on or off is the platform's doing, not the
+            // viewer's. A window going full screen makes winit send
+            // `Ime(Disabled)` on some desktops and not others; counting it here
+            // would restart the idle clock on the resize and leave the bars up
+            // for a whole idle time after they should have gone. What a person
+            // types into an IME is different, and still counts below.
+            egui::Event::Ime(egui::ImeEvent::Enabled | egui::ImeEvent::Disabled) => false,
             // A dropped file, and anything an integration sends that is not named
             // here: the viewer, and none of it is something done on the wall. The
             // bars are asked for by a press in their band, by Back or by a
@@ -425,7 +432,11 @@ impl XgViewApp {
             egui::Event::PointerMoved(_)
             | egui::Event::WindowFocused(_)
             | egui::Event::Screenshot { .. }
-            | egui::Event::PointerGone => false,
+            | egui::Event::PointerGone
+            // Turning an IME on or off is the platform's bookkeeping, as it is
+            // on the wall; a full screen resize sends `Ime(Disabled)` on some
+            // desktops. A composition the viewer is typing still counts below.
+            | egui::Event::Ime(egui::ImeEvent::Enabled | egui::ImeEvent::Disabled) => false,
             _ => true,
         })
     }
@@ -2443,6 +2454,86 @@ impl XgViewApp {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Switching an IME on or off is the platform's doing. A window going full
+    /// screen sends `Ime(Disabled)` on some desktops; if that restarted the idle
+    /// clock the bars the wall just hid would stay up for a whole idle time.
+    /// What the viewer types into the IME still counts as their doing.
+    #[test]
+    fn ime_state_changes_do_not_ask_for_the_bars() {
+        for event in [
+            egui::Event::Ime(egui::ImeEvent::Enabled),
+            egui::Event::Ime(egui::ImeEvent::Disabled),
+        ] {
+            assert!(
+                !XgViewApp::wall_event(None, true, true, &event),
+                "an IME state change is not a request on the wall"
+            );
+            let mut input = egui::InputState::default();
+            input.events = vec![event.clone()];
+            assert!(
+                !XgViewApp::menus_input_on(&input, None, true),
+                "an IME state change is not a request in the menus"
+            );
+        }
+    }
+
+    #[test]
+    fn typing_into_an_ime_still_counts_as_viewer_input() {
+        for event in [
+            egui::Event::Ime(egui::ImeEvent::Preedit("ni".to_owned())),
+            egui::Event::Ime(egui::ImeEvent::Commit("你".to_owned())),
+        ] {
+            assert!(
+                XgViewApp::wall_event(None, true, true, &event),
+                "a composition is input the viewer made"
+            );
+            let mut input = egui::InputState::default();
+            input.events = vec![event.clone()];
+            assert!(
+                XgViewApp::menus_input_on(&input, None, true),
+                "a composition keeps the menus reachable"
+            );
+        }
+    }
+
+    /// The frame a full screen resize actually sends: the IME going away, the
+    /// window losing and finding focus, and the cursor landing at a negative
+    /// coordinate as the window grows. None of it is a request for the bars,
+    /// and together they must not restart the clock that hides them.
+    #[test]
+    fn a_full_screen_resize_is_not_a_request_for_the_bars() {
+        let events = [
+            egui::Event::Ime(egui::ImeEvent::Disabled),
+            egui::Event::WindowFocused(false),
+            egui::Event::WindowFocused(true),
+            egui::Event::PointerMoved(egui::pos2(-1463.0, 834.0)),
+            egui::Event::WindowFocused(false),
+        ];
+        let ctx = egui::Context::default();
+        let input = egui::RawInput { events: events.to_vec(), ..Default::default() };
+        let mut asked = true;
+        let _ = ctx.run(input, |ctx| {
+            asked = XgViewApp::bars_requested(ctx, None, None, false, true, true);
+        });
+        assert!(!asked, "the resize alone must not bring the bars back");
+    }
+
+    /// A commit arrives in the same frame as the IME being switched off. The
+    /// question asks whether *any* event is the viewer's, so a real composition
+    /// still wins over the platform's bookkeeping beside it.
+    #[test]
+    fn a_commit_and_its_ime_shutdown_still_count_as_typing() {
+        let mut input = egui::InputState::default();
+        input.events = vec![
+            egui::Event::Ime(egui::ImeEvent::Disabled),
+            egui::Event::Ime(egui::ImeEvent::Commit("你".to_owned())),
+        ];
+        assert!(
+            XgViewApp::menus_input_on(&input, None, true),
+            "the composition in the frame counts even as the IME closes"
+        );
+    }
 
     /// One frame carrying one key, as the picker's reader sees it.
     fn pressed(key: Key, typing: bool) -> bool {
