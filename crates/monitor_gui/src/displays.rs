@@ -1,12 +1,15 @@
 //! The displays the wall may put a window on.
 //!
-//! Windows and X11 answer. An X11 client - including XWayland one inside a
-//! Wayland session - can be given a position and can ask RandR where the
-//! displays are. A native Wayland client has neither: a compositor places
-//! windows itself and winit has no call to name the output a window belongs
-//! on. macOS puts a full screen window in a Space of its own. Where a platform
+//! Windows, X11 and macOS answer. An X11 client - including XWayland one
+//! inside a Wayland session - can be given a position and can ask RandR where
+//! the displays are; macOS asks CoreGraphics, the same source winit uses.
+//! A native Wayland client has neither: a compositor places windows itself and
+//! winit has no call to name the output a window belongs on. Where a platform
 //! cannot answer, this returns nothing and the wall keeps to the count, the
-//! pages and the full screen flags, which every platform can honour.
+//! pages and the full screen flags, which every platform can honour. The
+//! rectangles are in physical pixels in the global desktop space, whose origin
+//! is top left on all three - CoreGraphics already reports it that way, and
+//! winit flips AppKit's bottom-left origin before an app ever sees it.
 //!
 //! The list answers three questions: how the work areas are laid out in
 //! physical pixels, what each display calls itself, and how many pixels a point
@@ -29,7 +32,11 @@ pub fn screens() -> Vec<Screen> {
     {
         x11::screens()
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::screens()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         Vec::new()
     }
@@ -48,10 +55,145 @@ pub fn adapters() -> Vec<(String, String)> {
     {
         x11::adapters()
     }
-    #[cfg(not(any(windows, target_os = "linux")))]
+    #[cfg(target_os = "macos")]
+    {
+        macos::adapters()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         Vec::new()
     }
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use core_graphics::display::{CGDirectDisplayID, CGDisplay};
+
+    use monitor_core::workspace::{Screen, WindowRect};
+
+    /// The bytes of a UUID as returned by CoreFoundation. Laid out this way
+    /// because `CFUUIDGetUUIDBytes` is a C struct passed by value.
+    #[repr(C)]
+    #[derive(Default)]
+    struct UuidBytes {
+        byte0: u8,
+        byte1: u8,
+        byte2: u8,
+        byte3: u8,
+        byte4: u8,
+        byte5: u8,
+        byte6: u8,
+        byte7: u8,
+        byte8: u8,
+        byte9: u8,
+        byte10: u8,
+        byte11: u8,
+        byte12: u8,
+        byte13: u8,
+        byte14: u8,
+        byte15: u8,
+    }
+
+    #[link(name = "CoreGraphics", kind = "framework")]
+    extern "C" {
+        fn CGDisplayCreateUUIDFromDisplayID(display: CGDirectDisplayID) -> *mut std::ffi::c_void;
+    }
+    #[link(name = "CoreFoundation", kind = "framework")]
+    extern "C" {
+        fn CFUUIDGetUUIDBytes(uuid: *const std::ffi::c_void) -> UuidBytes;
+        fn CFRelease(obj: *const std::ffi::c_void);
+    }
+
+    /// The displays CoreGraphics reports, in its own order. `CGDisplayBounds`
+    /// is in points with a top-left origin, the space winit's public position
+    /// API uses; the work rectangles here are in physical pixels, so each is
+    /// scaled by the display it belongs to.
+    pub(super) fn screens() -> Vec<Screen> {
+        let Ok(displays) = CGDisplay::active_displays() else {
+            return Vec::new();
+        };
+        let main = CGDisplay::main().id;
+        let mut found = Vec::new();
+        for id in displays {
+            let display = CGDisplay::new(id);
+            let bounds = display.bounds();
+            let points_width = bounds.size.width as f32;
+            let points_height = bounds.size.height as f32;
+            if points_width < 1.0 || points_height < 1.0 {
+                continue;
+            }
+            // `CGDisplayPixelsWide` is a legacy call that reports the logical
+            // width in a scaled Retina mode, so dividing it by the bounds
+            // would always answer one. The mode's two widths are the pair
+            // winit's `backingScaleFactor` stands for.
+            let factor = display
+                .display_mode()
+                .map(|mode| scale(mode.pixel_width(), mode.width()))
+                .unwrap_or(1.0);
+            let work = WindowRect {
+                x: bounds.origin.x as f32 * factor,
+                y: bounds.origin.y as f32 * factor,
+                width: points_width * factor,
+                height: points_height * factor,
+            };
+            found.push(Screen {
+                work,
+                // A CGDirectDisplayID names a framebuffer and can change with
+                // a cable or a mode change; the UUID names the display itself,
+                // which is what winit uses for its own identity.
+                id: identity(id).map(|uuid| format!("cguuid:{uuid}")),
+                name: Some(format!("Display {id}")),
+                primary: id == main,
+                scale: factor,
+            });
+        }
+        found
+    }
+
+    /// The displays for the diagnostic listing.
+    pub(super) fn adapters() -> Vec<(String, String)> {
+        let Ok(displays) = CGDisplay::active_displays() else {
+            return Vec::new();
+        };
+        displays
+            .iter()
+            .map(|id| {
+                let display = CGDisplay::new(*id);
+                (
+                    format!("CG display {id}"),
+                    format!("model {} vendor {}", display.model_number(), display.vendor_number()),
+                )
+            })
+            .collect()
+    }
+
+    /// Physical pixels per point. Both numbers come from the current display
+    /// mode, so a Retina display in a scaled mode still reports its real two.
+    fn scale(pixels: u64, points: u64) -> f32 {
+        if points > 0 && pixels > 0 {
+            (pixels as f32 / points as f32).clamp(0.25, 8.0)
+        } else {
+            1.0
+        }
+    }
+
+    /// The display's own UUID, as sixteen hex bytes. Like winit, this is the
+    /// identity that survives a restart, a mode change and a different port.
+    fn identity(id: CGDirectDisplayID) -> Option<String> {
+        let uuid = unsafe { CGDisplayCreateUUIDFromDisplayID(id) };
+        if uuid.is_null() {
+            return None;
+        }
+        let bytes = unsafe { CFUUIDGetUUIDBytes(uuid) };
+        unsafe { CFRelease(uuid) };
+        let fields = [
+            bytes.byte0, bytes.byte1, bytes.byte2, bytes.byte3, bytes.byte4, bytes.byte5,
+            bytes.byte6, bytes.byte7, bytes.byte8, bytes.byte9, bytes.byte10, bytes.byte11,
+            bytes.byte12, bytes.byte13, bytes.byte14, bytes.byte15,
+        ];
+        Some(fields.iter().map(|byte| format!("{byte:02x}")).collect())
+    }
+
 }
 
 #[cfg(target_os = "linux")]

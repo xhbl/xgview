@@ -182,9 +182,10 @@ pub fn caps() -> Caps {
     }
     #[cfg(target_os = "macos")]
     {
-        // A full screen window is a Space of its own here, and the displays are
-        // reachable only through CoreGraphics, which this build does not call.
-        return Caps { can_position: true, can_enumerate: false };
+        // CoreGraphics names the displays the same way winit does, so a window
+        // can be remembered as belonging to one. A full screen window still
+        // gets its own Space; the display match happens before that request.
+        return Caps { can_position: true, can_enumerate: true };
     }
     #[cfg(target_os = "android")]
     {
