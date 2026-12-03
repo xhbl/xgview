@@ -1534,6 +1534,16 @@ pub struct XgViewApp {
     /// run shows the picture, not a cursor standing on it. See
     /// [`XgViewApp::ring_shown`].
     ring_seen: Option<Instant>,
+    /// Which surface armed that clock: `None` the wall, `Some(id)` a window.
+    ///
+    /// The clock is one for the viewer, but the arm is a press made on one
+    /// surface. The wall draws before the windows, so its frame reads the
+    /// `active_view` of the frame before: a press in a window could arm the
+    /// clock and then light a ring on the wall for one frame, until the new
+    /// `active_view` arrived. Carrying the owner with the clock keeps the
+    /// arm where the press was, the same way `focus_ops` and `reveal_next`
+    /// carry a focus answer to the surface that drew its widget.
+    ring_seen_on: Option<u64>,
     /// Whether this frame aimed at the wall's cursor - a key that walks it, or a
     /// click on a tile.
     ///
@@ -2328,6 +2338,7 @@ impl XgViewApp {
             status_author: None,
             grid_focus_x: None,
             ring_seen: None,
+            ring_seen_on: None,
             ring_aimed: false,
             tap_press: None,
             tap_multi: false,
@@ -4244,7 +4255,13 @@ impl XgViewApp {
         // over - the drawing already saw the old state, and the state read at
         // the start of the next frame has it gone already. One frame of delay,
         // and only for the frame the ring is drawn in. See `ring_follows_bars`.
+        let ring_was = self.ring_seen;
         self.ring_seen = Self::ring_follows_bars(self.ring_seen, self.chrome.visible, start.bars_was_up, Instant::now());
+        // The wall's bars coming back re-arm the clock on the wall, not on
+        // whichever surface happened to own the last press.
+        if ring_was.is_none() && self.ring_seen.is_some() {
+            self.ring_seen_on = None;
+        }
         // And the wall moving its own cursor takes down a ring that is showing:
         // a page turned by a key, a button pressed by a remote or a pointer, or a
         // swipe, and a layout that re-places the focus under the viewer, all land
@@ -4898,43 +4915,16 @@ impl XgViewApp {
                 ctx.set_cursor_icon(egui::CursorIcon::None);
             }
         }
-        // The band each bar sat in is the pointer's way of asking for it back -
-        // see `viewer_active` - and the wall is drawn underneath it, so it has
-        // to be the pointer's alone: without this, the press that asks for the
-        // bars would land on the tile behind it as well, and a viewer reaching
-        // for the menu would also move the focus. A press is hit-tested against
-        // the widgets of the frame it lands in, which is why the frame that
-        // brings the bars back claims the band just like any other: by the time
-        // the press is placed the bars are drawn, and the band is over them.
-        //
-        // Magnified, the band is the viewport's own bar's instead, and the tile
-        // under it is what has to see the press: these overlays are exactly
-        // where that bar is drawn, so one of them would eat the press before the
-        // tile could open it. See `crate::tilebar` and `wall_event`.
-        if bands_hidden && !self.scheduler.is_zoomed() {
-            // Held to this frame's screen: the rectangles are from the frame the
-            // bars were last drawn in, and a window made full screen since has
-            // bands at the top and bottom of a taller screen than those - an
-            // overlay over the middle of the wall eats every press on a tile
-            // there. See `XgViewApp::bands`.
-            if let Some((top, bottom)) = XgViewApp::bands(self.chrome.bars, ctx.screen_rect()) {
-                for (id, band) in [("xgview-toolbar-band", top), ("xgview-status-band", bottom)] {
-                    // The size is given, and never left to the area's own
-                    // default: an area with none starts at `default_area_size`
-                    // and is then constrained back onto the screen, which for
-                    // the bottom band moves its top to the top of the window -
-                    // an overlay over the whole wall, eating every press on a
-                    // tile. See `band_overlay_area_is_the_band`.
-                    egui::Area::new(Id::new(id))
-                        .order(egui::Order::Middle)
-                        .fixed_pos(band.min)
-                        .default_size(band.size())
-                        .show(ctx, |ui| {
-                            ui.allocate_rect(band, egui::Sense::click());
-                        });
-                }
-            }
-        }
+        // The same pointer door a secondary window gets: the band a bar sat
+        // in is the way to ask for it back, and it has to be the pointer's
+        // alone so a press there does not also move a tile. See
+        // `XgViewApp::paint_bar_bands`.
+        // The same answer the gate above used: a window's magnification is
+        // still a magnified picture while it is borrowed, even though the
+        // scheduler then holds the wall's own (empty) claim. Asking the
+        // scheduler alone drew a band the gate refused to open, swallowing a
+        // press in it. See `XgViewApp::viewer_active`.
+        XgViewApp::paint_bar_bands(ctx, self.chrome.bars, bands_hidden, self.any_zoomed());
     }
 
     /// The wall, the panel over it, the windows and the pickers, and the save that
@@ -5846,7 +5836,7 @@ mod tests {
                 },
                 |_| {},
             );
-            ctx.input(|input| XgViewApp::menus_input(input, bars()))
+            ctx.input(|input| XgViewApp::menus_input_on(input, bars(), true))
         };
         let press = |at: egui::Pos2| egui::Event::PointerButton {
             pos: at,
@@ -6209,6 +6199,65 @@ mod tests {
                 "{key:?} with something to unwind is the wall's, and leaves the bars alone"
             );
         }
+    }
+
+    /// The focused branch has to answer Back the same way the wall does. A
+    /// strip that was open when Esc arrived left the focus on one of its
+    /// controls in one viewport and on nothing in the other; the first read
+    /// "a key in the menus" and woke the bars that the strip had just closed
+    /// over, which is the inconsistency this locks down.
+    #[test]
+    fn back_in_the_menus_asks_for_the_bars_only_when_there_is_nothing_to_unwind() {
+        let read = |events: Vec<egui::Event>, door: bool| {
+            let ctx = egui::Context::default();
+            let _ = ctx.run(
+                egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0))),
+                    events,
+                    ..Default::default()
+                },
+                |_| {},
+            );
+            ctx.input(|input| XgViewApp::menus_input_on(input, bars(), door))
+        };
+        for key in [Key::Escape, Key::Backspace, Key::BrowserBack] {
+            assert!(read(vec![press(key)], true), "{key:?} is the door with nothing to unwind");
+            assert!(
+                !read(vec![press(key)], false),
+                "{key:?} unwinds the strip and leaves the bars alone"
+            );
+        }
+        // A function key remains a request for the menus in either state.
+        assert!(read(vec![press(Key::F1)], false), "F1 still opens the menus");
+    }
+
+    /// The frame an Esc closes a magnified strip over: no bars come back,
+    /// whichever viewport answered the press and whether or not egui had left
+    /// a control focused. This is the shape the wall and a window both ask
+    /// through `bars_requested`; the window supplies its own zoom because it
+    /// is out of `self.windows` while it paints.
+    #[test]
+    fn a_back_off_a_magnified_picture_never_wakes_the_bars() {
+        let ctx = egui::Context::default();
+        let _ = ctx.run(
+            egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 720.0))),
+                events: vec![press(Key::Escape)],
+                ..Default::default()
+            },
+            |ctx| {
+                for focused in [None, Some(egui::Id::new("a-control"))] {
+                    assert!(
+                        !XgViewApp::bars_requested(ctx, bars(), focused, false, false, false),
+                        "a strip being closed is not a door to the bars"
+                    );
+                }
+                assert!(
+                    XgViewApp::bars_requested(ctx, bars(), None, false, true, false),
+                    "with nothing to unwind the same key is the remote's door"
+                );
+            },
+        );
     }
 
     /// Moving the mouse is not a request for anything - the pointer's way in is
@@ -6798,6 +6847,32 @@ mod tests {
         assert!(body.contains("self.claim_the_strip(surface)"), "the ring is put down there");
         assert!(body.contains("self.tile_bar.is_open()"), "and only while the strip is up");
         assert!(body.contains("self.tile_bar_pinned()"), "and only where it is pinned");
+    }
+
+    /// A grid edge hands the keys to the bar of the surface that owns them.
+    /// The gate used to be `active_view.is_none()`, which kept the wall's
+    /// arrows working but left a window's arrows stuck at the top and bottom
+    /// of its grid even after the window got its own toolbar and status row.
+    #[test]
+    fn a_grid_edge_reaches_the_bars_of_either_surface() {
+        let source = include_str!("input.rs");
+        let start = source.find("fn keys_of_the_grid(").unwrap();
+        let body = &source[start..(start + 1200).min(source.len())];
+        assert!(
+            !body.contains("on_the_wall"),
+            "no wall-only gate may hold a window's arrows back"
+        );
+        assert!(
+            body.contains("self.hand_off_on(surface, Bar::Toolbar)")
+                && body.contains("self.hand_off_on(surface, Bar::Status)"),
+            "both edges ask the surface-aware hand-off"
+        );
+        let hand = source.find("fn hand_off_on(").unwrap();
+        let hand = &source[hand..(hand + 1200).min(source.len())];
+        assert!(
+            hand.contains("surface.is_wall()") && hand.contains("self.nav.first_in_scope"),
+            "and that hand-off serves the wall and the window from one place"
+        );
     }
 
     /// Starting a call from the microphone replaces the whole row with the
@@ -7956,6 +8031,10 @@ mod tests {
         assert!(
             body.contains("surface.is_wall() || self.scheduler.is_zoomed()"),
             "the strip goes down only when a page key was answered"
+        );
+        assert!(
+            body.contains("self.fullscreen_toggle_window = surface.window_id();"),
+            "F11 on a window leaves the request for the window's own key handler"
         );
     }
 

@@ -181,35 +181,65 @@ impl XgViewApp {
         // the one that showed the damage: an arrow inside it woke the bars, the
         // wall lost their height, and the picture moved under a form the viewer
         // was still reading. See [`Self::on_picture_surface`].
-        if Self::on_picture_surface(
+        let on_picture = Self::on_picture_surface(
             self.tile_bar.is_open(),
             self.download_panel.is_open(),
             focused,
             self.strip_has_focus(ctx),
-        ) {
+        );
+        // While the picture is magnified and the bars are away, the band along
+        // its top and bottom edge is the viewport's own bar being asked for,
+        // not the menus: the two are the same part of the screen, and one press
+        // cannot be both. With the bars on screen their band is their own.
+        let band_is_a_door = !self.any_zoomed() || self.chrome.visible;
+        Self::bars_requested(
+            ctx,
+            self.chrome.bars,
+            focused,
+            on_picture,
+            self.back_is_a_door(),
+            band_is_a_door,
+        )
+    }
+
+    /// The one rule that says whether this frame's input asks the bars to come
+    /// back. Shared by the wall and every secondary window: they differ only in
+    /// whose event queue, bar rectangles and focus this is, and in whether the
+    /// picture's own strip owns the input. Everything else - a press in a band,
+    /// Back, a function key, and never an ordinary wall key - is answered here
+    /// once, so a window cannot drift into "any click wakes the bars" while the
+    /// wall stays precise.
+    ///
+    /// `bars` are the rectangles the bars were last drawn in, held to this
+    /// frame's screen inside [`Self::bands`]; `focused` is this surface's focus;
+    /// `on_picture` says the remote is inside the picture's own strip or save
+    /// panel; `back_is_a_door` and `band_is_a_door` are already answered by the
+    /// caller from its own state. See [`Self::viewer_active`].
+    pub(super) fn bars_requested(
+        ctx: &egui::Context,
+        bars: Option<(Rect, Rect)>,
+        focused: Option<Id>,
+        on_picture: bool,
+        back_is_a_door: bool,
+        band_is_a_door: bool,
+    ) -> bool {
+        if on_picture {
             return false;
         }
         // The remote's focus is in a bar, in the settings panel or in a window:
         // the viewer is in the menus, and everything they do belongs to them -
         // except a press on the wall, which takes the focus back and must not
         // move the wall under the click that did it. See [`Self::menus_input`].
-        //
         // The bands are held to this frame's screen: a rectangle from another
         // window size is a band in the middle of this one, and a press there is
         // a press on a tile. See [`Self::bands`].
-        let bands = Self::bands(self.chrome.bars, ctx.screen_rect());
+        let bands = Self::bands(bars, ctx.screen_rect());
         if focused.is_some() {
-            return ctx.input(|input| Self::menus_input(input, bands));
+            return ctx.input(|input| Self::menus_input_on(input, bands, back_is_a_door));
         }
         ctx.input(|input| {
-            // While the picture is magnified and the bars are away, the band
-            // along its top and bottom edge is the viewport's own bar being
-            // asked for, not the menus: the two are the same part of the screen,
-            // and one press cannot be both. With the bars on screen their band is
-            // their own as it always was.
-            let band_is_a_door = !self.any_zoomed() || self.chrome.visible;
             input.events.iter().any(|event| {
-                Self::wall_event(bands, self.back_is_a_door(), band_is_a_door, event)
+                Self::wall_event(bands, back_is_a_door, band_is_a_door, event)
             })
         })
     }
@@ -285,6 +315,11 @@ impl XgViewApp {
         // now, `active_view` the one the viewer is on; they meet only on the
         // one that should show it.
         self.window_view == self.active_view
+            // And the clock must have been armed by a press on this surface.
+            // `active_view` is one frame behind while the wall is drawn, so
+            // on its own it let a press in a window light a ring on the wall
+            // for the frame before the window took the front.
+            && self.ring_seen_on == self.window_view
             && Self::ring_visible(self.ring_seen, self.modal_is_up(), Instant::now())
     }
 
@@ -628,6 +663,32 @@ mod clean_view_mode_tests {
         // Neither mode checked: nothing can hide, even on the desktop.
         assert!(!XgViewApp::mode_may_hide(true, false, false));
         assert!(!XgViewApp::mode_may_hide(false, false, false));
+    }
+
+    /// The ring is one clock for the viewer, but the arm belongs to the
+    /// surface the press landed on. The wall paints before the windows and so
+    /// reads the previous frame's `active_view`; without the owner on the clock
+    /// a press in a window lit a ring on the wall for that one frame.
+    #[test]
+    fn a_ring_is_armed_on_the_surface_that_took_the_press() {
+        let source = include_str!("chrome.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let shown = source.find("pub(super) fn ring_shown").unwrap();
+        let body = &source[shown..(shown + 1600).min(source.len())];
+        assert!(
+            body.contains("self.ring_seen_on == self.window_view"),
+            "the clock's owner must be the surface being painted"
+        );
+        let input = include_str!("input.rs");
+        assert!(
+            input.contains("self.ring_seen_on = surface.kind.window_id();"),
+            "a key arms the ring on the surface that answered it"
+        );
+        let wall = include_str!("wall.rs");
+        assert!(
+            wall.contains("self.ring_seen_on = self.window_view;"),
+            "a tile click arms it on the wall that was painted"
+        );
     }
 
     #[test]

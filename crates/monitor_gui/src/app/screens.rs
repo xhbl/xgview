@@ -162,6 +162,12 @@ pub(super) struct WallWindow {
     /// on the next frame rather than waiting for the idle clock, which the
     /// very click that asked for full screen has just reset.
     bars_hidden_now: bool,
+    /// Where the two bars were last drawn, in this viewport's own points. Kept
+    /// across the frames they are hidden so a press in the band they occupied
+    /// asks them back - the same pointer door the wall keeps in `chrome.bars`.
+    /// Without it a window can only come back by a key or a blind click, and
+    /// the click that reaches for the bar lands on the tile underneath instead.
+    bars: Option<(egui::Rect, egui::Rect)>,
     /// Where the window is made, while it is being carried to the display it
     /// belongs on. `None` once it has arrived, and for a window that is made
     /// where it belongs.
@@ -189,35 +195,6 @@ pub(super) struct WallWindow {
     placed_at: Instant,
     /// When the rectangle first disagreed with the wall's belief, if it does.
     drift_since: Option<Instant>,
-}
-
-/// Whether what the viewer just did in this window asks its bar to stay up.
-///
-/// The wall asks the same question of its own bars with `viewer_active`, which
-/// reads the frame's *events*, not the input's accumulated state. The window
-/// used to read `keys_down` and `pointer.is_moving()`, and both are the wrong
-/// thing here:
-///
-/// * a held key stays in `keys_down` on every frame of the press, so the frame
-///   after an F11 toggle - the one that just asked the bar to go - saw a key
-///   down, put the idle clock back to now, and brought the bar straight back
-///   for another idle wait;
-/// * entering full screen resizes and moves the window under a cursor that
-///   never moved, and egui reports that as pointer motion. `is_moving()` was
-///   true for the whole gesture, with the same result.
-///
-/// Reading this frame's events instead matches the wall. Only a fresh key
-/// press or a click asks for the bar; a key still held, auto-repeat, and a
-/// pointer that moved only because the window moved do not.
-fn window_input_wakes_bars(input: &egui::InputState) -> bool {
-    input.events.iter().any(|event| {
-        matches!(
-            event,
-            egui::Event::Key { pressed: true, repeat: false, .. }
-                | egui::Event::PointerButton { pressed: true, .. }
-                | egui::Event::Touch { .. }
-        )
-    })
 }
 
 /// Whether a frame has a key this window answers at all - the gate before
@@ -464,6 +441,7 @@ impl WallWindow {
             fullscreen_sent: false,
             settle_frames: 0,
             bars_hidden_now: false,
+            bars: None,
             born: None,
             hidden: false,
             pending: Vec::new(),
@@ -1199,7 +1177,37 @@ impl XgViewApp {
                 if child.input(|input| input.viewport().focused.unwrap_or(false)) {
                     self.active_view = Some(window.id);
                 }
-                if child.input(window_input_wakes_bars) {
+                // The same door the wall uses. A press in the band the bars
+                // last occupied, Back, a function key, and a key spent in the
+                // menus ask for them; an ordinary key on the picture does not.
+                // Reading this before `window_keys` matters: it consumes the
+                // function keys it acts on. `window.bars` is last frame's
+                // rectangle, which is exactly the band the viewer is reaching
+                // for. See `XgViewApp::bars_requested`.
+                let focused = child.memory(|memory| memory.focused());
+                let on_picture = XgViewApp::on_picture_surface(
+                    self.tile_bar.is_open(),
+                    self.download_panel.is_open(),
+                    focused,
+                    self.strip_has_focus(child),
+                );
+                // The window is out of `self.windows` for the length of its
+                // viewport, so `any_zoomed()` cannot see the zoom it owns: its
+                // answer here would be "nothing magnified" and an Esc that
+                // closed the strip would wake the bars as a Back. Its own
+                // claim is the surface's answer, the one the wall reads from
+                // the scheduler while it paints. Kept for the key gate too.
+                let bars_up = self.window_bars_are_up(&window);
+                let zoomed = window.zoom.is_some();
+                let band_is_a_door = !zoomed || bars_up;
+                if XgViewApp::bars_requested(
+                    child,
+                    window.bars,
+                    focused,
+                    on_picture,
+                    self.back_is_a_door_on(zoomed),
+                    band_is_a_door,
+                ) {
                     window.idle_since = Instant::now();
                 }
                 // Where the platform says the window is. Full screen answers
@@ -1289,8 +1297,9 @@ impl XgViewApp {
                 // always there in a window, fading only where Clean View is
                 // allowed to hide it (a full-screen window by default).
                 let bars = self.window_bars_visible(&mut window);
+                let bands_hidden = !bars;
                 if bars {
-                    egui::TopBottomPanel::top(egui::Id::new((
+                    let toolbar = egui::TopBottomPanel::top(egui::Id::new((
                         "xgview-window-toolbar",
                         window.id,
                     )))
@@ -1299,13 +1308,11 @@ impl XgViewApp {
                         self.window_toolbar(ui, &mut window);
                         self.return_view(&mut window, borrowed);
                     });
-                }
-                if bars {
                     // The same status row the wall draws, painted from the
                     // page this window is showing. Only the paint: the author
                     // link is a control of the wall alone, so it is neither
                     // registered with this window's ring nor given a click.
-                    egui::TopBottomPanel::bottom(egui::Id::new((
+                    let status = egui::TopBottomPanel::bottom(egui::Id::new((
                         "xgview-window-status",
                         window.id,
                     )))
@@ -1314,6 +1321,10 @@ impl XgViewApp {
                         self.paint_status_bar(ui);
                         self.return_view(&mut window, borrowed);
                     });
+                    // Kept past the frames the bars are gone: the band they
+                    // occupied is the pointer's way of asking them back, the
+                    // same door the wall keeps in `chrome.bars`.
+                    window.bars = Some((toolbar.response.rect, status.response.rect));
                 }
                 egui::CentralPanel::default()
                     .frame(egui::Frame::default().fill(theme::BACKGROUND))
@@ -1403,6 +1414,17 @@ impl XgViewApp {
                         self.focus_at_end = at_end;
                         self.return_view(&mut window, borrowed);
                     });
+                // The pointer's door back to the bars, the same one the wall
+                // puts up: the band they last occupied stays the pointer's
+                // alone while they are gone, so a press there asks for them
+                // instead of landing on the tile underneath. Beyond the
+                // borrow, so the window's own bars and zoom are what is read.
+                XgViewApp::paint_bar_bands(
+                    child,
+                    window.bars,
+                    bands_hidden,
+                    window.zoom.is_some(),
+                );
             });
             if closed {
                 self.relinquish_window_zoom(window.id);
@@ -1723,6 +1745,27 @@ impl XgViewApp {
     /// fades once it is full screen and Clean View is allowed to hide it. An
     /// open picker keeps its own trigger on screen.
     fn window_bars_visible(&mut self, window: &mut WallWindow) -> bool {
+        let up = self.window_bars_are_up(window);
+        if window.bars_hidden_now {
+            // The press that asked for full screen is itself input, so the idle
+            // clock starts fresh here. Spend the flag by pushing that clock
+            // past its limit: the bar goes on this frame, not after the delay,
+            // and comes back only when the viewer does something new.
+            window.bars_hidden_now = false;
+            window.idle_since = Instant::now()
+                .checked_sub(self.chrome_idle())
+                .unwrap_or_else(Instant::now);
+        }
+        up
+    }
+
+    /// The visibility answer without spending `bars_hidden_now`. The input
+    /// gate needs to know whether the bars are up *as this frame began* before
+    /// the panels are laid out; consuming the flag there would hide the bars a
+    /// second time when they are actually drawn. Separating the question from
+    /// the taking keeps the two frames in step, the way the wall's
+    /// `chrome.visible` is read where it changes.
+    pub(super) fn window_bars_are_up(&self, window: &WallWindow) -> bool {
         if self.layout_picker.is_open_on(SurfaceKind::Window(window.id)) {
             return true;
         }
@@ -1735,15 +1778,15 @@ impl XgViewApp {
             return true;
         }
         if window.bars_hidden_now {
-            // The press that asked for full screen is itself input, so the idle
-            // clock starts fresh here. Spend the flag by pushing that clock
-            // past its limit: the bar goes on this frame, not after the delay,
-            // and comes back only when the viewer does something new.
-            window.bars_hidden_now = false;
-            window.idle_since = Instant::now()
-                .checked_sub(self.chrome_idle())
-                .unwrap_or_else(Instant::now);
-            return false;
+            // The wall draws its bars once before taking them away when it
+            // enters full screen: the band they leave behind is where a
+            // pointer asks for them back, and without a measurement there is
+            // no band at all. A window restored full screen, or one that just
+            // took F11, used to spend the flag here without ever laying the
+            // bars out - `window.bars` stayed `None` for the whole session and
+            // a press along the top or bottom edge landed on the tile. Draw
+            // them this frame, then hide them on the next one.
+            return window.bars.is_none();
         }
         window.idle_since.elapsed() < self.chrome_idle()
     }
@@ -1751,7 +1794,7 @@ impl XgViewApp {
     /// Whether entering full screen should take the window's bar away at once.
     /// The wall asks the same question of its own bars; a configured idle of
     /// zero means they never hide.
-    fn window_hides_on_fullscreen(&self) -> bool {
+    pub(super) fn window_hides_on_fullscreen(&self) -> bool {
         self.config.clean_view_fullscreen
             && self.config.chrome_idle_secs.is_finite()
             && self.config.chrome_idle_secs > 0.0
@@ -1766,7 +1809,12 @@ impl XgViewApp {
     fn toggle_window_fullscreen(&mut self, ctx: &egui::Context, window: &mut WallWindow) {
         window.fullscreen = !window.fullscreen;
         window.fullscreen_sent = true;
-        window.bars_hidden_now = self.window_hides_on_fullscreen();
+        // Only entering full screen is a request for the picture alone.
+        // Leaving it is an explicit call for the controls - the wall's
+        // `set_fullscreen` brings its bars straight back on that press - so
+        // setting this on the way out kept the window's bars away until a
+        // fresh input, where the wall answered at once.
+        window.bars_hidden_now = window.fullscreen && self.window_hides_on_fullscreen();
         ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(window.fullscreen));
         // Full screen is a state of this window, kept in its sidecar row:
         // leaving it on should come back full screen next time.
@@ -1788,50 +1836,67 @@ mod window_bar_tests {
         }
     }
 
+    /// The window used to wake its bars on *any* key press or click, while the
+    /// wall asked precisely - a band press, Back, a function key. Both now go
+    /// through `bars_requested`, and both put up the same pointer door.
+    /// Locked on source so a second, local rule cannot creep back in.
     #[test]
-    fn a_key_held_down_does_not_wake_the_bar() {
-        // A fresh press wakes it, as it does on the wall.
-        let mut input = egui::InputState::default();
-        input.events.push(key_event(egui::Key::F11, true, false));
-        assert!(window_input_wakes_bars(&input));
-
-        // The frame after a toggle, with F11 still physically held: egui leaves
-        // the key in `keys_down` but sends no fresh press. This is the frame
-        // that used to bring the bar back and start a second idle wait.
-        let mut input = egui::InputState::default();
-        input.keys_down.insert(egui::Key::F11);
+    fn a_window_asks_for_its_bars_the_way_the_wall_does() {
+        let source = include_str!("screens.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         assert!(
-            !window_input_wakes_bars(&input),
-            "a key held across frames must not restart the idle clock"
+            !source.contains("window_input_wakes_bars"),
+            "no local 'any click wakes it' rule may come back"
         );
-
-        // Auto-repeat is not a new decision either.
-        let mut input = egui::InputState::default();
-        input.events.push(key_event(egui::Key::F11, true, true));
-        assert!(!window_input_wakes_bars(&input));
-    }
-
-    #[test]
-    fn pointer_motion_from_a_resize_does_not_wake_the_bar() {
-        // egui reports a window that moved or resized under a still cursor as
-        // pointer motion. Entering full screen does both, so this frame used to
-        // restart the idle clock and bring the bar back.
-        let mut input = egui::InputState::default();
-        input.events.push(egui::Event::PointerMoved(egui::pos2(10.0, 10.0)));
-        assert!(!window_input_wakes_bars(&input));
-        let mut input = egui::InputState::default();
-        input.events.push(egui::Event::MouseMoved(egui::vec2(4.0, 0.0)));
-        assert!(!window_input_wakes_bars(&input));
-
-        // A click is the viewer asking for the bar, and does wake it.
-        let mut input = egui::InputState::default();
-        input.events.push(egui::Event::PointerButton {
-            pos: egui::pos2(10.0, 10.0),
-            button: egui::PointerButton::Primary,
-            pressed: true,
-            modifiers: egui::Modifiers::NONE,
-        });
-        assert!(window_input_wakes_bars(&input));
+        let requested = source
+            .find("XgViewApp::bars_requested(")
+            .expect("the window asks through the shared judge");
+        let before = &source[requested.saturating_sub(600)..requested];
+        assert!(before.contains("window.zoom.is_some()"), "the window's own claim, not a wall lookup");
+        let call = &source[requested..(requested + 400).min(source.len())];
+        assert!(call.contains("window.bars"), "with its own band, not a bare click");
+        assert!(call.contains("back_is_a_door_on(zoomed)"), "Back is judged on this surface");
+        assert!(!call.contains("self.back_is_a_door()"), "no wall-shaped Back question");
+        assert!(call.contains("band_is_a_door"), "a press in the band is the door");
+        // The invisible strip the pointer presses is shared, not drawn again.
+        let bands = source
+            .find("XgViewApp::paint_bar_bands(")
+            .expect("the window puts up the same pointer door as the wall");
+        assert!(requested < bands, "the judge runs before the frame is drawn");
+        let input = include_str!("input.rs");
+        let hand_off = input.find("fn hand_off_on").expect("the shared hand-off");
+        let branch = &input[hand_off..(hand_off + 1200).min(input.len())];
+        // The navigation layer is the gate: its scope is empty whenever its
+        // bar was not drawn, so no idle snapshot is needed - and an idle
+        // snapshot taken before the keys would block a bar the viewer just
+        // asked back. Only the pending F11 needs a say here.
+        assert!(
+            branch.contains("self.fullscreen_toggle_window == Some(id)"),
+            "only an F11 in this very press withholds the hand-off"
+        );
+        assert!(
+            branch.contains("self.nav.first_in_scope(Self::bar_scope(bar))"),
+            "every other frame asks the navigation layer"
+        );
+        assert!(
+            !branch.contains("self.windows.iter()"),
+            "the window is out of the list while its keys are answered"
+        );
+        // A window restored full screen has never drawn its bars, so a band
+        // pressed along the edge would have no rectangle to hit. The wall
+        // measures once before hiding; the window must do the same.
+        let up = source.find("pub(super) fn window_bars_are_up").unwrap();
+        let up = &source[up..(up + 1600).min(source.len())];
+        assert!(
+            up.contains("return window.bars.is_none();"),
+            "the first hidden frame still draws the bars once to measure them"
+        );
+        let toggle = source.find("fn toggle_window_fullscreen").unwrap();
+        let toggle = &source[toggle..(toggle + 800).min(source.len())];
+        assert!(
+            toggle.contains("window.fullscreen && self.window_hides_on_fullscreen()"),
+            "leaving full screen brings the bars back as it does on the wall"
+        );
     }
 
     #[test]
@@ -1889,7 +1954,7 @@ mod window_bar_tests {
         );
         let input = include_str!("input.rs");
         let grid = input.find("fn keys_of_the_grid(").unwrap();
-        let grid = &input[grid..grid + 900];
+        let grid = &input[grid..(grid + 1400).min(input.len())];
         assert!(
             grid.contains("if keys.enter") && grid.contains("self.magnify_command()"),
             "Confirm on the grid belongs to the shared pipeline"

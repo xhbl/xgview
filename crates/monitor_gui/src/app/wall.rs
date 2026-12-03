@@ -1533,6 +1533,10 @@ impl XgViewApp {
                 // anything, and a movement places nothing. So this is where a
                 // pointer arms it. See `ring_keys`.
                 self.ring_seen = Some(Instant::now());
+                // The press landed on this surface's copy of the wall, which
+                // is the one that may draw the ring. `window_view` is the
+                // borrower while a secondary window paints.
+                self.ring_seen_on = self.window_view;
                 self.ring_aimed = true;
             }
             if let Some(index) = actions.zoom {
