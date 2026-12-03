@@ -2003,7 +2003,20 @@ impl XgViewApp {
 
     pub(super) fn tile_bar_entries(&self) -> (Vec<(tilebar::Control, TileBarAction)>, Vec<usize>) {
         if self.talking {
-            return (vec![(tilebar::Control::Hangup, TileBarAction::Hangup)], Vec::new());
+            // A call still lets the viewer turn the camera's sound down: the
+            // microphone is what the call is about, and the speaker beside it
+            // is the other half of a conversation. It stands to the left of the
+            // handset, which stays the last and the way out. Both controls are
+            // live - the sound switch is the one a half-duplex machine mutes
+            // for the length of the call, but the viewer can still set it.
+            let sound = if self.sound_on { Icon::Sound } else { Icon::Mute };
+            return (
+                vec![
+                    (tilebar::Control::Icon(sound), TileBarAction::Sound),
+                    (tilebar::Control::Hangup, TileBarAction::Hangup),
+                ],
+                Vec::new(),
+            );
         }
         // The box owes this picture an answer. Until it lands the strip is one
         // waiting mark and nothing else: a live row would still offer the
@@ -2383,14 +2396,14 @@ impl XgViewApp {
 
     /// Keeps the ring on the control the press turned into.
     ///
-    /// Starting a call replaces the whole row with the handset, and ending one
-    /// puts the microphone back at an index the call's single control never had.
+    /// Starting a call replaces the row with the speaker and handset, and
+    /// ending one puts the microphone back at an index the call's row never had.
     /// What the focus holds is `control(index)`, and after the change that index
     /// no longer names the thing the viewer pressed: the widget is gone, egui
     /// drops the focus with it, and the handset stood there unlit - a viewer who
-    /// had just started a call from the microphone had to walk to the one
-    /// control left. The ring goes where the press went, because the microphone
-    /// and the handset are the two ends of the same key.
+    /// had just started a call from the microphone had to walk to where the
+    /// handset now stands. The ring goes where the press went, because the
+    /// microphone and the handset are the two ends of the same key.
     ///
     /// Only a ring that was on the row is moved. A finger that never took the
     /// keyboard leaves the focus where the pointer rules put it, and the drawn
@@ -2659,6 +2672,28 @@ fn paint_band(painter: &egui::Painter, bar: Rect) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A call's strip is the sound switch then the handset, with the handset
+    /// last so the way out stays at the end of the row and the ringing scope
+    /// has two stops to turn between. One source for both, so a pointer and a
+    /// remote cannot disagree about what the call offers.
+    #[test]
+    fn a_call_offers_the_speaker_to_the_left_of_the_handset() {
+        let source = include_str!("wall.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let entries = source.find("fn tile_bar_entries(").unwrap();
+        let call = &source[entries..entries + 1200];
+        let sound = call.find("TileBarAction::Sound").unwrap();
+        let hangup = call.find("TileBarAction::Hangup").unwrap();
+        assert!(sound < hangup, "the speaker stands before the handset");
+        assert!(
+            call.contains("Icon::Sound") && call.contains("Icon::Mute"),
+            "the switch shows the sound state as the live bar does"
+        );
+        // The switch reuses the live action rather than a call-only one, so a
+        // key, a click and a media press all take the same entrance.
+        assert!(call.contains("TileBarAction::Sound"));
+    }
 
     #[test]
     fn a_second_right_click_moves_the_same_menu() {

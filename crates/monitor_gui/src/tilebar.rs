@@ -262,10 +262,9 @@ pub enum Control {
     /// it did not. It is a label rather than a shape because no shape can say
     /// how much of a clip has arrived.
     Progress(Progress),
-    /// The one control a call has: a red button carrying the handset that ends
-    /// the talk-back. It takes over the whole bar while the viewer is talking,
-    /// so that hanging up is one press and nothing else can be pressed by
-    /// mistake.
+    /// The red button carrying the handset that ends the talk-back. A call
+    /// reduces the bar to this and the speaker beside it, so that hanging up
+    /// is one press and neither control can be mistaken for something else.
     Hangup,
     /// A place in the row that carries no action, drawn as a grey speaker.
     ///
@@ -324,8 +323,8 @@ pub fn progress_text(progress: Progress) -> String {
 /// Thirteen: a recording's whole row - the quarter turn on a portrait wall, the
 /// two steps, play, the two event jumps, the timeline's width, the sound switch,
 /// the save and the way back to the camera - with a place for each. The live bar
-/// is shorter, and a call takes all of them away and leaves the handset in the
-/// first place.
+/// is shorter, and a call leaves just the speaker and the handset in the first
+/// two places.
 ///
 /// A focus on any of these ids is a focus the bar owns, whether or not that
 /// control is on screen this frame - the microphone a call has just turned into

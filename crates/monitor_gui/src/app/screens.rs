@@ -1979,10 +1979,10 @@ mod window_bar_tests {
         );
         let app = include_str!("mod.rs");
         let scopes = app.find("fn wall_scopes(").unwrap();
-        let scopes = &app[scopes..scopes + 700];
+        let scopes = &app[scopes..(scopes + 1100).min(app.len())];
         assert!(
-            scopes.contains("(\"tile-bar-row\", ScopeDef::new(Axis::Row))"),
-            "the shared scopes include the bar's row"
+            scopes.contains("(\"tile-bar-row\", ScopeDef::new(Axis::Row).wrap())"),
+            "the shared scopes include the bar's turning row"
         );
     }
 }

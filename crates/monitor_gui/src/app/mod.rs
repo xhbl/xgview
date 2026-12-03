@@ -1129,7 +1129,10 @@ pub(super) fn wall_scopes() -> Vec<(&'static str, ScopeDef)> {
         // drawn. A turned strip runs down the screen but is still walked
         // left-to-right, with nothing beyond either end and Back as the way
         // out. A window can magnify too, so the scope belongs to both walls.
-        ("tile-bar-row", ScopeDef::new(Axis::Row)),
+        // Nothing lies past either end of this row, so its arrows turn: the
+        // one past the right control is the leftmost again, whichever state
+        // drew the bar - live, call or recording, upright or turned.
+        ("tile-bar-row", ScopeDef::new(Axis::Row).wrap()),
     ]
 }
 
@@ -7114,7 +7117,7 @@ mod tests {
     fn the_strip_waits_for_the_recording_with_nothing_to_press() {
         let wall = include_str!("wall.rs");
         let at = wall.find("fn tile_bar_entries(").unwrap();
-        let body = &wall[at..(at + 1200).min(wall.len())];
+        let body = &wall[at..(at + 2000).min(wall.len())];
         assert!(
             body.contains("if self.playback_is_asking()")
                 && body.contains("tilebar::Control::Waiting"),
@@ -7354,7 +7357,10 @@ mod tests {
             !source.contains("\"tile-bar-column\""),
             "a turned strip has no scope of its own"
         );
-        assert!(source.contains("(\"tile-bar-row\", ScopeDef::new(Axis::Row))"));
+        assert!(
+            source.contains("(\"tile-bar-row\", ScopeDef::new(Axis::Row).wrap())"),
+            "the shared strip is the one turning row"
+        );
     }
 
     /// A finger on the strip must not take the keyboard with it.

@@ -92,22 +92,37 @@ pub enum Exit {
     ScopeAt(&'static str),
 }
 
-/// A scope: its axis, the four ways out of it, and whether its members are
-/// drawn inside a scroll area.
+/// A scope: its axis, the four ways out of it, whether its members are drawn
+/// inside a scroll area, and whether a walk along its axis turns at the end.
 #[derive(Debug, Clone, Copy)]
 pub struct ScopeDef {
     axis: Axis,
     exits: [Option<Exit>; 4],
     scrolling: bool,
+    wrap: bool,
 }
 
 impl ScopeDef {
     pub fn new(axis: Axis) -> Self {
-        Self { axis, exits: [None; 4], scrolling: false }
+        Self { axis, exits: [None; 4], scrolling: false, wrap: false }
     }
 
     pub fn exit(mut self, dir: Dir, exit: Exit) -> Self {
         self.exits[dir.index()] = Some(exit);
+        self
+    }
+
+    /// Turns the walk at the ends of the axis instead of stopping there.
+    ///
+    /// A row of controls that is the whole world - there is nothing beyond
+    /// either end - is a ring rather than a line: a remote that walks off the
+    /// right wants the leftmost control back, and the other way round. Only
+    /// the axis arrows turn; the cross-axis arrows still leave the scope by
+    /// their exits. The caller opts in - a scope whose arrow already has an
+    /// exit along the axis should not be wrapped, since the turn takes over
+    /// that direction. No current scope asks for both.
+    pub fn wrap(mut self) -> Self {
+        self.wrap = true;
         self
     }
 
@@ -453,10 +468,17 @@ impl Nav {
         };
         let mut target = None;
         if let Some(delta) = delta {
-            let next = slot.pos as isize + delta;
-            if next >= 0 && (next as usize) < members.len() {
-                target = Some(members[next as usize]);
-            }
+            let len = members.len();
+            // A turning scope has no end along its axis: the one past the last
+            // is the first, and the one before the first is the last. Only the
+            // axis arrows get here, so the cross-axis exits below are untouched.
+            let next = if def.wrap && len > 0 {
+                Some((slot.pos as isize + delta).rem_euclid(len as isize) as usize)
+            } else {
+                let next = slot.pos as isize + delta;
+                (next >= 0 && (next as usize) < len).then_some(next as usize)
+            };
+            target = next.map(|next| members[next]);
         }
         let target = match target {
             Some(target) => Some(target),
@@ -686,6 +708,45 @@ mod tests {
         nav.set_entry("tabs", second);
         assert_eq!(nav.first_in_scope("tabs"), Some(second));
         assert_eq!(nav.first_in_scope("body"), None, "a scope that drew nothing");
+    }
+
+    #[test]
+    fn a_turning_row_wraps_at_both_ends() {
+        let (a, b, c) = (Id::new("a"), Id::new("b"), Id::new("c"));
+        let ctx = Context::default();
+        // A bar with nothing beyond either edge: its own arrows turn rather
+        // than spend the press at the end. The cross-axis exit is kept.
+        let mut nav = Nav::new(&[(
+            "bar",
+            ScopeDef::new(Axis::Row).wrap().exit(Dir::Down, Exit::Scope("body")),
+        )]);
+        nav.begin();
+        nav.open("bar");
+        for id in [a, b, c] {
+            nav.item_id(id);
+        }
+        nav.close();
+        nav.open("body");
+        nav.item_id(Id::new("below"));
+        nav.close();
+        nav.finish(&ctx);
+
+        assert_eq!(nav.step(a, Dir::Right), Some(b));
+        assert_eq!(nav.step(c, Dir::Right), Some(a), "past the right is the left again");
+        assert_eq!(nav.step(a, Dir::Left), Some(c), "before the left is the right again");
+        assert_eq!(nav.step(c, Dir::Left), Some(b));
+        // Turning along the row leaves its cross-axis exit alone: Down still
+        // leaves for the scope below, as it did before the row could turn.
+        assert_eq!(nav.step(a, Dir::Down), Some(Id::new("below")));
+        // A single control is a ring of one: it stays where it is.
+        let mut one = Nav::new(&[("bar", ScopeDef::new(Axis::Row).wrap())]);
+        one.begin();
+        one.open("bar");
+        one.item_id(a);
+        one.close();
+        one.finish(&ctx);
+        assert_eq!(one.step(a, Dir::Right), Some(a));
+        assert_eq!(one.step(a, Dir::Left), Some(a));
     }
 
     #[test]
