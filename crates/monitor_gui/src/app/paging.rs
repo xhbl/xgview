@@ -22,11 +22,16 @@ impl XgViewApp {
         let scope = self.config.workspace_scope;
         // A press that would unify every page is not a no-op when the page on
         // screen already has that grid: the other pages may not, and the press
-        // is the viewer saying they want no difference between pages.
+        // is the viewer saying they want no difference between pages. Grids
+        // kept from before the per-page mode was turned off are not a
+        // difference - nothing is reading them, so pressing the grid already
+        // on screen has nothing to do.
         let unifies = !self.config.workspace || scope == LayoutScope::AllPages;
         let already = self.scheduler.layout() == layout
             && !self.any_zoomed()
-            && (!unifies || self.scheduler.layouts().is_empty());
+            && (!unifies
+                || !self.scheduler.page_layouts_enabled()
+                || self.scheduler.layouts().is_empty());
         if already {
             return;
         }
@@ -607,6 +612,27 @@ mod tests {
     fn a_television_has_no_window_to_resize() {
         assert!(!owes_windowed_size(false, true, true));
         assert!(!owes_windowed_size(false, false, true));
+    }
+
+    /// Grids kept from a workspace that is now off are not pages that differ:
+    /// nothing reads them, so pressing the grid already on screen must stay a
+    /// no-op. Without that the wall left playback and restarted the slide for
+    /// a press that changed no picture at all.
+    #[test]
+    fn a_parked_page_grid_is_not_a_difference_to_unify() {
+        let source = include_str!("paging.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let at = source.find("pub(super) fn set_layout").unwrap();
+        let end = source[at..].find("if already {").unwrap() + at;
+        let condition = &source[at..end];
+        assert!(
+            condition.contains("!self.scheduler.page_layouts_enabled()"),
+            "parked grids must count as no difference"
+        );
+        assert!(
+            condition.contains("self.scheduler.layouts().is_empty()"),
+            "grids still in force must still be unified"
+        );
     }
 
     /// A step at the end of the channel list goes nowhere, and a step that is

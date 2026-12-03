@@ -1417,6 +1417,14 @@ impl AppConfig {
         if self.version == 0 {
             self.version = CONFIG_VERSION;
         }
+        // A phone has no second window and no switch to ask for one, but a
+        // configuration brought over from a desktop can still carry the flag.
+        // Park it before any page is clamped so the phone keeps reading the
+        // group's grid, exactly as it did before the workspace existed.
+        #[cfg(target_os = "android")]
+        {
+            self.workspace = false;
+        }
         // The shell's idle time has a slider and a document behind it, and a
         // document is only text: a value that cannot be a duration - infinite,
         // or far beyond the slider - would stop the interface from ever being
@@ -2648,7 +2656,12 @@ mod tests {
         assert_eq!(legacy.workspace_scope, LayoutScope::ThisPage);
 
         let turned_on = AppConfig::from_json(r#"{"version":1,"cameras":[],"workspace":true,"workspace_scope":"all-pages"}"#).unwrap();
+        #[cfg(not(target_os = "android"))]
         assert!(turned_on.workspace);
+        // A phone reads the same document but has nowhere to put a second
+        // window, so the switch is parked there before anything can look at it.
+        #[cfg(target_os = "android")]
+        assert!(!turned_on.workspace);
         assert_eq!(turned_on.workspace_scope, LayoutScope::AllPages);
 
         // The scope is only meaningful with the switch, and defaults when the
@@ -2699,6 +2712,9 @@ mod tests {
     /// A page kept by the per-page grids survives a load: the count it is
     /// clamped against is walked through those grids, not divided by the base
     /// one - which would pull a wall left on the last page back to the first.
+    /// Only a desk can hold these pages: a phone has no second window to put
+    /// them in, and normalising its document turns the mode off.
+    #[cfg(not(target_os = "android"))]
     #[test]
     fn a_page_kept_by_the_per_page_grids_is_clamped_against_them() {
         let mut config = AppConfig { workspace: true, ..Default::default() };
