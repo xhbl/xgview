@@ -157,6 +157,8 @@ pub(super) struct WallWindow {
     fullscreen_sent: bool,
     /// Frames the window has been visible since a move across scalings. Full
     /// screen waits for this so the platform knows which display it is on.
+    /// A window made on its display starts at [`FULLSCREEN_SETTLE_FRAMES`],
+    /// having no display to be introduced to.
     settle_frames: u32,
     /// Entering full screen is a request for the picture alone: hide the bar
     /// on the next frame rather than waiting for the idle clock, which the
@@ -328,6 +330,12 @@ impl WallWindow {
         self.born = None;
         self.hidden = false;
         self.pending_move = None;
+        // The frames a carried window waits are for the platform to accept
+        // the display it was moved to. This one was made there, so a full
+        // screen request can go out on its first visible frame - otherwise a
+        // restored full screen window shows as a windowed one for as long as
+        // the start takes to settle.
+        self.settle_frames = FULLSCREEN_SETTLE_FRAMES;
     }
 
     /// Puts a window that does not exist yet where it belongs, and says how it
@@ -487,6 +495,12 @@ struct PendingMove {
 /// differently in the first place. The count is only there so that a window is
 /// never left unsized and unseen by a platform that keeps quiet.
 const SCALE_WAIT_FRAMES: u32 = 120;
+
+/// How long a window carried across scalings waits, after it is shown, before
+/// it is told to go full screen. The platform needs the frames to place the
+/// window on its new display first; a window made on that display starts at
+/// the count already reached, so it can go full screen on its first frame.
+const FULLSCREEN_SETTLE_FRAMES: u32 = 2;
 
 fn rect_of(rect: egui::Rect) -> WindowRect {
     WindowRect {
@@ -1183,7 +1197,7 @@ impl XgViewApp {
                     // screen: asked on the first visible frame, the full screen
                     // is still measured against the display it left and hangs
                     // off the edge of the one it came to.
-                    if window.settle_frames < 2 {
+                    if window.settle_frames < FULLSCREEN_SETTLE_FRAMES {
                         window.settle_frames += 1;
                     } else {
                         child.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
