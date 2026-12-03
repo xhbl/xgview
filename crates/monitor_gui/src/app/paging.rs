@@ -25,7 +25,7 @@ impl XgViewApp {
         // is the viewer saying they want no difference between pages.
         let unifies = !self.config.workspace || scope == LayoutScope::AllPages;
         let already = self.scheduler.layout() == layout
-            && !self.scheduler.is_zoomed()
+            && !self.any_zoomed()
             && (!unifies || self.scheduler.layouts().is_empty());
         if already {
             return;
@@ -34,7 +34,7 @@ impl XgViewApp {
         // The viewport is closing, and the recording it was showing goes with
         // it: there is nowhere else for it to be drawn.
         self.leave_playback();
-        self.scheduler.zoom_out();
+        self.zoom_out();
         self.scheduler.set_layout(layout, scope);
         self.slide = Slide::default();
         self.needs_sync = true;
@@ -89,7 +89,7 @@ impl XgViewApp {
         self.tile_bar.hide();
         let (layout, page, focus) = self.config.group().view(wanted.is_portrait());
         self.leave_playback();
-        self.scheduler.zoom_out();
+        self.zoom_out();
         // The page is clamped by the grid, and the cursor by the page, so the
         // three have to be loaded in that order - the other way round loses a
         // cursor that sat on a page the new grid no longer has.
@@ -205,24 +205,35 @@ impl XgViewApp {
         }
     }
 
-    /// Whether the page-turn buttons have a step to take.  Magnified, the
-    /// boundary is the channel list; on the grid it is the page count.
+    /// Whether a page button has a step to take, on the surface drawing it.
+    ///
+    /// The wall turns pages on the grid and steps the whole channel list when
+    /// magnified. A window stands on one page: its grid has no turn at all,
+    /// and its magnified picture steps only the cameras that page shows - the
+    /// same bound `step_zoom_on` uses, so the button cannot offer a step the
+    /// key would refuse.
+    pub(super) fn can_advance_on(&self, kind: SurfaceKind, forward: bool) -> bool {
+        let Some(zoom) = self.scheduler.zoom() else {
+            return kind == SurfaceKind::Wall && {
+                let info = self.scheduler.page_info();
+                if forward { info.has_next() } else { info.has_previous() }
+            };
+        };
+        if kind == SurfaceKind::Wall {
+            if forward { zoom + 1 < self.scheduler.channel_count() } else { zoom > 0 }
+        } else {
+            let info = self.scheduler.page_info();
+            if forward { zoom + 1 < info.end } else { zoom > info.start }
+        }
+    }
+
     pub(super) fn can_advance(&self, forward: bool) -> bool {
-        // Mute the window's page arrows. A window shows one page and stays on
-        // it, so there is no next or previous page to offer there.
+        // The wall's toolbar draws with the wall's own state; a window asks
+        // `can_advance_on` while its page is borrowed.
         if self.window_view.is_some() {
             return false;
         }
-        if let Some(zoom) = self.scheduler.zoom() {
-            if forward {
-                zoom + 1 < self.scheduler.channel_count()
-            } else {
-                zoom > 0
-            }
-        } else {
-            let info = self.scheduler.page_info();
-            if forward { info.has_next() } else { info.has_previous() }
-        }
+        self.can_advance_on(SurfaceKind::Wall, forward)
     }
 
     /// Steps the magnified viewport to the previous or next channel, with the
@@ -233,7 +244,16 @@ impl XgViewApp {
     /// [`Scheduler::zoom_step`] - and the ends are a stop. Without this a swipe
     /// turned the grid page behind the magnification: the picture did not
     /// change, and leaving the magnification landed on a different camera.
-    pub(super) fn step_zoom(&mut self, forward: bool) -> bool {
+    /// Steps the magnified channel, with the slide a page turn uses.
+    ///
+    /// The step itself is passed in so the wall can walk the whole channel list
+    /// while a secondary window stays inside the cameras its page shows. A
+    /// window that stepped past the end of its page would move the page itself
+    /// and take the picture away from the screen that was showing it.
+    fn step_zoom_with<F>(&mut self, forward: bool, step: F) -> bool
+    where
+        F: FnOnce(&mut Self, bool) -> bool,
+    {
         let Some(current) = self.scheduler.zoom() else {
             return false;
         };
@@ -242,7 +262,7 @@ impl XgViewApp {
         // Taken down here, the bar would be gone for good - upright it is
         // pinned, and a pinned bar has no press that brings it back until the
         // picture changes. See `tile_bar_pinned`.
-        if !self.scheduler.zoom_step(forward) {
+        if !step(self, forward) {
             self.slide.drag = 0.0;
             return false;
         }
@@ -275,15 +295,56 @@ impl XgViewApp {
         true
     }
 
+    pub(super) fn step_zoom(&mut self, forward: bool) -> bool {
+        self.step_zoom_with(forward, |app, forward| app.scheduler.zoom_step(forward))
+    }
+
+    /// The magnified step on one surface. The wall owns the channel list; a
+    /// window owns one page of it and stops at the cameras that page shows,
+    /// whichever key or gesture asked for the step.
+    pub(super) fn step_zoom_on(&mut self, surface: Surface, forward: bool) -> bool {
+        if surface.is_wall() {
+            return self.step_zoom(forward);
+        }
+        self.step_zoom_with(forward, |app, forward| {
+            let Some(current) = app.scheduler.zoom() else {
+                return false;
+            };
+            let info = app.scheduler.page_info();
+            let next = if forward {
+                if current + 1 >= info.end {
+                    return false;
+                }
+                current + 1
+            } else {
+                if current <= info.start {
+                    return false;
+                }
+                current - 1
+            };
+            app.scheduler.set_zoom(Some(next));
+            app.scheduler.set_focus(Some(next));
+            true
+        })
+    }
+
     pub(super) fn zoom_in(&mut self) {
-        // The magnified picture and the recording on it are the wall's own: a
-        // window shows a page, and asking it to magnify is asking the other
-        // screen to change what it is decoding. It says so instead.
+        // On Android a window has no surface of its own to draw a magnified
+        // picture into; magnifying there still belongs to the activity. On the
+        // desktop a window paints the same grid the wall does, so it can hold
+        // the one magnification just as well.
+        #[cfg(target_os = "android")]
         if self.window_view.is_some() {
             self.flash(monitor_i18n::tr("window-zoom-hint"), ToastKind::Info);
             return;
         }
+        let claimed = self.window_view;
         if self.scheduler.zoom_in() {
+            // The last viewer to magnify owns the picture. If another surface
+            // held it - and possibly a recording on it - that claim ends here:
+            // a recording left running under a magnified picture nobody sees is
+            // a decoder and a server request spent for nothing.
+            self.take_zoom_from(claimed);
             // The page is held for a while yet: see [`ZOOM_PARK_GRACE`].
             self.zoom_park_at = Some(Instant::now() + ZOOM_PARK_GRACE);
             // The viewport comes up whole: the window the last one was left at is
@@ -296,6 +357,27 @@ impl XgViewApp {
         self.settle_tile_bar();
     }
 
+    /// Hands the one magnification to `owner`, ending whoever held it before.
+    ///
+    /// Called after the scheduler has set the new zoom. A recording belongs to
+    /// the magnified picture, so a claim taken from another surface stops it;
+    /// the tile bar and the park timer start over on the new picture. The
+    /// windows keep their own claims, but a claim is only read while its owner
+    /// is being painted - see `borrow_view` - so clearing them here is what
+    /// makes the hand-off visible rather than two pictures at once.
+    pub(super) fn take_zoom_from(&mut self, owner: Option<u64>) {
+        if self.zoom_owner != owner {
+            self.leave_playback();
+        }
+        self.zoom_owner = owner;
+        for window in &mut self.windows {
+            if Some(window.id) != owner {
+                window.clear_zoom();
+            }
+        }
+        self.zoom_park_at = None;
+    }
+
     pub(super) fn zoom_out(&mut self) {
         // Leaving the viewport is leaving the recording: playback has no
         // picture of its own anywhere else, and a channel left running unseen
@@ -305,11 +387,19 @@ impl XgViewApp {
         // scheduler puts its parking back itself, so a magnification left by a
         // group switch or a page turn is covered too.
         self.zoom_park_at = None;
-        if self.scheduler.zoom_out() {
+        // The magnification may belong to a secondary window, whose zoom is
+        // kept in its own state while the scheduler holds the wall's claim.
+        // Handing the picture back with no owner clears both, stops the
+        // recording on it, and leaves the wall's own zoom alone. Asking the
+        // scheduler directly could not see a window's magnification at all.
+        let was_zoomed = self.any_zoomed();
+        self.take_zoom_from(None);
+        if was_zoomed {
             self.needs_sync = true;
             self.mark_dirty();
             self.apply_audio();
         }
+        self.scheduler.zoom_out();
         self.settle_tile_bar();
     }
 
@@ -320,7 +410,10 @@ impl XgViewApp {
     /// while it has pictures to draw, so the wait needs no clock of its own: a
     /// magnification that is up is a wall that is being drawn.
     pub(super) fn settle_zoom_park(&mut self) {
-        if !self.scheduler.is_zoomed() {
+        // Called on the wall's frame. A window's magnification is still a
+        // magnification: clearing the park timer here let every other channel
+        // keep its decoder while one full picture was on screen.
+        if !self.any_zoomed() {
             self.zoom_park_at = None;
             return;
         }
@@ -337,19 +430,22 @@ impl XgViewApp {
     }
 
     pub(super) fn zoom_to(&mut self, index: usize) {
-        // The same answer the magnify key gets in a window: the picture belongs
-        // to the wall, and a double press here would stop whatever the wall is
-        // playing to magnify a channel this screen is only showing.
+        // A double press toggles, the way Enter does: the magnified viewport
+        // goes back to the grid, and any other one is magnified in its place.
+        // On Android a window has no surface to magnify into, so the double
+        // press there still says so rather than changing the wall underneath.
+        #[cfg(target_os = "android")]
         if self.window_view.is_some() {
             self.flash(monitor_i18n::tr("window-zoom-hint"), ToastKind::Info);
             return;
         }
-        // A double press toggles, the way Enter does: the magnified viewport
-        // goes back to the grid, and any other one is magnified in its place.
         if self.scheduler.zoom() == Some(index) {
             self.zoom_out();
         } else {
             // Another camera's picture is a different camera's recordings.
+            // Stop this one first: `take_zoom_from` only ends playback when
+            // ownership changes, and switching channels on the same surface
+            // leaves the owner where it was.
             self.leave_playback();
             self.scheduler.set_focus(Some(index));
             self.zoom_in();
@@ -521,11 +617,29 @@ mod tests {
     #[test]
     fn a_refused_step_leaves_the_bar_alone() {
         let source = include_str!("paging.rs");
-        let step = source.find("fn step_zoom").unwrap();
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let step = source.find("fn step_zoom_with").unwrap();
         let body = &source[step..step + 1200];
-        let asked = body.find("if !self.scheduler.zoom_step(forward)").unwrap();
+        let asked = body.find("if !step(self, forward)").unwrap();
         let hide = body.find("self.tile_bar.hide();").expect("a step still leaves the old bar");
         assert!(asked < hide, "only a step that is taken may put the bar away");
+    }
+
+    /// Taking the one magnification from another surface ends its recording
+    /// before the new owner is named, so the old playback cannot be left
+    /// running under a picture nobody sees. Every other window gives up its
+    /// claim, leaving only the new owner's.
+    #[test]
+    fn a_stolen_zoom_ends_the_old_recording_and_the_old_claims() {
+        let source = include_str!("paging.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let at = source.find("pub(super) fn take_zoom_from").unwrap();
+        let body = &source[at..at + 900];
+        let stop = body.find("self.leave_playback();").expect("the old recording stops");
+        let owner = body.find("self.zoom_owner = owner;").expect("the new owner is named");
+        let clear = body.find("window.clear_zoom()").expect("other windows drop their claim");
+        assert!(stop < owner, "playback ends before ownership changes");
+        assert!(owner < clear, "the winner keeps its claim while others drop theirs");
     }
 
     /// Turning the wall parks the side being left before loading the side being
@@ -536,6 +650,7 @@ mod tests {
     #[test]
     fn turning_the_wall_parks_one_view_before_loading_the_other() {
         let source = include_str!("paging.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         let at = source.find("pub(super) fn set_orientation(").unwrap();
         let body = &source[at..(at + 2600).min(source.len())];
         let sync = body.find("self.sync();").expect("the old side is parked first");

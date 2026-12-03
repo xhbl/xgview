@@ -264,7 +264,8 @@ impl XgViewApp {
                     );
                     // The machine was not restarted, so the viewer is still
                     // here - give the button its focus back.
-                    self.restore_focus = self.system_confirm.from.take();
+                    let restore_focus = self.system_confirm.from.take();
+                    self.set_restore_focus(restore_focus, SurfaceKind::Wall);
                 }
             }
         }

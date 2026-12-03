@@ -819,7 +819,7 @@ impl XgViewApp {
             was_open,
             self.download_panel.is_open(),
             self.playback.is_some(),
-            self.scheduler.is_zoomed(),
+            self.any_zoomed(),
         ) {
             self.tile_bar.show(tilebar::Dock::Bottom, Instant::now());
         }

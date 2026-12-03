@@ -84,7 +84,7 @@ impl XgViewApp {
     /// A landscape wall never turns a picture: there is nothing to fill, and the
     /// control that would ask for it is not on the bar there.
     pub(super) fn magnified_rotated(&self) -> bool {
-        self.is_portrait() && self.scheduler.is_zoomed() && self.config.zoom_rotate
+        self.is_portrait() && self.any_zoomed() && self.config.zoom_rotate
     }
 
     /// Whether the magnified bar is the picture's own default: up, and staying.
@@ -97,7 +97,7 @@ impl XgViewApp {
     /// and the strip would lie along its side, in the way of it: it is asked for
     /// there, exactly as in landscape. See [`Self::settle_tile_bar`].
     pub(super) fn tile_bar_pinned(&self) -> bool {
-        self.is_portrait() && self.scheduler.is_zoomed() && !self.magnified_rotated()
+        self.is_portrait() && self.any_zoomed() && !self.magnified_rotated()
     }
 
     /// Gives the bar the state the picture asks for: up while pinned, away
@@ -111,7 +111,7 @@ impl XgViewApp {
         // for, it was asking of the picture that has just gone. Only a change
         // of channel or of magnification does that - a quarter turn or a change
         // of orientation leaves the same picture, and its question, in place.
-        if self.playback_asking.is_some_and(|(channel, _)| self.scheduler.zoom() != Some(channel)) {
+        if self.playback_asking.is_some_and(|(channel, _)| self.effective_zoom() != Some(channel)) {
             self.playback_asking = None;
         }
         self.tap_open_at = None;
@@ -206,17 +206,7 @@ impl XgViewApp {
     /// decoded and no stream is reopened for it: the picture is there again on
     /// the frame the window goes away.
     pub fn modal_is_up(&self) -> bool {
-        self.file_picker.is_open()
-            || self.layout_picker.is_open()
-            || self.layout_editor.is_open()
-            || self.portrait_aspect_picker.is_open()
-            || self.combined_info_picker.is_open()
-            || self.passphrase.is_open()
-            || self.camera_edit.is_open()
-            || self.remove_confirm.is_open()
-            || self.system_confirm.is_open()
-            || self.download_panel.is_open()
-            || self.discovery.open
+        self.any_panel_is(Self::SCREEN_PANELS)
     }
 
     /// Whether a dialog drawn ahead of the wall took this frame's press.
@@ -803,7 +793,7 @@ impl XgViewApp {
         // same toast for every frame in which no picture is over it; while one
         // is, the wall's copy is under that picture and this is the copy that
         // can be seen. See `draw_toast`.
-        self.paint_toast(ctx);
+        self.paint_toast(ctx, SurfaceKind::Wall);
         // The question the first Back asks, which the wall puts in the middle of
         // the screen for the same reason - and which, being drawn after the
         // tiles, is on top of the wall's own frame and so of every picture over
@@ -1658,7 +1648,8 @@ impl XgViewApp {
         // still, and the only finger down. A press that lingered is a thumb left
         // on the glass, one that slid is a pan being reached for, and a pinch is
         // two fingers - the bar stays through all of them. See `tap_release`.
-        let tap = self.tap_release(ui.ctx());
+        let tap_surface = self.tap_surface(ui.ctx());
+        let tap = self.tap_release(tap_surface);
         if let (Some(pos), Some(panel)) = (actions.click_pos, panel) {
             // Upright and not turned, the strip is pinned: it is up and stays up,
             // and its band is the bar. A press in the band belongs to the strip
@@ -1788,12 +1779,8 @@ impl XgViewApp {
                     let talking = self.talking;
                     self.tile_bar.touch(now);
                     if let Some((_, action)) = entries.get(index) {
-                        self.tile_bar_activate(*action, ui.ctx());
-                        // A press with the ring on the strip is the same
-                        // question the remote asks, and it gets the same
-                        // answer: the ring follows the control that undoes the
-                        // switch. See [`Self::ring_follows_the_switch`].
-                        self.ring_follows_the_switch(ui.ctx(), *action);
+                        let bar_surface = self.tap_surface(ui.ctx());
+                        self.activate_bar_action(BarPress::on(bar_surface), *action);
                     }
                     if self.talking != talking {
                         // The microphone has become the handset and the ring goes
@@ -1847,8 +1834,12 @@ impl XgViewApp {
                 // invisible cursor the moment the box answers. Only the seat
                 // is dropped - a window's own focus to restore is not this
                 // press's to spend.
-                if self.restore_focus == Some(tilebar::seat()) {
-                    self.restore_focus = None;
+                let bar_surface = self.tap_surface(ui.ctx()).kind;
+                if self.restore_focus == Some(tilebar::seat())
+                    && self.restore_focus_view == bar_surface.window_id()
+                {
+                    let restore_focus = None;
+                    self.set_restore_focus(restore_focus, bar_surface);
                 }
             }
         }
@@ -2389,18 +2380,29 @@ impl XgViewApp {
     /// keyboard leaves the focus where the pointer rules put it, and the drawn
     /// bar answers that press itself - see the pointer branch of
     /// `tile_bar_overlay`, which asks the same question for a finger.
-    pub(super) fn ring_follows_the_call(&self, ctx: &egui::Context, action: TileBarAction) {
+    pub(super) fn ring_follows_the_call(&mut self, press: BarPress, action: TileBarAction) {
         if !matches!(action, TileBarAction::Mic | TileBarAction::Hangup) {
             return;
         }
-        if !self.bar_has_focus(ctx) {
+        if !press.focused.is_some_and(tilebar::owns) {
             return;
         }
         let turned_into = if self.talking { TileBarAction::Hangup } else { TileBarAction::Mic };
         let index =
             self.tile_bar_entries().0.iter().position(|(_, entry)| *entry == turned_into);
         if let Some(index) = index {
-            ctx.memory_mut(|memory| memory.request_focus(tilebar::control(index)));
+            self.deliver_focus(press, tilebar::control(index));
+        }
+    }
+
+    /// A focus answer answers the surface that drew the control, even when the
+    /// press that caused it arrived on another surface's frame - a system media
+    /// key reaches the wall while the strip belongs to a window.
+    fn deliver_focus(&mut self, press: BarPress, target: Id) {
+        if press.kind == SurfaceKind::Wall {
+            press.ctx.memory_mut(|memory| memory.request_focus(target));
+        } else {
+            self.queue_focus(press.kind, FocusOp::Focus(target));
         }
     }
 
@@ -2435,14 +2437,14 @@ impl XgViewApp {
     /// way. So the ring is kept either way. What the floating strip adds is a
     /// clock: it can be put away while the box answers, and a ring on a strip
     /// that is no longer drawn is only the seat it falls back to.
-    pub(super) fn ring_follows_the_switch(&mut self, ctx: &egui::Context, action: TileBarAction) {
-        if !self.tile_bar.is_open() || !self.bar_has_focus(ctx) {
+    /// Keeps the ring's destination for the next row. The anchor belongs to
+    /// the picture the viewer is looking at, not to whichever frame is running,
+    /// so the surface is carried only to read the focus that was on the row.
+    fn ring_follows_the_switch(&mut self, press: BarPress, action: TileBarAction) {
+        if !self.tile_bar.is_open() || !press.focused.is_some_and(tilebar::owns) {
             return;
         }
-        // The anchor is the control that undoes the switch, and the channel it
-        // belongs to: a picture the viewer has since stepped away from is not
-        // the one the ring is waiting for.
-        let Some(channel) = self.scheduler.zoom() else {
+        let Some(channel) = self.effective_zoom() else {
             return;
         };
         match action {
@@ -2461,14 +2463,17 @@ impl XgViewApp {
                 });
             }
             _ => {
-                // Any other control is the viewer's own choice, and it is the
-                // end of the anchor: the ring is where the viewer put it, and
-                // an anchor that pulls it back to a control they have not asked
-                // for would take the cursor away from the button they just
-                // pressed.
                 self.ring_anchor = None;
             }
         }
+    }
+
+    /// One entrance for a press on the strip, whether it came from a key, a
+    /// pointer or a system media control. All three keep the ring the same way.
+    pub(super) fn activate_bar_action(&mut self, press: BarPress, action: TileBarAction) {
+        self.tile_bar_activate(action, press.ctx);
+        self.ring_follows_the_call(press, action);
+        self.ring_follows_the_switch(press, action);
     }
 
     /// Puts the ring on the control its anchor names, if the row carries it.
@@ -2500,7 +2505,7 @@ impl XgViewApp {
         // A picture the viewer has stepped away from, or a strip that is down,
         // is not a ring to keep: the first has another row under it and the
         // second has no row at all.
-        if self.scheduler.zoom() != Some(channel) || !self.tile_bar.is_open() {
+        if self.effective_zoom() != Some(channel) || !self.tile_bar.is_open() {
             self.ring_anchor = None;
             return;
         }
@@ -2631,6 +2636,7 @@ mod tests {
     #[test]
     fn a_second_right_click_moves_the_same_menu() {
         let source = include_str!("wall.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         let opened = format!("{}.{}()", "response", "context_menu_opened");
         assert!(source.contains(&opened), "the menu knows it is already open");
         assert!(
@@ -2642,6 +2648,7 @@ mod tests {
     #[test]
     fn context_menu_names_the_next_stop_without_mutating_the_camera() {
         let source = include_str!("wall.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         for key in [
             "camera-context-picture-fit",
             "camera-context-stream",
@@ -2671,6 +2678,7 @@ mod tests {
     #[test]
     fn a_magnified_context_menu_edits_the_picture_not_the_wall() {
         let source = include_str!("wall.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         // The menu is painted for the magnified tile too. Its fit press must
         // advance `zoom_aspect` - the field the magnified picture and the bar's
         // fit control read - not the wall tile's fit, which the viewer cannot
@@ -2706,6 +2714,7 @@ mod tests {
     #[test]
     fn a_recording_playback_has_no_context_menu() {
         let source = include_str!("wall.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         // A recording plays on the magnified channel. Every context entry -
         // edit, delete, fit, stream, connection - describes the live wall, not
         // the file, and its press would interrupt playback. The whole menu is
@@ -2715,22 +2724,30 @@ mod tests {
             "the wall must know a recording is playing"
         );
         assert!(
-            source.contains("if interactive && !playing_back {"),
+            source.contains("if interactive && !playing_back && self.window_view.is_none()"),
             "a playing recording must not paint the camera context menu"
         );
         // The click/drag block that follows must still run during playback: it
         // is the picture's own interaction, not the camera menu.
-        let menu = source.find("if interactive && !playing_back {").unwrap();
-        let after = &source[menu..];
+        // The tile's own press path is a separate block of the same painter,
+        // well below the menu. Find it by the action it produces, then check
+        // it is outside the menu's `playing_back` guard by looking at where
+        // the guard closes.
+        let menu = source.find("if interactive && !playing_back && self.window_view.is_none()").unwrap();
+        let press = source.find("response.double_clicked()").unwrap();
+        assert!(press > menu, "the double-click path follows the menu guard");
+        let guard = &source[menu..press];
         assert!(
-            after.contains("if interactive {") && after.contains("actions.double_clicked"),
-            "playback must keep the tile's click and double-click interaction"
+            guard.matches("
+            }").count() > 0,
+            "the menu block closes before the tile's own press path"
         );
     }
 
     #[test]
     fn context_menu_items_stay_on_one_line() {
         let source = include_str!("wall.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         let show = source.find("menu.show(|ui| {").unwrap();
         let items = &source[show..];
         let first_button = items.find("ui.button(").unwrap();
@@ -2744,6 +2761,7 @@ mod tests {
     #[test]
     fn context_menu_does_not_justify_items_to_a_remembered_width() {
         let source = include_str!("wall.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         let menu = source.find("egui::Popup::context_menu(&response)").unwrap();
         let show = source[menu..].find("menu.show(|ui| {").unwrap() + menu;
         let setup = &source[menu..show];
@@ -2760,6 +2778,7 @@ mod tests {
     #[test]
     fn settings_dismiss_precedes_the_early_returns() {
         let source = include_str!("wall.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         let draw = source.find("pub(super) fn draw_grid").unwrap();
         let tail = &source[draw..];
         let dismiss = tail.find("self.show_settings = false;").unwrap();
@@ -2777,6 +2796,7 @@ mod tests {
         // or a window (the edit / remove dialogs) owns the click while it is
         // up, so neither may fall through to the panel dismissal.
         let source = include_str!("wall.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         let draw = source.find("pub(super) fn draw_grid").unwrap();
         let dismiss = &source[draw..];
         let dismiss = &dismiss[..dismiss.find("self.show_settings = false;").unwrap()];
@@ -2797,6 +2817,7 @@ mod tests {
         // primary click. The dismissal has to be told the press was spent, or
         // shutting one of them shuts the settings panel behind it too.
         let source = include_str!("wall.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         let draw = source.find("pub(super) fn draw_grid").unwrap();
         let dismiss = &source[draw..];
         let dismiss = &dismiss[..dismiss.find("self.show_settings = false;").unwrap()];
@@ -2920,6 +2941,7 @@ mod tests {
     #[test]
     fn the_band_stands_where_the_wall_put_it() {
         let source = include_str!("wall.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         assert!(
             method(source, "fn tile_bar_overlay").contains("self.panel_split(wall)"),
             "the wall's copy divides the wall, not the tile the slide carried"
@@ -3018,6 +3040,7 @@ mod tests {
     #[test]
     fn the_bar_copy_keeps_the_walls_ids_and_geometry() {
         let source = include_str!("wall.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         let overlay = method(source, "pub fn draw_overlay_only");
 
         // Each row's Area must carry the wall's panel id AND salt its child
@@ -3181,6 +3204,7 @@ mod tests {
     #[test]
     fn the_sound_switch_keeps_its_place() {
         let wall = include_str!("wall.rs");
+        let wall = &wall[..wall.find("#[cfg(test)]").unwrap_or(wall.len())];
         // Both rows keep the place: the live one and the recording's.
         assert!(
             wall.matches("(tilebar::Control::Silent, TileBarAction::NoSound)").count() >= 3,

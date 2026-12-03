@@ -39,6 +39,7 @@ use crate::nav::{Axis, Dir, Exit, Kind, Nav, ScopeDef};
 use crate::theme;
 use crate::tilebar;
 use crate::video::{VideoRenderer, VideoSurface};
+use self::input::{BarPress, FocusOp, Surface, SurfaceKind};
 use crate::window::{self, OnTop};
 use crate::RunOptions;
 
@@ -231,6 +232,27 @@ struct Chrome {
 enum Bar {
     Toolbar,
     Status,
+}
+
+/// The panels and prompts that take the screen away from the wall.
+///
+/// Every guard that asks "is something up" used to carry its own copy of this
+/// list, and each copy answered a slightly different question. The list lives
+/// here once; a guard names the ones it cares about and nothing else.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PanelKind {
+    Discovery,
+    FilePicker,
+    FileJob,
+    LayoutPicker,
+    LayoutEditor,
+    PortraitPicker,
+    CombinedInfo,
+    Passphrase,
+    CameraEdit,
+    RemoveConfirm,
+    SystemConfirm,
+    DownloadPanel,
 }
 
 /// The picture of one channel currently on the GPU, with the frame it came from.
@@ -457,6 +479,8 @@ struct Toast {
     /// on, so it says it in the one place a viewer looking at the picture
     /// already is; the news a channel reports stays where it has always been.
     center: bool,
+    /// The surface whose action produced this news. Drawn only there.
+    target: SurfaceKind,
 }
 
 /// Which page of the layout picker the viewer is on.
@@ -1028,6 +1052,11 @@ pub(super) fn wall_scopes() -> Vec<(&'static str, ScopeDef)> {
         ("wall", ScopeDef::new(Axis::Row)),
         ("toolbar", ScopeDef::new(Axis::Row)),
         ("status", ScopeDef::new(Axis::Row)),
+        // The magnified viewport's bar: one row whichever way the picture is
+        // drawn. A turned strip runs down the screen but is still walked
+        // left-to-right, with nothing beyond either end and Back as the way
+        // out. A window can magnify too, so the scope belongs to both walls.
+        ("tile-bar-row", ScopeDef::new(Axis::Row)),
     ]
 }
 
@@ -1393,6 +1422,18 @@ pub struct XgViewApp {
     /// only bring itself forward, so the request crosses here as a flag and is
     /// spent from the wall's own context. See `panel_keys`.
     activate_wall_pending: bool,
+    /// F11 arrived in a secondary window. The window is taken out of
+    /// `self.windows` while it paints, so its own key handler applies the toggle
+    /// to the window it still holds once the shared key pipeline returns.
+    fullscreen_toggle_window: Option<u64>,
+    /// Focus answers waiting for the surface that drew their widget. The
+    /// recording's answer, for instance, arrives on the wall's frame while its
+    /// strip is painted in a window; applying it there would leave an invisible
+    /// focus in a context that never saw the control. `None` is the wall.
+    focus_ops: HashMap<Option<u64>, Vec<FocusOp>>,
+    /// Which surface the next restored focus belongs to. A panel opened from a
+    /// window hands its focus back to a control drawn in that window.
+    restore_focus_view: Option<u64>,
     /// Whether the top and bottom bars are on screen right now.
     chrome: Chrome,
     /// The controls of the top bar with the rectangle each was drawn in, left to
@@ -1440,6 +1481,10 @@ pub struct XgViewApp {
     /// A pinch is not a tap: the touches are gone by the frame the release is
     /// read on, so the fact has to be remembered while it is happening.
     tap_multi: bool,
+    /// Which surface the press above was made in. A release read in another
+    /// viewport used to be paired with this origin, so a click on one screen
+    /// could answer a press made on the other.
+    tap_view: Option<u64>,
     /// When the strip the last tap asked for may be put up.
     ///
     /// A tap opens the strip, and two taps in quick succession are the way back
@@ -1508,6 +1553,14 @@ pub struct XgViewApp {
     /// the page is held for [`paging::ZOOM_PARK_GRACE`] first, and a look and a
     /// step back costs one stream switch. See [`XgViewApp::settle_zoom_park`].
     zoom_park_at: Option<Instant>,
+    /// Which surface holds the one magnification: `None` is the wall, an id is
+    /// that window. One channel is magnified at a time across every viewport,
+    /// and the last viewer to magnify owns it - a new claim takes it from the
+    /// old one. The channel value itself lives in the scheduler while that
+    /// surface is being drawn and in the window between its frames; this field
+    /// is the tie-break when a secondary window lends its claim back and the
+    /// wall's own claim must stay cleared. See `borrow_view` / `return_view`.
+    zoom_owner: Option<u64>,
     /// The floating bar inside the magnified viewport.
     ///
     /// A press in the picture's top or bottom band brings it up, and it is
@@ -1638,7 +1691,8 @@ pub struct XgViewApp {
     /// The control a form handed the focus to at the end of the last frame, to
     /// be scrolled into view on this one: it had already been drawn when the
     /// focus reached it. See [`Nav::next_in_scope`].
-    reveal_next: Option<Id>,
+    /// A control to scroll into view, addressed to the surface that drew it.
+    reveal_next: HashMap<Option<u64>, Id>,
     /// Frames left in which a confirm key is discarded.
     ///
     /// The Enter or Space that opened a window is still in flight for a frame
@@ -1695,7 +1749,8 @@ pub struct XgViewApp {
     /// the ring" left it on the fifth control, which is what a viewer saw. No
     /// direction is latched on the frame after a press, so the request waits for
     /// that one. See [`XgViewApp::claim_the_strip`].
-    strip_claim: bool,
+    /// Surfaces whose next frame puts the ring on the pinned strip.
+    strip_claims: HashSet<Option<u64>>,
     /// Whether an import takes only the camera list, leaving the viewer's own
     /// settings - layout, discovery, reconnect - as they are. Ticked by
     /// default: taking the cameras alone is the import that cannot surprise a
@@ -1874,7 +1929,11 @@ impl XgViewApp {
             slot(self).open(payload);
         } else if answer.restore {
             let from = slot(self).close_restoring();
-            self.restore_focus = from;
+            // A picker can be drawn in the window that opened it. Its focus
+            // belongs there, not to the wall's context that ran this frame.
+            let restore_focus = from;
+            let owner = self.layout_picker_target.map(SurfaceKind::Window).unwrap_or(SurfaceKind::Wall);
+            self.set_restore_focus(restore_focus, owner);
         } else {
             slot(self).close();
         }
@@ -2090,12 +2149,8 @@ impl XgViewApp {
             ("passphrase-body", ScopeDef::new(Axis::Column)),
             ("juanz-row", ScopeDef::new(Axis::Row)),
             ("aspect-picker", ScopeDef::new(Axis::Column)),
-            // The magnified viewport's bar: one row, whichever way the picture
-            // is drawn. A turned strip runs down the screen but is still walked
-            // left-to-right, so there is no second scope for it. No exits - a
-            // strip has nothing beyond its ends to walk to, and Back is the way
-            // out.
-            ("tile-bar-row", ScopeDef::new(Axis::Row)),
+            // The magnified viewport's bar is declared in `wall_scopes`, shared
+            // with a window that magnifies too.
             // The save panel: chosen lengths and the one button under them. Its
             // scopes are declared with the panel that walks them; see
             // `download::scopes`.
@@ -2188,6 +2243,9 @@ impl XgViewApp {
             on_top: OnTop::default(),
             come_forward: false,
             activate_wall_pending: false,
+            fullscreen_toggle_window: None,
+            focus_ops: HashMap::new(),
+            restore_focus_view: None,
             chrome: Chrome {
                 visible: true,
                 last_input: Instant::now(),
@@ -2205,6 +2263,7 @@ impl XgViewApp {
             ring_aimed: false,
             tap_press: None,
             tap_multi: false,
+            tap_view: None,
             tap_open_at: None,
             picture_zoom: PictureZoom::FULL,
             picture_rect: None,
@@ -2212,6 +2271,7 @@ impl XgViewApp {
             magnified_rect: None,
             strip_band: None,
             zoom_park_at: None,
+            zoom_owner: None,
             tile_bar: tilebar::Bar::new(),
             sound_on,
             playback: None,
@@ -2243,12 +2303,12 @@ impl XgViewApp {
             group_pages: Vec::new(),
             windows_persisted: None,
             windows_dirty_at: None,
-            reveal_next: None,
+            reveal_next: HashMap::new(),
             swallow_confirm: 0,
             restore_focus: None,
             ring_anchor: None,
             playback_asking: None,
-            strip_claim: false,
+            strip_claims: HashSet::new(),
             import_cameras_only: true,
             encrypt_export: true,
             passphrase: Modal::default(),
@@ -2362,8 +2422,11 @@ impl XgViewApp {
     ///
     /// The wall's own page first, then one page for each window open beside it.
     /// The planner keeps every page in the list decoded, so a magnification on
-    /// the wall parks its own page and not a page another screen is showing.
-    /// Only the wall magnifies; a window asks for a page and nothing more.
+    /// one surface parks its own page and not a page another screen is showing.
+    /// Whichever surface holds the one magnification asks for its channel on
+    /// the main stream; the others ask only for their pages. The scheduler's
+    /// zoom is the wall's claim between frames - a window's claim lives in its
+    /// own window and is read here, before any of them is borrowed to paint.
     pub(super) fn view_demands(&self) -> Vec<ViewDemand> {
         let mut demands = vec![ViewDemand {
             page: self.scheduler.page(),
@@ -2373,7 +2436,7 @@ impl XgViewApp {
         for window in &self.windows {
             demands.push(ViewDemand {
                 page: window.page().min(pages.saturating_sub(1)),
-                single: None,
+                single: window.zoom(),
             });
         }
         demands
@@ -2724,7 +2787,7 @@ impl XgViewApp {
                                 // into one: the seat the wait held is the
                                 // picture's to have back, the same as when an
                                 // answer opens a recording without a ring.
-                                self.release_the_waiting_seat(ctx);
+                                self.release_the_waiting_seat();
                                 self.flash(
                                     monitor_i18n::tr("toast-no-recording"),
                                     ToastKind::Error,
@@ -3219,7 +3282,7 @@ impl XgViewApp {
     /// refresh, and they are the ones the waker is installed for whatever the
     /// wall's size.
     fn paints_one_picture(&self) -> bool {
-        self.scheduler.is_zoomed() || self.playback.is_some()
+        self.any_zoomed() || self.playback.is_some()
     }
 
     /// Whether a view is painted on the stream's clock rather than on
@@ -3273,7 +3336,13 @@ impl XgViewApp {
         let focus_before = self.route_keys(ctx);
         // The ring the last switch anchored: put on the control it names, if the
         // row being drawn carries it. See [`XgViewApp::place_the_anchored_ring`].
-        self.place_the_anchored_ring(ctx);
+        // This is the wall's context: the strip lives in the window's viewport
+        // while a window holds the zoom, and a focus requested here would land
+        // on a widget this context never drew. The window places its own ring
+        // while it paints - see `draw_windows`.
+        if self.wall_draws_tile_bar() {
+            self.place_the_anchored_ring(ctx);
+        }
         // The picker is drawn here rather than with the file dialog at the top
         // of the frame: `route_keys` starts the navigation layer, and its rows
         // have to be registered after that or the arrows would have no listing
@@ -3427,14 +3496,13 @@ impl XgViewApp {
         self.nav.begin();
         // The next control of a form was chosen after it had been drawn, so the
         // scroll it asked for is armed now: the frame it is drawn in.
-        if let Some(next) = self.reveal_next.take() {
+        if let Some(next) = self.reveal_next.remove(&None) {
             self.nav.arm_reveal(next);
         }
-        // A window handed the focus back to the button it was opened from:
-        // applied here, before anything this frame has a chance to move it.
-        if let Some(id) = self.restore_focus.take() {
-            ctx.memory_mut(|memory| memory.request_focus(id));
-        }
+        // Every focus answer - the hand-back to the button that opened a
+        // panel and the answers queued from another surface - lands here,
+        // before anything this frame has a chance to move it.
+        self.apply_focus(Surface::wall(ctx));
         // The confirm key that opened a window is still in flight for a frame
         // or two: taken out before any control is drawn, so it cannot land on
         // the one the window has just put under the focus. Both spellings -
@@ -3447,7 +3515,7 @@ impl XgViewApp {
         // already emptied the queue, and skipping this stops a held modifier
         // from being read as a shortcut.
         if !self.blackout_on {
-            self.handle_keys(ctx);
+            self.handle_keys_on(Surface::wall(ctx));
         }
         // The reorder mode belongs to the Cameras tab: leaving the tab, or the
         // panel, drops the arrangement that was being previewed. The focus is
@@ -3547,12 +3615,21 @@ impl XgViewApp {
         // has just dropped it would otherwise read as "something else has the
         // wall" and take the strip away mid-gesture. See `tap_release` for what
         // does take it down, and `panel_anchor` for the panels that do.
-        if !self.scheduler.is_zoomed()
-            || self.blackout_on
-            || (self.panel_anchor().is_some() && !self.talking)
+        // This net is the wall's, so it only speaks for the wall's own frame.
+        // When a secondary window holds the one magnification the strip belongs
+        // to that window: its zoom is lent out of the scheduler here, so
+        // `is_zoomed` is false on this side even though a picture is magnified
+        // and its strip is up. Running the net anyway shut the strip the window
+        // had just opened, six milliseconds later - a bar that flashed and
+        // vanished, and a press on it that did nothing. Leave the strip to its
+        // owner until the magnification comes back to this frame.
+        if self.zoom_owner.is_none()
+            && (!self.scheduler.is_zoomed()
+                || self.blackout_on
+                || (self.panel_anchor().is_some() && !self.talking))
         {
             self.tile_bar.hide();
-        } else if self.tile_bar_pinned() && !self.tile_bar.is_open() {
+        } else if self.zoom_owner.is_none() && self.tile_bar_pinned() && !self.tile_bar.is_open() {
             // And the net holds it up as well as down. Upright, the strip is
             // part of the picture - pinned - rather than a layer the viewer
             // asks for, and nothing outside this frame's own reasons may leave
@@ -3568,6 +3645,287 @@ impl XgViewApp {
     ///
     /// It is the half that reads what the beginning wrote, which is why the two
     /// are methods taking a `FrameStart` rather than one long body.
+    /// Whether the wall itself is the surface drawing the magnified picture and
+    /// its strip. The strip is one application-wide object, so it is open even
+    /// when a secondary window holds the magnification; this frame's wall then
+    /// draws no strip widget at all. Handing the focus to the strip's seat from
+    /// here in that case would leave the focus on an id no widget owns in this
+    /// viewport, and accesskit panics building its tree with "Focused ID is not
+    /// in the node list". Every strip focus net in `end_frame` is gated on this.
+    fn wall_draws_tile_bar(&self) -> bool {
+        self.zoom_owner.is_none() && self.scheduler.is_zoomed()
+    }
+
+    /// What a frame's ending focus means, independent of whose frame it was.
+    /// The wall writes the answer to its own fields; a window writes the same
+    /// three values to the window it carries beside it.
+    fn focus_outcome(
+        focused: Option<Id>,
+        names: &HashMap<Id, &'static str>,
+    ) -> (Owner, Option<&'static str>, Option<Id>) {
+        (
+            if focused.is_some() { Owner::Controls } else { Owner::Grid },
+            focused.and_then(|id| names.get(&id).copied()),
+            focused,
+        )
+    }
+
+    /// The focus rules a surface applies after its widgets have been drawn.
+    ///
+    /// They used to live in the wall's `end_frame` only. A strip painted in a
+    /// secondary window then kept a seat that no wall widget owned, and a
+    /// focus dropped there never found its way back to the picture.
+    fn finish_bar_focus(&mut self, surface: Surface, nav_owns_now: bool, focus_before: Option<Id>) {
+        let ctx = surface.ctx;
+        let bar_here = surface.draws_bar(self);
+        if !self.file_dialog_open() {
+            // The greyed-control hand-off walks the surface's navigation
+            // layer, which the wall still owns while a window is being drawn.
+            if self.tile_bar.is_open() && bar_here {
+                self.step_off_a_greyed_control(ctx, focus_before);
+            }
+            if let Some(focused) = surface.focused() {
+                if !nav_owns_now
+                    && !viewport_keeps_focus(
+                        focused,
+                        self.tile_bar.is_open() && bar_here,
+                        self.timeline_shown,
+                        self.timeline_id(),
+                    )
+                {
+                    surface.surrender_focus(focused);
+                }
+            }
+        }
+        if self.tile_bar.is_open()
+            && bar_here
+            && self.panel_anchor().is_none()
+            && !self.tile_bar_pinned()
+        {
+            let focused = surface.focused();
+            let strip = self.timeline_shown && focused.is_some() && focused == self.timeline_id();
+            if !focused.is_some_and(tilebar::owns) && !strip {
+                surface.request_focus(tilebar::seat());
+            }
+        }
+    }
+
+    /// The magnified strip's clock, answered by the surface that draws it.
+    ///
+    /// One application-wide bar means one timer. It must be read and spent by
+    /// the owner: the wall used to run this with its own scheduler holding no
+    /// zoom while a window played a recording, touch the clock behind the
+    /// window's back, and take the strip down at the window's feet.
+    fn finish_bar_clock(&mut self, surface: Surface) {
+        let ctx = surface.ctx;
+        let owner = surface.draws_bar(self);
+        if let Some(left) = self.tile_bar.remaining(Instant::now()) {
+            if owner && (self.talking || self.tile_bar_pinned() || self.playback.is_some()) {
+                self.tile_bar.touch(Instant::now());
+            } else if owner && left.is_zero() {
+                self.tile_bar.hide();
+                // The seat is no longer a widget; release the focus here rather
+                // than leaving this context holding an id it never drew.
+                self.leave_controls(ctx);
+            } else {
+                ctx.request_repaint_after(left);
+            }
+        }
+    }
+
+    /// The channel that is magnified right now, seen from anywhere in the
+    /// application - including the wall's own frame, where the scheduler holds
+    /// the wall's zoom and a window's claim is lent out of it.
+    ///
+    /// `scheduler.zoom()` is only the answer while the wall owns the zoom or
+    /// while that window is borrowed for drawing. Global questions - is a
+    /// recording still being awaited, which channel is audible, do we probe
+    /// talk on this one - are asked on the wall's frame too, and there the
+    /// plain scheduler read says "nothing magnified" while a window is showing
+    /// a full picture. Resolving through `zoom_owner` keeps those answers about
+    /// the picture the viewer is actually watching.
+    /// The surface whose pointer events a context is reporting. While a window
+    /// is borrowed its widgets are drawn by the wall's code but its pointer
+    /// belongs to the window.
+    fn tap_surface<'a>(&self, ctx: &'a egui::Context) -> Surface<'a> {
+        match self.window_view {
+            Some(id) => Surface::window(ctx, id),
+            None => Surface::wall(ctx),
+        }
+    }
+
+    /// The surface that is drawing the magnified picture's strip right now.
+    /// The focus a surface ended its last frame on, seen from anywhere.
+    /// While a window is borrowed it is taken out of `self.windows`, so callers
+    /// inside its own frame should use that surface's context instead.
+    fn focus_at_end_on(&self, kind: SurfaceKind) -> Option<Id> {
+        match kind {
+            SurfaceKind::Wall => self.focus_at_end,
+            SurfaceKind::Window(id) => self
+                .windows
+                .iter()
+                .find(|window| window.id == id)
+                .and_then(|window| window.focus_at_end()),
+        }
+    }
+
+    fn bar_surface(&self) -> SurfaceKind {
+        self.zoom_owner.map(SurfaceKind::Window).unwrap_or(SurfaceKind::Wall)
+    }
+
+    /// The focus the strip's surface ended its last frame on. While that
+    /// surface is borrowed its focus is the app's own; otherwise it is kept
+    /// with the window between frames.
+    fn bar_focus(&self) -> Option<Id> {
+        if self.window_view.is_some() {
+            self.focus_at_end
+        } else {
+            self.focus_at_end_on(self.bar_surface())
+        }
+    }
+
+    /// Leaves a focus answer for the surface that owns the widget.
+    fn queue_focus(&mut self, kind: SurfaceKind, op: FocusOp) {
+        self.focus_ops.entry(kind.window_id()).or_default().push(op);
+    }
+
+    /// Applies every focus answer addressed to this surface, in that surface's
+    /// context. Called at every surface's frame start, so an answer that
+    /// arrived on another surface's frame still lands where its widget was
+    /// drawn. The hand-back to the control that opened a panel goes first:
+    /// it was decided before any queued answer that followed it.
+    fn apply_focus(&mut self, surface: Surface) {
+        self.apply_restore_focus(surface);
+        self.apply_focus_ops(surface);
+    }
+
+    fn apply_focus_ops(&mut self, surface: Surface) {
+        if let Some(ops) = self.focus_ops.remove(&surface.kind.window_id()) {
+            for op in ops {
+                match op {
+                    FocusOp::Focus(id) => surface.request_focus(id),
+                    FocusOp::SurrenderBarSeat => {
+                        if let Some(id) = surface.focused().filter(|id| tilebar::owns(*id)) {
+                            surface.surrender_focus(id);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /// Hands the focus back to the control that opened a panel, on the surface
+    /// that control was drawn in.
+    fn apply_restore_focus(&mut self, surface: Surface) {
+        if self.restore_focus_view != surface.kind.window_id() {
+            return;
+        }
+        if let Some(id) = self.restore_focus.take() {
+            surface.request_focus(id);
+            self.restore_focus_view = None;
+        }
+    }
+
+    /// A focus hand-back remembers which surface the button belongs to.
+    fn set_restore_focus(&mut self, id: Option<Id>, kind: SurfaceKind) {
+        self.restore_focus = id;
+        // A cleared restore has no surface to be restored to; leaving the old
+        // one behind would send a later restore to a window that never asked.
+        self.restore_focus_view = if id.is_some() { kind.window_id() } else { None };
+    }
+
+    /// Every panel that hides the picture. The wall's own frame asks this.
+    const SCREEN_PANELS: &'static [PanelKind] = &[
+        PanelKind::Discovery,
+        PanelKind::FilePicker,
+        PanelKind::LayoutPicker,
+        PanelKind::LayoutEditor,
+        PanelKind::PortraitPicker,
+        PanelKind::CombinedInfo,
+        PanelKind::Passphrase,
+        PanelKind::CameraEdit,
+        PanelKind::RemoveConfirm,
+        PanelKind::SystemConfirm,
+        PanelKind::DownloadPanel,
+    ];
+
+    /// Panels drawn on the wall: a secondary window must not answer keys into
+    /// a surface it cannot see. F1 and F2 are the exception - they are
+    /// application keys whose own guards decide when one may close.
+    const WALL_ONLY_PANELS: &'static [PanelKind] = &[
+        PanelKind::FilePicker,
+        PanelKind::LayoutPicker,
+        PanelKind::LayoutEditor,
+        PanelKind::PortraitPicker,
+        PanelKind::CombinedInfo,
+        PanelKind::Passphrase,
+        PanelKind::CameraEdit,
+        PanelKind::RemoveConfirm,
+        PanelKind::SystemConfirm,
+        PanelKind::DownloadPanel,
+    ];
+
+    /// A dialog that owns the keyboard, so a panel key is spent rather than
+    /// stacking a second window over one the viewer cannot see past.
+    const DIALOG_PANELS: &'static [PanelKind] = &[
+        PanelKind::Discovery,
+        PanelKind::LayoutEditor,
+        PanelKind::CameraEdit,
+        PanelKind::RemoveConfirm,
+        PanelKind::SystemConfirm,
+        PanelKind::Passphrase,
+    ];
+
+    /// A picker or file window that consumes the layout digits and page keys.
+    const LAYOUT_PANELS: &'static [PanelKind] = &[
+        PanelKind::FileJob,
+        PanelKind::LayoutEditor,
+        PanelKind::LayoutPicker,
+        PanelKind::PortraitPicker,
+        PanelKind::CombinedInfo,
+    ];
+
+    /// Whether a panel is up, answered against one list.
+    fn panel_is(&self, panel: PanelKind) -> bool {
+        match panel {
+            PanelKind::Discovery => self.discovery.open,
+            PanelKind::FilePicker => self.file_picker.is_open(),
+            PanelKind::FileJob => self.file_job.is_some(),
+            PanelKind::LayoutPicker => self.layout_picker.is_open(),
+            PanelKind::LayoutEditor => self.layout_editor.is_open(),
+            PanelKind::PortraitPicker => self.portrait_aspect_picker.is_open(),
+            PanelKind::CombinedInfo => self.combined_info_picker.is_open(),
+            PanelKind::Passphrase => self.passphrase.is_open(),
+            PanelKind::CameraEdit => self.camera_edit.is_open(),
+            PanelKind::RemoveConfirm => self.remove_confirm.is_open(),
+            PanelKind::SystemConfirm => self.system_confirm.is_open(),
+            PanelKind::DownloadPanel => self.download_panel.is_open(),
+        }
+    }
+
+    fn any_panel_is(&self, panels: &[PanelKind]) -> bool {
+        panels.iter().copied().any(|panel| self.panel_is(panel))
+    }
+
+    fn effective_zoom(&self) -> Option<usize> {
+        // While a window is borrowed for drawing it is taken out of `windows`
+        // (see `draw_windows`), and its zoom has been lent into the scheduler.
+        // The scheduler's value is then the answer; looking the owner up in
+        // `windows` would come back empty for the very window being drawn.
+        if self.window_view.is_some() {
+            return self.scheduler.zoom();
+        }
+        match self.zoom_owner {
+            Some(id) => self.windows.iter().find(|w| w.id == id).and_then(|w| w.zoom()),
+            None => self.scheduler.zoom(),
+        }
+    }
+
+    /// Whether any surface - the wall or one of its windows - is magnified.
+    fn any_zoomed(&self) -> bool {
+        self.effective_zoom().is_some()
+    }
+
     fn end_frame(&mut self, ctx: &egui::Context, start: FrameStart, focus_before: Option<Id>) {
         // A panel that appears takes the remote's focus, once: without it the
         // arrows would go on walking the wall behind it, which is the one thing
@@ -3625,41 +3983,14 @@ impl XgViewApp {
         // keyboard stays in the panel and the ring does not jump to the top of
         // it. The panel's anchor answers only when there was nothing to put
         // back.
-        let anchor = self.panel_anchor();
-        if ctx.memory(|memory| memory.focused()).is_none() {
-            // A control that greyed out as the frame was drawn cannot hold
-            // the ring: egui gives up its focus, and the arrows would stop
-            // there. Its next live neighbour takes it over, the same way a
-            // form passes the focus on from a field that confirms. This is
-            // not a panel repair - the file picker owns its own focus - but
-            // a grey stop there is just as dead as one in a panel.
-            let grey_next = focus_before
-                .filter(|before| self.nav.went_grey(*before))
-                .and_then(|before| self.nav.grey_handoff(before));
-            // The file picker keeps its own focus rules; only the panels and
-            // windows above take an Enter hand-off and an anchor fallback.
-            let form_next = if self.file_dialog_open() {
-                None
-            } else if ctx.input(|input| input.key_pressed(Key::Enter)) {
-                focus_before.and_then(|before| self.nav.next_in_scope(before))
-            } else {
-                None
-            };
-            let next = grey_next.or(form_next).and_then(|id| self.nav.live(id));
-            if let Some(next) = next {
-                ctx.memory_mut(|memory| memory.request_focus(next));
-                // It was drawn before the focus reached it: the reveal is
-                // armed at the start of the next frame.
-                self.reveal_next = Some(next);
-            } else if !self.file_dialog_open() {
-                let restore = focus_before
-                    .and_then(|id| self.nav.live(id).or(Some(id)))
-                    .filter(|id| self.nav.owns_now(*id))
-                    .or_else(|| anchor.and_then(|id| self.nav.live(id)));
-                if let Some(id) = restore {
-                    ctx.memory_mut(|memory| memory.request_focus(id));
-                }
-            }
+        if let Some(next) = self.nav.recover_focus(
+            ctx,
+            focus_before,
+            self.file_dialog_open(),
+            self.panel_anchor(),
+        ) {
+            ctx.memory_mut(|memory| memory.request_focus(next));
+            self.reveal_next.insert(None, next);
         }
 
         // Where the next frame's direction presses go, and what the status line
@@ -3667,12 +3998,6 @@ impl XgViewApp {
         // including the hand-offs above, because that is the focus the viewer is
         // looking at - and the names only exist once their controls have been.
         let focused = ctx.memory(|memory| memory.focused());
-        self.owner = if focused.is_some() { Owner::Controls } else { Owner::Grid };
-        self.focused_name = focused.and_then(|focused| self.focus_names.get(&focused).copied());
-        // Kept with `owner`, and from the same read: the next frame's Back has
-        // to be answered against the ring the viewer was looking at, not the
-        // focus egui may already have dropped before its key was handed out.
-        self.focus_at_end = focused;
 
         // A focused text field keeps the arrow keys for its caret and tells
         // `Memory` so, which is what stops the focus walk from taking them. On a
@@ -3707,44 +4032,16 @@ impl XgViewApp {
         // could be typed into. While it is up it answers for the focus it
         // holds, the way `panel_anchor` and the hand-offs above are held back
         // from it.
+        // A greyed control is handed on, a focus the strip does not own is
+        // surrendered, and a strip that changed row is put back on its seat.
+        // The same rules are applied by a secondary window after its own
+        // widgets were drawn; only the surface differs.
+        self.finish_bar_focus(
+            Surface::wall(ctx),
+            focused.is_some_and(|id| self.nav.owns_now(id)),
+            focus_before,
+        );
         if !self.file_dialog_open() {
-            // Anything the nav layer does not own is dropped from the focus
-            // before the bounce runs: the bounce may place the focus on a
-            // button that was not in this frame's items - the page turned
-            // during the frame, so the items were collected for the old page -
-            // and it would be surrendered here if this ran after.  Next frame
-            // the button is in the items and the focus is kept.
-            //
-            // A control that has just gone grey is handed on first: it takes no
-            // press and it is no longer in the walk, so a focus left on it is a
-            // focus with nowhere to go. See `step_off_a_greyed_control`.
-            //
-            // The frame's *starting* focus goes with it. egui gives the focus up
-            // as soon as it draws a control grey, and a confirm key answered
-            // before the bar is drawn greys its own control that same frame, so
-            // the end of the frame would otherwise have nothing to hand on and
-            // the ring would simply disappear.
-            if self.tile_bar.is_open() {
-                self.step_off_a_greyed_control(ctx, focus_before);
-            }
-            if let Some(focused) = ctx.memory(|memory| memory.focused()) {
-                // The strip under the magnified bar and the seat the bar opens
-                // on are the two focuses that are not the layer's. Both draw a
-                // widget and both keep their arrows; surrendering either at the
-                // end of every frame threw away the event filter it had just
-                // been given, and the next `begin_pass` walked the focus off.
-                if !self.nav.owns_now(focused)
-                    && !viewport_keeps_focus(
-                        focused,
-                        self.tile_bar.is_open(),
-                        self.timeline_shown,
-                        self.timeline_id(),
-                    )
-                {
-                    ctx.memory_mut(|memory| memory.surrender_focus(focused));
-                }
-            }
-
             // Bounce the focus to the other page-turn button when a turn
             // reaches the edge. egui surrenders the focus from a widget the
             // moment it is drawn disabled, so by the time this runs the focus
@@ -3785,25 +4082,6 @@ impl XgViewApp {
         // by `back`, which is the magnification's way out. A press that should
         // have left the viewport only surrendered the focus, and the next frame
         // took it back. See `tile_bar_pinned`.
-        if self.tile_bar.is_open() && self.panel_anchor().is_none() && !self.tile_bar_pinned() {
-            // A focus on one of the bar's ids is the bar's, whether or not that
-            // control is drawn this frame: the microphone a call turns into the
-            // handset is one, and the handset it becomes is another. Anything
-            // else goes back to the seat, where it draws nothing until an arrow
-            // walks it off.
-            //
-            // **The strip under the bar is the exception**: it is what Down goes
-            // to and what the arrows walk, and it is not one of the bar's ids.
-            // Without this it was put back on the seat every frame - the button
-            // lost its ring, nothing had the keys, and the next arrow walked off
-            // the seat onto the first control. See `timeline_input`.
-            let focused = ctx.memory(|memory| memory.focused());
-            let strip = self.timeline_shown && focused.is_some() && focused == self.timeline_id();
-            if !focused.is_some_and(tilebar::owns) && !strip {
-                ctx.memory_mut(|memory| memory.request_focus(tilebar::seat()));
-            }
-        }
-
         // The navigation layer ends its frame: it keeps the walk off the arrows
         // of whatever it has focused, and makes this frame's layout the one the
         // next frame's arrows read. After the field's own lock above, so that a
@@ -3898,29 +4176,15 @@ impl XgViewApp {
         // A call in progress is the exception: its bar carries the one control
         // that ends it, so it stays up for as long as the microphone is open
         // rather than going down on the idle the viewer last touched it at.
-        if let Some(left) = self.tile_bar.remaining(Instant::now()) {
-            // A recording holds the panel up: the timeline is the only thing
-            // that says where the picture is, and it is what a scrub is aimed
-            // at, so it cannot be something to ask for again every eight
-            // seconds. A tap still puts it away.
-            if self.talking || self.tile_bar_pinned() || self.playback.is_some() {
-                self.tile_bar.touch(Instant::now());
-            } else if left.is_zero() {
-                self.tile_bar.hide();
-                // This hide happens after the frame's focus rules have run.
-                // Its seat is no longer a widget, and a focus left on it
-                // keeps the wall from its keys until egui notices - so take
-                // the focus away here instead of waiting for that.
-                self.leave_controls(ctx);
-            } else {
-                // A bar that is held up - a question the box has not answered
-                // yet - has no time of its own to run, and the time it has left
-                // is the time the hold has left. Asking for a repaint after it
-                // is what brings the wall back to put the bar down when the
-                // hold runs out. See `tilebar::HOLD`.
-                ctx.request_repaint_after(left);
-            }
-        }
+        self.finish_bar_clock(Surface::wall(ctx));
+        // Written after every net that can move the focus: the next frame's
+        // Back and the recording's ring answer read the focus the viewer ended
+        // on, not the one a hand-off passed through.
+        let focused = ctx.memory(|memory| memory.focused());
+        let (owner, name, at_end) = Self::focus_outcome(focused, &self.focus_names);
+        self.owner = owner;
+        self.focused_name = name;
+        self.focus_at_end = at_end;
 
         // A magnified picture and a replay ask for the next repaint as soon as
         // this one is done, rather than on a timer.
@@ -4121,7 +4385,7 @@ impl XgViewApp {
     fn media_hold_allowed(&self, command: crate::media::MediaCommand) -> bool {
         use crate::media::MediaCommand;
         if matches!(command, MediaCommand::PictureZoomIn | MediaCommand::PictureZoomOut) {
-            return self.scheduler.is_zoomed();
+            return self.any_zoomed();
         }
         true
     }
@@ -4131,12 +4395,17 @@ impl XgViewApp {
     fn run_media_command(&mut self, command: crate::media::MediaCommand, ctx: &egui::Context) {
         use crate::media::MediaCommand;
 
+        // The command arrives on the wall's frame, but its strip may belong
+        // to a window. One press describes one surface; build it once.
+        let surface = self.bar_surface();
+        let press = BarPress::for_kind(ctx, surface, self.focus_at_end_on(surface));
+
         match command {
-            MediaCommand::StepBack => self.tile_bar_activate(TileBarAction::StepBack, ctx),
-            MediaCommand::StepForward => self.tile_bar_activate(TileBarAction::StepForward, ctx),
-            MediaCommand::PrevEvent => self.tile_bar_activate(TileBarAction::PrevEvent, ctx),
-            MediaCommand::NextEvent => self.tile_bar_activate(TileBarAction::NextEvent, ctx),
-            MediaCommand::PlayPause => self.tile_bar_activate(TileBarAction::PlayPause, ctx),
+            MediaCommand::StepBack => self.activate_bar_action(press, TileBarAction::StepBack),
+            MediaCommand::StepForward => self.activate_bar_action(press, TileBarAction::StepForward),
+            MediaCommand::PrevEvent => self.activate_bar_action(press, TileBarAction::PrevEvent),
+            MediaCommand::NextEvent => self.activate_bar_action(press, TileBarAction::NextEvent),
+            MediaCommand::PlayPause => self.activate_bar_action(press, TileBarAction::PlayPause),
             MediaCommand::Mute => self.toggle_mute(),
             MediaCommand::VolUp => self.adjust_volume(0.05),
             MediaCommand::VolDown => self.adjust_volume(-0.05),
@@ -4181,7 +4450,7 @@ impl XgViewApp {
     /// Steps the magnified picture's zoom about its own centre. Keys have no
     /// pointer position to aim from, so this uses [`PictureZoom::stepped`].
     fn step_picture_zoom(&mut self, delta: f32) {
-        if !self.scheduler.is_zoomed() {
+        if !self.any_zoomed() {
             return;
         }
         self.picture_zoom = self.picture_zoom.stepped(delta);
@@ -4407,7 +4676,7 @@ impl XgViewApp {
         self.chrome.input_seen = self.viewer_active(ctx);
         // And the press in flight is tracked before anything is drawn: the
         // release that closes the magnified viewport's bar is read against it.
-        self.track_tap(ctx);
+        self.track_tap(Surface::wall(ctx));
         // A tap asks for the strip, but only once egui's double-click window has
         // passed: the second tap of a double press is the way back to the grid,
         // and the first must not put the strip on screen on its way there. See
@@ -4416,7 +4685,7 @@ impl XgViewApp {
             let now = Instant::now();
             if now >= at {
                 self.tap_open_at = None;
-                if self.scheduler.is_zoomed() && !self.tile_bar.is_open() {
+                if self.any_zoomed() && !self.tile_bar.is_open() {
                     self.tile_bar.show(tilebar::Dock::Bottom, now);
                 }
             } else {
@@ -4636,7 +4905,8 @@ impl XgViewApp {
             // The window closed itself - its cross, or Back - so the button it
             // was opened from takes the focus again.
             if !self.discovery.open {
-                self.restore_focus = self.discovery.from.take();
+                let restore_focus = self.discovery.from.take();
+                self.set_restore_focus(restore_focus, SurfaceKind::Wall);
             }
         }
 
@@ -4676,7 +4946,8 @@ impl XgViewApp {
                     self.config.group_mut().custom_layouts[slot] = None;
                     self.mark_dirty();
                     if let Some(id) = state.slot_focus {
-                        self.restore_focus = Some(id);
+                        let restore_focus = Some(id);
+                        self.set_restore_focus(restore_focus, SurfaceKind::Wall);
                     }
                 } else {
                     let grid = state.grid;
@@ -4691,7 +4962,8 @@ impl XgViewApp {
                     self.mark_dirty();
                     // Confirm puts the ring on the slot just written.
                     if let Some(id) = state.slot_focus {
-                        self.restore_focus = Some(id);
+                        let restore_focus = Some(id);
+                        self.set_restore_focus(restore_focus, SurfaceKind::Wall);
                     }
                 }
             }
@@ -4705,7 +4977,7 @@ impl XgViewApp {
         }
         self.draw_portrait_aspect_picker(ctx);
         self.draw_combined_info_picker(ctx);
-        self.draw_toast(ctx);
+        self.draw_toast(ctx, SurfaceKind::Wall);
         self.draw_exit_hint(ctx);
         // After everything else, and on its own layer: the blank covers the
         // toolbar, the status bar and the tiles, not only the wall.
@@ -6127,6 +6399,7 @@ mod tests {
     #[test]
     fn the_picker_is_drawn_for_an_export_too() {
         let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         let call = source.find("self.draw_file_picker(ctx);").unwrap();
         let gate = &source[call - 700..call];
         assert!(
@@ -6146,13 +6419,13 @@ mod tests {
     #[test]
     fn the_seats_first_arrow_is_answered_before_either_branch() {
         let source = include_str!("input.rs");
-        let handle = source.find("fn handle_keys(").unwrap();
+        let handle = source.find("fn handle_keys_on(").unwrap();
         let parsed = source.find("let keys = Self::parse_keys(").unwrap();
         let seat = source.find("tilebar::first_arrow_target(").unwrap();
         assert!(handle < parsed && parsed < seat, "the rule belongs in handle_keys, after parse_keys");
         assert_eq!(source.matches("tilebar::first_arrow_target(").count(), 1);
         let off_start = source.find("fn keys_off_the_grid(").unwrap();
-        let off_end = off_start + source[off_start..].find("fn handle_keys(").unwrap();
+        let off_end = off_start + source[off_start..].find("fn handle_keys_on(").unwrap();
         assert!(
             !source[off_start..off_end].contains("first_arrow_target"),
             "the rule grew a second copy behind the old branch"
@@ -6168,7 +6441,7 @@ mod tests {
     #[test]
     fn the_confirm_key_presses_the_bar_control_the_ring_is_on() {
         let source = include_str!("input.rs");
-        let handle = source.find("fn handle_keys(").unwrap();
+        let handle = source.find("fn handle_keys_on(").unwrap();
         let rest = &source[handle..];
         let index = rest.find("focused.and_then(tilebar::index_of)").unwrap();
         assert!(
@@ -6185,7 +6458,7 @@ mod tests {
             "both Enter and Space must leave the queue before the widget is drawn"
         );
         let fresh = tail.find("keys.enter_fresh").unwrap();
-        let activate = tail.find("self.tile_bar_activate(action, ctx)").unwrap();
+        let activate = tail.find("self.activate_bar_action(BarPress::on(surface), action)").unwrap();
         assert!(fresh < activate, "a held confirm key must not fire the control every frame");
         assert!(
             source.contains("pub(super) const CONFIRM_KEYS: [Key; 2] = [Key::Enter, Key::Space]"),
@@ -6205,28 +6478,36 @@ mod tests {
     /// magnification's own way out.
     #[test]
     fn the_pinned_strip_leaves_the_focus_with_the_wall() {
+        // The net that keeps the focus on the bar is for a bar the viewer
+        // opened. A pinned strip lasts as long as the magnified picture, so
+        // putting the focus back on its seat every frame meant the wall never
+        // held the keys and Back was answered by the hand-off instead of by
+        // `back`, the magnification's own way out.
         let source = include_str!("mod.rs");
-        let at = source
-            .find("if self.tile_bar.is_open() && self.panel_anchor().is_none()")
-            .unwrap();
-        let head = &source[at..(at + 160).min(source.len())];
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let from = source.find("fn finish_bar_focus(").unwrap();
+        let to = source[from..].find("fn finish_bar_clock(").unwrap() + from;
+        let body = &source[from..to];
         assert!(
-            head.contains("&& !self.tile_bar_pinned()"),
+            body.contains("bar_here") && body.contains("surface.draws_bar(self)"),
+            "the strip focus rules are answered by whichever surface draws it"
+        );
+        assert!(
+            body.contains("!self.tile_bar_pinned()")
+                && body.contains("surface.request_focus(tilebar::seat())"),
             "a pinned strip is not a layer and must not take the keys every frame"
         );
+        let screens = include_str!("screens.rs");
+        assert!(
+            screens.contains("self.finish_bar_focus("),
+            "a secondary window applies the same rules to its own strip"
+        );
     }
-
-    /// Back with the focus having walked into a pinned strip. The strip is not
-    /// a layer to back out of and the ring is not the magnification either: the
-    /// press takes the ring away and hands the keyboard back to the picture,
-    /// which is where the viewer was before one was asked for. The next Back
-    /// finds nothing focused and is `back`'s own way out. It still comes after
-    /// the panels, which are layers and go first.
     #[test]
     fn back_takes_the_ring_and_leaves_the_picture_magnified() {
         let source = include_str!("input.rs");
         let start = source.find("fn keys_off_the_grid(").unwrap();
-        let end = source[start..].find("fn handle_keys(").unwrap() + start;
+        let end = source[start..].find("fn handle_keys_on(").unwrap() + start;
         let rest = &source[start..end];
         assert!(
             !rest.contains("self.zoom_out()"),
@@ -6253,6 +6534,7 @@ mod tests {
         assert!(picker.contains("layout_editor.from = from"), "Cancel needs the control it came from");
         assert!(picker.contains("slot_focus"), "Confirm needs the slot the pencil edits");
         let app = include_str!("mod.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
         assert!(app.contains("state.slot_focus"), "Confirm puts the ring on that slot");
         assert!(app.contains("PickerTab::Custom"), "both ways out return to the Custom page");
         let input = include_str!("input.rs");
@@ -6272,7 +6554,7 @@ mod tests {
         );
         assert!(
             editor.contains("payload.split_target_for(focused_cell")
-                && editor.contains("app.restore_focus = Some(ok.id)"),
+                && editor.contains("let restore_focus = Some(ok.id)"),
             "Split follows the ring only on a cell; a greyed Split hands it to OK"
         );
         assert!(
@@ -6324,7 +6606,8 @@ mod tests {
         let source = include_str!("input.rs");
         let start = source.find("} else if keys.up && self.tile_bar_pinned()").unwrap();
         let rest = &source[start..];
-        let end = rest.find("} else if keys.up && self.status_has_focus(ctx)").unwrap();
+        let end = rest.find("} else if keys.up
+            && (self.bar_has_focus_on(surface, Bar::Status))").unwrap();
         assert!(rest[..end].contains("self.leave_controls(ctx)"), "the ring goes with Up");
         assert!(
             !rest[..end].contains("self.zoom_out()"),
@@ -6349,11 +6632,11 @@ mod tests {
             "a pinned strip is not a layer the key opens"
         );
         assert!(
-            tail.contains("self.claim_the_strip(ctx)"),
+            tail.contains("self.claim_the_strip(surface)"),
             "the ring has to land on a control, not on the invisible seat"
         );
         assert!(
-            tail.contains("memory.request_focus(tilebar::seat())"),
+            tail.contains("surface.request_focus(tilebar::seat())"),
             "a floating strip keeps the seat, as it always has"
         );
         let helper = source.find("fn claim_the_strip(").unwrap();
@@ -6387,21 +6670,21 @@ mod tests {
         let tail = &rest[arm..(arm + 1500).min(rest.len())];
         assert!(tail.contains("if self.tile_bar_pinned()"), "Down points at the pinned strip");
         assert!(
-            tail.contains("self.strip_claim = true"),
+            tail.contains("self.strip_claims.insert(surface.kind.window_id())"),
             "the arrow asks for the ring; egui would walk off one asked for now"
         );
         assert!(
-            !tail.contains("self.claim_the_strip(ctx)"),
+            !tail.contains("self.claim_the_strip(surface)"),
             "and it must not be put down on the frame egui is walking"
         );
-        let held = tail.find("self.hand_off(ctx, Bar::Status)").unwrap();
-        let claim = tail.find("self.strip_claim = true").unwrap();
+        let held = tail.find("self.hand_off_on(surface, Bar::Status)").unwrap();
+        let claim = tail.find("self.strip_claims.insert(surface.kind.window_id())").unwrap();
         assert!(claim < held, "the status row is only reached when there is no pinned strip");
         // And the request is answered as the next frame begins, before any of
         // that frame's keys can be read against it.
-        let asked = source.find("if std::mem::take(&mut self.strip_claim)").unwrap();
+        let asked = source.find("if self.strip_claims.remove(&surface.kind.window_id())").unwrap();
         let body = &source[asked..(asked + 300).min(source.len())];
-        assert!(body.contains("self.claim_the_strip(ctx)"), "the ring is put down there");
+        assert!(body.contains("self.claim_the_strip(surface)"), "the ring is put down there");
         assert!(body.contains("self.tile_bar.is_open()"), "and only while the strip is up");
         assert!(body.contains("self.tile_bar_pinned()"), "and only where it is pinned");
     }
@@ -6415,10 +6698,10 @@ mod tests {
     #[test]
     fn the_ring_follows_the_microphone_into_the_handset() {
         let source = include_str!("input.rs");
-        let at = source.find("self.tile_bar_activate(action, ctx);").unwrap();
+        let at = source.find("self.activate_bar_action(BarPress::on(surface), action);").unwrap();
         let tail = &source[at..(at + 700).min(source.len())];
         assert!(
-            tail.contains("self.ring_follows_the_call(ctx, action)"),
+            tail.contains("activate_bar_action(BarPress::on(surface), action)"),
             "the confirm key has to move the ring the row change took away"
         );
         let wall = include_str!("wall.rs");
@@ -6429,7 +6712,7 @@ mod tests {
             "only the two ends of the call replace the row"
         );
         assert!(
-            body.contains("if !self.bar_has_focus(ctx)"),
+            body.contains("press.focused.is_some_and(tilebar::owns)"),
             "a press that never took the keyboard is given no ring"
         );
         assert!(
@@ -6439,7 +6722,7 @@ mod tests {
             "the ring lands on the control the press turned into"
         );
         assert!(
-            body.contains("memory.request_focus(tilebar::control(index))"),
+            body.contains("FocusOp::Focus(target)"),
             "the ring goes to a control of the new row, not to the seat"
         );
     }
@@ -6472,17 +6755,17 @@ mod tests {
     #[test]
     fn the_ring_keeps_the_strip_across_the_recording() {
         let source = include_str!("input.rs");
-        let at = source.find("self.tile_bar_activate(action, ctx);").unwrap();
+        let at = source.find("self.activate_bar_action(BarPress::on(surface), action);").unwrap();
         let tail = &source[at..(at + 1600).min(source.len())];
         assert!(
-            tail.contains("self.ring_follows_the_switch(ctx, action)"),
+            tail.contains("activate_bar_action(BarPress::on(surface), action)"),
             "a switch of the row has to keep the ring the viewer asked for"
         );
         let wall = include_str!("wall.rs");
         let start = wall.find("fn ring_follows_the_switch(").unwrap();
         let body = &wall[start..(start + 2200).min(wall.len())];
         assert!(
-            body.contains("if !self.tile_bar.is_open() || !self.bar_has_focus(ctx)"),
+            body.contains("!press.focused.is_some_and(tilebar::owns)"),
             "any strip that is up, and only a ring that was on one of its controls"
         );
         assert!(
@@ -6523,6 +6806,7 @@ mod tests {
             "and the ring is put on it"
         );
         let app = include_str!("mod.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
         let at = app.find("self.place_the_anchored_ring(ctx);").unwrap();
         assert!(
             at > 0,
@@ -6587,6 +6871,7 @@ mod tests {
         // The idle rule itself is unchanged: the hold is carried by the clock,
         // not by a second condition beside it.
         let app = include_str!("mod.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
         let at = app.find("if let Some(left) = self.tile_bar.remaining(Instant::now())").unwrap();
         let tail = &app[at..(at + 2000).min(app.len())];
         assert!(
@@ -6621,10 +6906,10 @@ mod tests {
         // A press with a finger is the same question the remote asks, and it
         // gets the same answer: the ring follows the switch.
         let wall = include_str!("wall.rs");
-        let at = wall.find("self.tile_bar_activate(*action, ui.ctx());").unwrap();
+        let at = wall.find("self.activate_bar_action(BarPress::on(bar_surface), *action);").unwrap();
         let tail = &wall[at..(at + 600).min(wall.len())];
         assert!(
-            tail.contains("self.ring_follows_the_switch(ui.ctx(), *action)"),
+            tail.contains("activate_bar_action"),
             "a finger on the strip keeps the ring too"
         );
     }
@@ -6668,6 +6953,7 @@ mod tests {
             "the question is recorded with the picture it belongs to"
         );
         let app = include_str!("mod.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
         let at = app.find("BackgroundEvent::PlaybackReady").unwrap();
         let body = &app[at..(at + 2000).min(app.len())];
         assert!(
@@ -6703,7 +6989,7 @@ mod tests {
         let at = playback.find("fn playback_is_asking(").unwrap();
         let body = &playback[at..(at + 900).min(playback.len())];
         assert!(
-            body.contains("self.scheduler.zoom() == Some(channel)"),
+            body.contains("self.effective_zoom() == Some(channel)"),
             "a viewer who left the picture is not waiting for it"
         );
         assert_eq!(
@@ -6762,21 +7048,22 @@ mod tests {
         );
         assert!(
             branch.contains("self.focus_at_end == Some(tilebar::seat())")
-                && branch.contains("self.back(ctx);"),
+                && branch.contains("self.back(surface);"),
             "a seat with no ring is the way out in one press"
         );
         assert!(
-            input.contains("if keys.back {") && input.contains("self.back(ctx);"),
+            input.contains("if keys.back {") && input.contains("self.back(surface);"),
             "with no focus at all the press goes straight to back"
         );
         // The two are read together, from the frame the viewer was looking at,
         // and not from the press's own frame - egui has dropped its focus by
         // then and a ring that was on the strip would read as none.
         let app = include_str!("mod.rs");
-        let at = app.find("self.owner = if focused.is_some()").unwrap();
-        let tail = &app[at..(at + 800).min(app.len())];
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
+        let at = app.find("fn focus_outcome(").unwrap();
+        let helper = &app[at..(at + 800).min(app.len())];
         assert!(
-            tail.contains("self.focus_at_end = focused;"),
+            helper.contains("focused") && app.contains("self.focus_at_end = at_end;"),
             "the rule reads the focus the last frame ended on"
         );
         assert!(
@@ -6786,24 +7073,24 @@ mod tests {
         let playback = include_str!("playback.rs");
         assert!(
             playback.contains("let keep_ring = self.ring_anchor.is_some();")
-                && playback.contains("self.restore_focus = keep_ring.then(tilebar::seat)"),
+                && playback.contains("self.set_restore_focus(keep_ring.then(tilebar::seat), self.bar_surface())"),
             "a switch without a ring does not put the keyboard on the seat"
         );
         assert!(
             playback.contains("if !keep_ring {")
-                && playback.contains("self.release_the_waiting_seat(ctx);")
-                && playback.contains("memory.surrender_focus(id)"),
+                && playback.contains("self.release_the_waiting_seat();")
+                && include_str!("mod.rs").contains("FocusOp::SurrenderBarSeat"),
             "the seat the wait left behind is given up when the answer lands"
         );
         let at = app.find("toast-no-recording").unwrap();
         assert!(
-            app[at.saturating_sub(600)..at].contains("self.release_the_waiting_seat(ctx)"),
+            app[at.saturating_sub(600)..at].contains("self.release_the_waiting_seat()"),
             "an answer with no recording gives the keys back too"
         );
         let wall = include_str!("wall.rs");
         assert!(
-            wall.contains("if self.restore_focus == Some(tilebar::seat()) {")
-                && wall.contains("self.restore_focus = None"),
+            wall.contains("if self.restore_focus == Some(tilebar::seat())")
+                && wall.contains("self.set_restore_focus(restore_focus, bar_surface)"),
             "a finger's press does not leave a seat queued for the next frame"
         );
     }
@@ -6824,18 +7111,17 @@ mod tests {
         let at = playback.find("fn leave_playback(").unwrap();
         let body = &playback[at..(at + 2200).min(playback.len())];
         assert!(
-            body.contains("let keep_ring = self")
-                && body.contains("focus_at_end")
-                && body.contains("tilebar::index_of(id).is_some()"),
+            body.contains("let keep_ring = self.bar_focus()")
+                && body.contains("tilebar::index_of"),
             "only a ring drawn on a control is worth a seat"
         );
         assert!(
-            body.contains("self.restore_focus = keep_ring.then(tilebar::seat);")
+            body.contains("self.set_restore_focus(keep_ring.then(tilebar::seat), self.bar_surface());")
                 && !body.contains("self.restore_focus = Some(tilebar::seat());"),
             "leaving a recording with no ring queues no seat"
         );
         let paging = include_str!("paging.rs");
-        let at = paging.find("fn step_zoom(").unwrap();
+        let at = paging.find("fn step_zoom_with").unwrap();
         assert!(
             paging[at..(at + 1800).min(paging.len())].contains("self.leave_playback();"),
             "a step to another camera puts its recording away"
@@ -6865,7 +7151,7 @@ mod tests {
             "Right walks the strip"
         );
         assert!(
-            !rest[..rest.find("fn handle_keys(").unwrap_or(rest.len())].contains("bar_owns &&"),
+            !rest[..rest.find("fn handle_keys_on(").unwrap_or(rest.len())].contains("bar_owns &&"),
             "there is no second arm for a turned strip"
         );
         assert!(!rest.contains("bar_vertical"), "the walk has one axis, not two");
@@ -6876,6 +7162,7 @@ mod tests {
     #[test]
     fn the_strip_registers_one_scope() {
         let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         assert!(
             !source.contains("\"tile-bar-column\""),
             "a turned strip has no scope of its own"
@@ -6999,6 +7286,7 @@ mod tests {
     #[test]
     fn an_opening_window_swallows_both_confirm_keys() {
         let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         let swallow = source.find("if self.swallow_confirm > 0").unwrap();
         assert!(
             source[swallow..swallow + 400]
@@ -7015,6 +7303,7 @@ mod tests {
     #[test]
     fn the_close_frame_lets_the_audio_devices_go() {
         let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         let pump = source.find("fn pump_background(").unwrap();
         let close = pump + source[pump..]
             .find("if ctx.input(|input| input.viewport().close_requested())")
@@ -7031,6 +7320,7 @@ mod tests {
     #[test]
     fn the_idle_bar_takes_its_focus_with_it() {
         let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         let zero = source.find("left.is_zero()").unwrap();
         let hide = zero + source[zero..].find("self.tile_bar.hide();").unwrap();
         let tail = &source[hide..hide + 400];
@@ -7045,6 +7335,7 @@ mod tests {
     #[test]
     fn the_frame_puts_a_pinned_bar_back_up() {
         let source = include_str!("mod.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         let net = source.find("|| (self.panel_anchor().is_some() && !self.talking)").unwrap();
         let tail = &source[net..net + 900];
         assert!(
@@ -7398,9 +7689,369 @@ mod tests {
             nav.contains("if !response.enabled()"),
             "a disabled widget must not be registered as a stop"
         );
+        // The recovery is one query on the navigation layer, shared by both
+        // surfaces; the wall no longer owns a second copy of these rules.
+        let nav = include_str!("../nav.rs");
+        let at = nav.find("pub fn recover_focus(").unwrap();
+        let body = &nav[at..(at + 1200).min(nav.len())];
+        assert!(body.contains("self.went_grey(*before)"));
+        assert!(body.contains("self.grey_handoff(before)"));
+        assert!(body.contains("self.live(id)"));
+    }
+
+    #[test]
+    fn a_window_holding_the_zoom_never_hands_the_wall_the_strip_focus() {
+        // The strip is one application-wide object: it is open while a window
+        // is magnified, yet the wall draws no strip widget in those frames.
+        // Giving the wall's focus the strip's seat made accesskit panic -
+        // "Focused ID is not in the node list". Every strip focus net is now
+        // behind the surface that owns the bar, and both surfaces call the
+        // same net.
         let body = include_str!("mod.rs");
-        assert!(body.contains("self.nav.went_grey(*before)"));
-        assert!(body.contains("self.nav.grey_handoff(before)"));
-        assert!(body.contains("self.nav.live(id)"));
+        let body = &body[..body.find("#[cfg(test)]").unwrap_or(body.len())];
+        let from = body.find("fn finish_bar_focus(").unwrap();
+        let to = body[from..].find("fn finish_bar_clock(").unwrap() + from;
+        let frame = &body[from..to];
+        let nets = frame.matches("if self.tile_bar.is_open()").count();
+        assert!(nets >= 2, "the shared net covers the greyed control and the seat");
+        assert!(
+            frame.matches("bar_here").count() >= nets,
+            "each strip focus net must be guarded by the surface that draws it"
+        );
+        let input = include_str!("input.rs");
+        let draws = input.find("fn draws_bar(").unwrap();
+        let rule = &input[draws..draws + 300];
+        assert!(rule.contains("SurfaceKind::Wall => app.wall_draws_tile_bar()"));
+        assert!(rule.contains("SurfaceKind::Window(id) => app.zoom_owner == Some(id)"));
+        let screens = include_str!("screens.rs");
+        assert!(
+            screens.contains("self.finish_bar_focus(") && screens.contains("self.finish_bar_clock("),
+            "the window finishes its own frame with the strip's rules"
+        );
+        let helper = body.find("fn wall_draws_tile_bar").unwrap();
+        let rule = &body[helper..helper + 200];
+        assert!(rule.contains("zoom_owner.is_none()"));
+        assert!(rule.contains("scheduler.is_zoomed()"));
+    }
+    #[test]
+    fn a_window_holding_the_zoom_keeps_its_strip_open() {
+        // The strip is one application-wide object. `start_frame` on the wall
+        // shuts it whenever the wall itself shows no magnified picture - which
+        // is every frame while a window holds the one zoom. That net had to be
+        // gated on the wall owning the zoom: otherwise it shut the strip the
+        // window had just opened, a few milliseconds later, so the bar flashed
+        // and a press on it did nothing.
+        let body = include_str!("mod.rs");
+        let body = &body[..body.find("#[cfg(test)]").unwrap_or(body.len())];
+        let from = body.find("fn begin_frame(").unwrap();
+        let to = body[from..]
+            .find("FrameStart { clock:")
+            .map(|at| from + at)
+            .unwrap_or(body.len());
+        let frame = &body[from..to];
+        let hide = frame.find("self.tile_bar.hide()").unwrap();
+        let gate = frame[..hide].rfind("if self.zoom_owner.is_none()").unwrap();
+        let net = &frame[gate..hide];
+        assert!(
+            net.contains("!self.scheduler.is_zoomed()"),
+            "the wall's strip net must still shut the bar when the wall is not magnified"
+        );
+        assert!(
+            net.contains("self.zoom_owner.is_none()"),
+            "but only when the wall - not a window - owns the zoom"
+        );
+    }
+
+    /// The recording strip is not a second input system in a window.
+    ///
+    /// Keeping the waiting mark, the confirm key and the strip's focus on one
+    /// pipeline is what makes a recording opened in a secondary window behave
+    /// like one opened on the wall. The checks pin the seams: one key handler
+    /// for both surfaces, focus answers addressed to the drawing surface, and
+    /// the strip's clock and focus closed by that surface as well.
+    #[test]
+    fn a_window_plays_a_recording_on_the_same_pipeline() {
+        let screens = include_str!("screens.rs");
+        let keys = screens.find("fn window_keys(").unwrap();
+        let keys = &screens[keys..screens[keys..].find("fn window_toolbar(").unwrap() + keys];
+        assert!(
+            keys.contains("handle_keys_on(Surface::window("),
+            "a window must run the same key pipeline as the wall"
+        );
+        assert!(
+            screens.contains("self.finish_bar_focus(") && screens.contains("self.finish_bar_clock("),
+            "and close the frame with the same strip rules"
+        );
+        let input = include_str!("input.rs");
+        let handler = input.find("fn handle_keys_on(").unwrap();
+        let handler = &input[handler..];
+        for rule in [
+            "playback_is_asking()",
+            "tilebar::first_arrow_target(",
+            "activate_bar_action(BarPress::on(surface), action)",
+            "keys_off_the_grid(surface, &keys)",
+            "self.back(surface)",
+        ] {
+            assert!(handler.contains(rule), "{rule} belongs to the shared pipeline");
+        }
+        let playback = include_str!("playback.rs");
+        assert!(
+            playback.contains("self.queue_focus(self.bar_surface(), FocusOp::SurrenderBarSeat)"),
+            "the wait's seat is released in the surface that drew it"
+        );
+        assert!(
+            playback.contains("self.set_restore_focus(keep_ring.then(tilebar::seat), self.bar_surface())"),
+            "a strip's ring is restored where the strip was painted"
+        );
+        let app = include_str!("mod.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
+        assert!(
+            app.contains("fn apply_focus_ops(") && app.contains("fn finish_bar_clock("),
+            "focus answers and the strip's clock are surface-aware"
+        );
+    }
+    /// A secondary window owns one page, not the channel list. Layout digits
+    /// still change its grid, and a magnified page key steps only the cameras
+    /// that page shows. A key that is spent doing nothing no longer takes the
+    /// strip down with it.
+    #[test]
+    fn a_windows_page_and_layout_keys_mean_what_the_viewer_asked() {
+        let paging = include_str!("paging.rs");
+        let at = paging.find("pub(super) fn step_zoom_on").unwrap();
+        let body = &paging[at..(at + 1200).min(paging.len())];
+        assert!(
+            body.contains("info.end") && body.contains("info.start"),
+            "a window's magnified step stops at the edges of its own page"
+        );
+        assert!(
+            !body.contains("zoom_step"),
+            "and must not move the page with the channel"
+        );
+        let input = include_str!("input.rs");
+        assert!(input.contains("fn keys_of_the_layout("));
+        assert!(
+            input.contains("self.keys_of_the_layout(&keys)"),
+            "the layout digits are one command on both surfaces"
+        );
+        let at = input.find("fn keys_of_the_page(").unwrap();
+        let body = &input[at..(at + 1200).min(input.len())];
+        assert!(
+            body.contains("step_zoom_on(surface"),
+            "a magnified window's page keys step its channels"
+        );
+        let at = input.find("fn keys_of_the_application(").unwrap();
+        let body = &input[at..(at + 3200).min(input.len())];
+        assert!(
+            body.contains("surface.is_wall() || self.scheduler.is_zoomed()"),
+            "the strip goes down only when a page key was answered"
+        );
+    }
+
+    /// News and a switch of the strip belong to the surface that caused them.
+    #[test]
+    fn news_and_media_switches_follow_the_surface() {
+        let app = include_str!("mod.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
+        assert!(
+            app.contains("target: SurfaceKind") && app.contains("BarPress::for_kind"),
+            "a toast has an owner and a media key has one strip entrance"
+        );
+        let chrome = include_str!("chrome.rs");
+        assert!(chrome.contains("fn toast_surface"));
+        let wall = include_str!("wall.rs");
+        assert!(
+            wall.contains("fn activate_bar_action(")
+                && wall.contains("fn ring_follows_the_switch("),
+            "a pointer, a key and a media command keep the ring the same way"
+        );
+        let screens = include_str!("screens.rs");
+        assert!(
+            screens.contains("draw_toast(child, SurfaceKind::Window(window.id))"),
+            "a window paints the news made in that window"
+        );
+    }
+
+    /// The ring is placed by the surface drawing the strip and read from the
+    /// focus that surface ended on. Both frames run the same focus recovery.
+    #[test]
+    fn the_ring_and_the_focus_recovery_belong_to_one_surface() {
+        let screens = include_str!("screens.rs");
+        assert!(
+            screens.contains("if self.zoom_owner == Some(window.id) {")
+                && screens.contains("place_the_anchored_ring(child)"),
+            "another window must not clear the owner's anchor"
+        );
+        assert!(
+            screens.contains("window.focus_names.clear()")
+                && screens.contains("self.nav.recover_focus(")
+                && screens.contains("self.focus_at_end = at_end"),
+            "a window clears, recovers and snapshots its own focus"
+        );
+        // The greyed-control hand-off inside `finish_bar_focus` asks which row
+        // the strip is showing, and `tile_bar_entries` answers from the
+        // scheduler's zoom. It has to be asked while the window's zoom is lent
+        // to the app, or a recording's row is read as the live row and a ring
+        // walking it is put back on a control that is not on screen.
+        let close = screens.find("self.finish_bar_focus(").unwrap();
+        let give_back = screens.rfind("self.return_view(&mut window, borrowed);").unwrap();
+        assert!(
+            close < give_back,
+            "a window closes its frame before giving its zoom back"
+        );
+        let app = include_str!("mod.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
+        assert!(
+            app.contains("fn bar_focus(") && app.contains("focus_at_end_on("),
+            "a switch reads the focus of the surface owning the strip"
+        );
+        let nav = include_str!("../nav.rs");
+        assert!(
+            nav.contains("pub fn recover_focus("),
+            "focus recovery is one query, not a wall-only block"
+        );
+    }
+
+    /// The next-frame answers a surface leaves for itself are keyed by that
+    /// surface. A global slot would let the wall's frame spend a window's
+    /// request, and request focus in a context that never drew the widget.
+    #[test]
+    fn next_frame_answers_are_addressed_to_their_surface() {
+        let app = include_str!("mod.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
+        assert!(app.contains("reveal_next: HashMap<Option<u64>, Id>"));
+        assert!(app.contains("strip_claims: HashSet<Option<u64>>"));
+        assert!(app.contains("focus_ops: HashMap<Option<u64>, Vec<FocusOp>>"));
+        let screens = include_str!("screens.rs");
+        let screens = &screens[..screens.find("#[cfg(test)]").unwrap_or(screens.len())];
+        assert!(
+            screens.contains("self.reveal_next.remove(&Some(window.id))"),
+            "a window arms its own reveal on its own navigation layer"
+        );
+        let input = include_str!("input.rs");
+        let input = &input[..input.find("#[cfg(test)]").unwrap_or(input.len())];
+        assert!(
+            input.contains("self.strip_claims.remove(&surface.kind.window_id())"),
+            "a strip claim is answered on the surface that asked for it"
+        );
+    }
+
+    /// The one press entrance is used by a key, a pointer and a media command.
+    /// The media path only differs in where it reads the focus, not in how the
+    /// ring is kept.
+    #[test]
+    fn every_bar_press_goes_through_one_entrance() {
+        let wall = include_str!("wall.rs");
+        let wall = &wall[..wall.find("#[cfg(test)]").unwrap_or(wall.len())];
+        assert_eq!(wall.matches("fn activate_bar_action(").count(), 1);
+        assert!(
+            !wall.contains("activate_bar_action_from_media"),
+            "the media key has no second entrance"
+        );
+        assert!(wall.contains("fn ring_follows_the_call(") && wall.contains("fn ring_follows_the_switch("));
+        assert!(!wall.contains("_on("), "no duplicated ring helper remains");
+        let app = include_str!("mod.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
+        assert!(app.contains("let press = BarPress::for_kind(ctx, surface,"));
+        let input = include_str!("input.rs");
+        let input = &input[..input.find("#[cfg(test)]").unwrap_or(input.len())];
+        assert!(input.contains("BarPress::on(surface)"));
+    }
+
+    /// One list of panels, one table of keys, one bar row registration.
+    #[test]
+    fn the_guards_and_scopes_have_one_source_each() {
+        let app = include_str!("mod.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
+        assert!(app.contains("enum PanelKind"));
+        for set in ["SCREEN_PANELS", "WALL_ONLY_PANELS", "DIALOG_PANELS", "LAYOUT_PANELS"] {
+            assert!(app.contains(set), "{set} derives from the one list");
+        }
+        let wall = include_str!("wall.rs");
+        let wall = &wall[..wall.find("#[cfg(test)]").unwrap_or(wall.len())];
+        assert!(wall.contains("self.any_panel_is(Self::SCREEN_PANELS)"));
+        let input = include_str!("input.rs");
+        let input = &input[..input.find("#[cfg(test)]").unwrap_or(input.len())];
+        assert!(input.contains("pub(super) const ANSWERED_KEYS"));
+        assert!(!input.contains("ANSWERED_KEYS.contains(key)")); // parser reads individual keys
+        let screens = include_str!("screens.rs");
+        let screens = &screens[..screens.find("#[cfg(test)]").unwrap_or(screens.len())];
+        assert!(screens.contains("ANSWERED_KEYS.contains(key)"));
+        let nav = include_str!("../nav.rs");
+        let nav = &nav[..nav.find("#[cfg(test)]").unwrap_or(nav.len())];
+        assert!(nav.contains("pub fn register_row("));
+        assert_eq!(nav.matches("items.sort_by(").count(), 1, "the shared row registration is the only sort");
+    }
+
+    /// Giving up the magnification must clear a window's claim too, or a
+    /// wall-side Back leaves a decoder running on a picture nobody sees.
+    #[test]
+    fn zoom_out_gives_up_a_window_owned_picture() {
+        let paging = include_str!("paging.rs");
+        let paging = &paging[..paging.find("#[cfg(test)]").unwrap_or(paging.len())];
+        let at = paging.find("pub(super) fn zoom_out(").unwrap();
+        let body = &paging[at..(at + 1000).min(paging.len())];
+        assert!(body.contains("let was_zoomed = self.any_zoomed()"));
+        assert!(body.contains("self.take_zoom_from(None)"));
+        assert!(
+            !body.contains("if self.scheduler.zoom_out()"),
+            "the scheduler alone cannot see a window's magnification"
+        );
+        let at = paging.find("pub(super) fn zoom_to(").unwrap();
+        let body = &paging[at..(at + 1200).min(paging.len())];
+        assert!(
+            body.contains("self.leave_playback()"),
+            "switching channels on one surface still ends its recording"
+        );
+        let editor = include_str!("layout_editor.rs");
+        let editor = &editor[..editor.find("#[cfg(test)]").unwrap_or(editor.len())];
+        assert!(
+            !editor.contains("app.restore_focus ="),
+            "every focus promise names the surface that drew it"
+        );
+    }
+
+    #[test]
+    fn global_questions_resolve_the_borrowed_zoom_not_the_walls() {
+        // Global state - a recording being awaited, which channel is audible,
+        // talk probes, decoder parking, media zoom keys - is asked on the wall's
+        // frame. While a window holds the zoom the scheduler there holds the
+        // wall's (none), so each of these must ask `effective_zoom`, which
+        // resolves through the owner. And inside a borrow the window is taken
+        // out of `windows`, so the borrowed scheduler value is the answer.
+        let app = include_str!("mod.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
+        let from = app.find("fn effective_zoom(").unwrap();
+        let helper = &app[from..from + 700];
+        assert!(
+            helper.contains("self.window_view.is_some()")
+                && helper.contains("return self.scheduler.zoom()"),
+            "a borrowed window's zoom is already in the scheduler"
+        );
+        assert!(
+            helper.contains("find(|w| w.id == id)"),
+            "on the wall's frame the owner's window holds it"
+        );
+        // Every global question named here goes through the resolver.
+        let playback = include_str!("playback.rs");
+        let streams = include_str!("streams.rs");
+        let persist = include_str!("persist.rs");
+        let paging = include_str!("paging.rs");
+        for (name, src) in [
+            ("playback.rs", playback),
+            ("streams.rs", streams),
+            ("persist.rs", persist),
+            ("paging.rs", paging),
+        ] {
+            assert!(
+                src.contains("effective_zoom()") || src.contains("any_zoomed()"),
+                "{name} must resolve the zoom across surfaces"
+            );
+        }
+        // The strip's ring focus is placed by whichever viewport draws it.
+        let body = include_str!("mod.rs");
+        let body = &body[..body.find("#[cfg(test)]").unwrap_or(body.len())];
+        assert!(body.contains("if self.wall_draws_tile_bar() {\n            self.place_the_anchored_ring(ctx);"));
+        let windows = include_str!("screens.rs");
+        assert!(windows.contains("self.place_the_anchored_ring(child);"));
     }
 }

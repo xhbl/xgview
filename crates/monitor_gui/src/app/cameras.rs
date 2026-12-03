@@ -91,7 +91,7 @@ impl XgViewApp {
         // A recording belongs to a camera of the group being left; the group
         // arriving has its own, and nothing of the old one is drawn here.
         self.leave_playback();
-        self.scheduler.zoom_out();
+        self.zoom_out();
         let (layout, page, focus) = self.config.group().view(self.orientation.is_portrait());
         // The length of the group first: `set_page` and `set_focus` keep to the
         // grid that is there, and a group that arrived with more cameras than
@@ -721,7 +721,7 @@ impl XgViewApp {
         // one is spent - and the row it is on has to be brought into view. The
         // reveal is armed here and made next frame, as the button is drawn
         // again. See `reveal_next`.
-        self.reveal_next = Some(follow);
+        self.reveal_next.insert(None, follow);
         ui.ctx().memory_mut(|memory| memory.request_focus(follow));
     }
 
@@ -732,7 +732,8 @@ impl XgViewApp {
             return false;
         };
         self.reorder_focus = false;
-        self.restore_focus = self.reorder_trigger_anchor;
+        let restore_focus = self.reorder_trigger_anchor;
+        self.set_restore_focus(restore_focus, SurfaceKind::Wall);
         if !self.config.apply_order(&order) {
             return false;
         }
@@ -749,7 +750,8 @@ impl XgViewApp {
             return;
         }
         self.reorder_focus = false;
-        self.restore_focus = self.reorder_trigger_anchor;
+        let restore_focus = self.reorder_trigger_anchor;
+        self.set_restore_focus(restore_focus, SurfaceKind::Wall);
     }
 }
 

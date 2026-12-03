@@ -40,7 +40,7 @@
 
 use std::collections::HashMap;
 
-use egui::{Context, EventFilter, Id, Response};
+use egui::{Context, EventFilter, Id, Rect, Response};
 
 /// How far [`Nav::enter`] follows exits through scopes that drew nothing.
 const MAX_EXITS: usize = 8;
@@ -569,6 +569,58 @@ impl Nav {
             self.grey_handoff(id)
         } else {
             Some(id)
+        }
+    }
+
+    /// The control a frame should put the focus back on when it has none.
+    ///
+    /// One answer for both surfaces: a control that greyed out hands on to its
+    /// live neighbour, an Enter that confirmed a form hands on to the next
+    /// control in its scope, and with neither the control that held the focus
+    /// as the frame began - or the panel's anchor - takes it back. Returns the
+    /// control, if there is one; the caller asks its own context for the focus.
+    pub fn recover_focus(
+        &self,
+        ctx: &Context,
+        focus_before: Option<Id>,
+        file_dialog_open: bool,
+        anchor: Option<Id>,
+    ) -> Option<Id> {
+        if ctx.memory(|memory| memory.focused()).is_some() {
+            return None;
+        }
+        let grey_next = focus_before
+            .filter(|before| self.went_grey(*before))
+            .and_then(|before| self.grey_handoff(before));
+        // The file picker keeps its own focus rules; only the panels and the
+        // bars hand on from an Enter confirmation.
+        let form_next = if file_dialog_open {
+            None
+        } else if ctx.input(|input| input.key_pressed(egui::Key::Enter)) {
+            focus_before.and_then(|before| self.next_in_scope(before))
+        } else {
+            None
+        };
+        if let Some(next) = grey_next.or(form_next).and_then(|id| self.live(id)) {
+            return Some(next);
+        }
+        if file_dialog_open {
+            return None;
+        }
+        focus_before
+            .and_then(|id| self.live(id))
+            .filter(|id| self.owns_now(*id))
+            .or_else(|| anchor.and_then(|id| self.live(id)))
+    }
+
+    /// Registers a bar's controls after they have been drawn, in visual
+    /// order. A right-to-left group is laid out from the right end backwards,
+    /// so drawing order is not the order the remote walks. The caller keeps
+    /// the sorted list for its own geometry questions.
+    pub fn register_row(&mut self, items: &mut Vec<(Id, Rect)>) {
+        items.sort_by(|(_, left), (_, right)| left.center().x.total_cmp(&right.center().x));
+        for (id, _) in &*items {
+            self.item_id(*id);
         }
     }
 

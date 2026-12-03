@@ -11,13 +11,25 @@ use super::*;
 
 impl XgViewApp {
     pub(super) fn flash(&mut self, text: impl Into<String>, kind: ToastKind) {
-        self.toast = Some(Toast { text: text.into(), kind, at: Instant::now(), center: false });
+        self.toast = Some(Toast {
+            text: text.into(),
+            kind,
+            at: Instant::now(),
+            center: false,
+            target: self.toast_surface(),
+        });
     }
 
     /// [`Self::flash`] in the middle of the screen, for news that belongs to the
     /// picture rather than to a channel - the magnified bar's fit switch.
     pub(super) fn flash_centered(&mut self, text: impl Into<String>, kind: ToastKind) {
-        self.toast = Some(Toast { text: text.into(), kind, at: Instant::now(), center: true });
+        self.toast = Some(Toast {
+            text: text.into(),
+            kind,
+            at: Instant::now(),
+            center: true,
+            target: self.toast_surface(),
+        });
     }
 
     /// Hands the remote's focus from the wall to the top bar.
@@ -195,7 +207,7 @@ impl XgViewApp {
             // asked for, not the menus: the two are the same part of the screen,
             // and one press cannot be both. With the bars on screen their band is
             // their own as it always was.
-            let band_is_a_door = !self.scheduler.is_zoomed() || self.chrome.visible;
+            let band_is_a_door = !self.any_zoomed() || self.chrome.visible;
             input.events.iter().any(|event| {
                 Self::wall_event(bands, self.back_is_a_door(), band_is_a_door, event)
             })
@@ -450,21 +462,33 @@ impl XgViewApp {
     /// every frame. The wall therefore paints it only while nothing is over it,
     /// and the overlay (`draw_overlay_only`) paints it otherwise. One copy, on
     /// the layer that is on top.
-    pub(super) fn draw_toast(&self, ctx: &egui::Context) {
+    /// The surface an action is speaking from. A press made while a window
+    /// is being painted belongs to that window; a background answer belongs
+    /// to whichever surface is showing the magnified picture.
+    fn toast_surface(&self) -> SurfaceKind {
+        self.window_view
+            .map(SurfaceKind::Window)
+            .unwrap_or_else(|| self.bar_surface())
+    }
+
+    pub(super) fn draw_toast(&self, ctx: &egui::Context, target: SurfaceKind) {
         if self.picture_on_layer() {
             return;
         }
-        self.paint_toast(ctx);
+        self.paint_toast(ctx, target);
     }
 
     /// The toast itself, wherever it is being drawn.
     ///
     /// The place it takes is the whole screen's, in either context: the
     /// overlay's frame is the screen too, see `android_surface`.
-    pub(super) fn paint_toast(&self, ctx: &egui::Context) {
+    pub(super) fn paint_toast(&self, ctx: &egui::Context, target: SurfaceKind) {
         let Some(toast) = &self.toast else {
             return;
         };
+        if toast.target != target {
+            return;
+        }
         if toast.at.elapsed() > Duration::from_secs(6) {
             return;
         }

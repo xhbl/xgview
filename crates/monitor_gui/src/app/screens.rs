@@ -14,6 +14,7 @@
 //! in the program has to know a second window exists.
 
 use super::*;
+use super::input::ANSWERED_KEYS;
 
 use monitor_core::workspace::{
     self, Placement, Screen, WindowRect, WindowState, WindowsFile,
@@ -110,9 +111,23 @@ pub(super) struct WallWindow {
     wanted_page: usize,
     page: usize,
     focus: Option<usize>,
+    /// The channel this window has magnified, if any. Only one channel on the
+    /// wall is magnified at a time, and this is where a window keeps its claim:
+    /// it is lent to the shared scheduler while that window is painted, then
+    /// taken back. A press in another window replaces its claim, which is the
+    /// hand-off - the last viewer to magnify owns the picture.
+    zoom: Option<usize>,
     fullscreen: bool,
     slide: Slide,
     nav: Nav,
+    /// A window's focus ring is its own, just as its navigation layer is.
+    /// These travel with `nav` through `borrow_view`: the wall's frame must not
+    /// answer a Back, a status line or a greyed control on the strength of a
+    /// focus that belongs to a viewport it did not draw.
+    owner: Owner,
+    focus_at_end: Option<Id>,
+    focused_name: Option<&'static str>,
+    focus_names: HashMap<Id, &'static str>,
     /// What the title bar last said, so the command is only sent when it
     /// changes.
     title: String,
@@ -212,25 +227,13 @@ fn window_input_wakes_bars(input: &egui::InputState) -> bool {
 /// F1 and F2 are the ones that were missed: the panels they open are the
 /// wall's, but the press arrives in this viewport's own input queue.
 fn window_has_a_key_to_answer(input: &egui::InputState) -> bool {
+    // The gate and the parser read one table. A key the shared pipeline reads
+    // but the gate omits is dropped before `handle_keys_on` can consume it;
+    // F1 and F2 were the ones that were missed.
     input.events.iter().any(|event| {
         matches!(
             event,
-            egui::Event::Key {
-                key: Key::ArrowLeft
-                    | Key::ArrowRight
-                    | Key::ArrowUp
-                    | Key::ArrowDown
-                    | Key::Enter
-                    | Key::Space
-                    | Key::Escape
-                    | Key::Backspace
-                    | Key::BrowserBack
-                    | Key::F1
-                    | Key::F2
-                    | Key::F11,
-                pressed: true,
-                ..
-            }
+            egui::Event::Key { key, pressed: true, .. } if ANSWERED_KEYS.contains(key)
         )
     })
 }
@@ -239,6 +242,23 @@ impl WallWindow {
     /// The page this window is showing, as last clamped to the group's pages.
     pub(super) fn page(&self) -> usize {
         self.page
+    }
+
+    /// The channel this window has magnified, lent to the scheduler while it
+    /// is painted. `view_demands` reads it directly, before any window is
+    /// borrowed, so the planner decodes the picture the viewer will see.
+    pub(super) fn focus_at_end(&self) -> Option<egui::Id> {
+        self.focus_at_end
+    }
+
+    pub(super) fn zoom(&self) -> Option<usize> {
+        self.zoom
+    }
+
+    /// Give up this window's magnification, as happens when another surface
+    /// takes the one picture.
+    pub(super) fn clear_zoom(&mut self) {
+        self.zoom = None;
     }
 
     /// What has to survive a restart: where it stood, whether it was full
@@ -417,6 +437,7 @@ impl WallWindow {
             wanted_page: page,
             page,
             focus: None,
+            zoom: None,
             fullscreen: false,
             slide: Slide::default(),
             // A window walks the same three scopes the wall does - its own
@@ -429,6 +450,10 @@ impl WallWindow {
                 scopes.extend(super::pickers::layout_picker_scopes());
                 Nav::new(&scopes)
             },
+            owner: Owner::Grid,
+            focus_at_end: None,
+            focused_name: None,
+            focus_names: HashMap::new(),
             title: String::new(),
             idle_since: Instant::now(),
             geometry: None,
@@ -626,6 +651,34 @@ impl XgViewApp {
         self.screens.get(index?).map(|screen| screen.scale)
     }
 
+    /// Gives up the one magnification when the surface holding it goes away.
+    ///
+    /// The claim and the recording live in the application, not in the window
+    /// widget. A window closed while its strip was up left both behind: a
+    /// decoder and a server request playing for a screen nobody was watching,
+    /// and an owner pointing at a window that no longer existed, which kept the
+    /// wall's own strip from ever coming back.
+    fn relinquish_window_zoom(&mut self, id: u64) {
+        if self.zoom_owner != Some(id) {
+            return;
+        }
+        // The recording is still the closing surface's when it is stopped:
+        // that is where its focus and its strip were drawn. Clearing the owner
+        // first would answer with the wall's focus and queue a seat for a
+        // viewport that is about to disappear.
+        let wall_focus = self.focus_at_end;
+        self.focus_at_end = None;
+        self.leave_playback();
+        self.focus_at_end = wall_focus;
+        self.focus_ops.remove(&Some(id));
+        self.zoom_owner = None;
+        self.tile_bar.hide();
+        self.zoom_park_at = None;
+        self.needs_sync = true;
+        self.mark_dirty();
+        self.apply_audio();
+    }
+
     /// Closes windows showing pages the group no longer has.
     ///
     /// A layout change can take pages away: 2x2 may need three pages and 3x3
@@ -646,7 +699,8 @@ impl XgViewApp {
                 index += 1;
                 continue;
             }
-            self.windows.remove(index);
+            let gone = self.windows.remove(index).id;
+            self.relinquish_window_zoom(gone);
             for row in &mut self.group_pages {
                 if index < row.len() {
                     row.remove(index);
@@ -669,7 +723,11 @@ impl XgViewApp {
         if self.windows.is_empty() {
             return;
         }
+        let gone = self.windows.iter().map(|window| window.id).collect::<Vec<_>>();
         self.windows.clear();
+        for id in gone {
+            self.relinquish_window_zoom(id);
+        }
         self.active_view = None;
         // Their pages are nobody's now, and the plan has to let them go.
         self.needs_sync = true;
@@ -727,6 +785,11 @@ impl XgViewApp {
     /// recording on it belong to the screen that took them, so a press with a
     /// window in front says where to do it rather than doing it there.
     pub(super) fn magnify_command(&mut self) {
+        // On the desktop a window can hold the one magnification itself: the
+        // picture is drawn in this viewport by the same grid the wall uses.
+        // Android has no per-window surface, so there the key still points the
+        // viewer at the main window.
+        #[cfg(target_os = "android")]
         if self.active_view.is_some() {
             self.flash(monitor_i18n::tr("window-zoom-hint"), ToastKind::Info);
             return;
@@ -1044,6 +1107,21 @@ impl XgViewApp {
                 // The close also locks the arrows away from egui's own focus
                 // walk, which otherwise takes them before `window_keys`.
                 window.nav.begin();
+                // A reveal asked for at this window's frame end is armed on
+                // this window's own layer. The wall's `route_keys` only ever
+                // took a global reveal, so a control given the focus here was
+                // never scrolled into view.
+                if let Some(next) = self.reveal_next.remove(&Some(window.id)) {
+                    window.nav.arm_reveal(next);
+                }
+                // The wall clears its names as its keys begin; a window must
+                // do the same or the status line keeps naming controls that
+                // left the strip several recordings ago.
+                window.focus_names.clear();
+                // Focus answers that arrived on the wall's frame are applied
+                // here, in the context that actually drew their widgets.
+                let surface = Surface::window(child, window.id);
+                self.apply_focus(surface);
                 // Anything the wall decided from outside: a window cannot be
                 // moved from another window's frame, so it is asked here, in
                 // the order the decisions were made.
@@ -1175,11 +1253,23 @@ impl XgViewApp {
                     child.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
                     window.title = title;
                 }
+                // A press in this viewport is a press in the application: the
+                // tap that opens or takes down the magnified strip is read from
+                // this context, not the wall's. `collect_events` tracks the
+                // wall's own presses with its context; each viewport sees only
+                // its own input, so tracking here fills in the one the wall
+                // cannot see. Without it a mouse click on the picture or the
+                // strip did nothing in a window even though the same click on
+                // the wall worked.
+                self.track_tap(Surface::window(child, window.id));
                 // A window that is showing a modal answers the modal: the
                 // arrows and the page keys belong to it until it is gone.
                 if self.layout_picker_target != Some(window.id) {
                     self.window_keys(child, &mut window);
                 }
+                // Read where the wall reads it: after keys and restored focus
+                // have had their say, before the widgets are drawn.
+                let focus_before = child.memory(|memory| memory.focused());
                 // The window's bar takes a strip above the picture, the way
                 // the wall's does. Its visibility follows the wall's rule:
                 // always there in a window, fading only where Clean View is
@@ -1216,21 +1306,76 @@ impl XgViewApp {
                     .show(child, |ui| {
                         let borrowed = self.borrow_view(&mut window);
                         self.draw_grid(ui);
+                        // A ring anchored by a switch of the recording strip
+                        // goes on the control it names with *this* viewport's
+                        // context: the control was drawn here. The wall's frame
+                        // skips that placement while a window holds the zoom.
+                        // A ring belongs to the surface drawing the strip.
+                        // Another window painting its page must not clear the
+                        // owner's anchor while it checks its own channel.
+                        if self.zoom_owner == Some(window.id) {
+                            self.place_the_anchored_ring(child);
+                        }
                         // The layout picker belongs to the screen it was
                         // opened from: a viewer choosing a grid in a window
                         // should see the grid they are choosing.
                         if self.layout_picker_target == Some(window.id) {
                             self.draw_layout_picker(ui.ctx());
                         }
+                        // Close the frame while this window's page is still
+                        // lent to the app. The greyed-control hand-off asks
+                        // which row the strip shows, and that answer comes
+                        // from the scheduler's zoom: outside the borrow it is
+                        // the wall's - none while a window holds the picture -
+                        // so a recording's row was read as the live row and a
+                        // ring walking it was put back on a control of a row
+                        // that was not on screen. Every other end-of-frame
+                        // answer stays on this viewport's own context and
+                        // navigation layer, as the wall's `end_frame` does.
+                        if let Some(next) = self.nav.recover_focus(
+                            child,
+                            focus_before,
+                            self.file_dialog_open(),
+                            self.panel_anchor(),
+                        ) {
+                            child.memory_mut(|memory| memory.request_focus(next));
+                            self.reveal_next.insert(Some(window.id), next);
+                        }
+                        // Read after recovery, as the wall's `end_frame` does:
+                        // the layer that owns the focus now is the one the
+                        // bar's rules have to be answered against.
+                        let focused = child.memory(|memory| memory.focused());
+                        self.finish_bar_focus(
+                            surface,
+                            focused.is_some_and(|id| self.nav.owns_now(id)),
+                            focus_before,
+                        );
+                        // The layer ends this frame against the controls just
+                        // drawn on this viewport, before the bar's clock can
+                        // let go of the seat - the same order the wall's
+                        // `end_frame` keeps, so a focus being released still
+                        // has the arrow filter it was drawn with.
+                        self.nav.finish(child);
+                        self.finish_bar_clock(surface);
+                        // News from a press made here belongs here. The wall
+                        // paints the toasts that came from its own frame or
+                        // from background work addressed to it.
+                        self.draw_toast(child, SurfaceKind::Window(window.id));
+                        // Snapshot after every focus net, as the wall does.
+                        // These four fields belong to the window while it is
+                        // borrowed; `return_view` swaps them back with it.
+                        let (owner, name, at_end) = XgViewApp::focus_outcome(
+                            child.memory(|memory| memory.focused()),
+                            &self.focus_names,
+                        );
+                        self.owner = owner;
+                        self.focused_name = name;
+                        self.focus_at_end = at_end;
                         self.return_view(&mut window, borrowed);
                     });
-                // Publish this frame's bar and picker controls as the ring the
-                // next frame reads, on this viewport's own context. The wall's
-                // `finish` cannot do it: while they are being drawn these
-                // controls live in the window's nav, swapped in by `borrow_view`.
-                window.nav.finish(child);
             });
             if closed {
+                self.relinquish_window_zoom(window.id);
                 if self.active_view == Some(window.id) {
                     self.active_view = None;
                 }
@@ -1353,11 +1498,21 @@ impl XgViewApp {
         self.scheduler.set_page(window.page);
         self.scheduler.set_wanted_page(window.wanted_page);
         self.scheduler.set_focus(window.focus);
-        // Magnification belongs to the wall, not to a window: a window shows the
-        // page, and the picture being magnified stays on the screen that took it.
-        self.scheduler.set_zoom(None);
+        // The scheduler holds one magnification at a time, and it is lent to
+        // whichever window is being painted. The wall's own claim waits in
+        // `borrowed` while this window shows its picture; on the way out the
+        // window takes back whatever its keys just set. So a window can magnify
+        // a channel of its page, and the wall goes back to its grid meanwhile.
+        self.scheduler.set_zoom(window.zoom);
         std::mem::swap(&mut self.slide, &mut window.slide);
         std::mem::swap(&mut self.nav, &mut window.nav);
+        // The ring and the status line are answers to a focus as well. They
+        // belong to the surface whose widgets were drawn, so they travel with
+        // the navigation layer rather than staying with the wall's frame.
+        std::mem::swap(&mut self.owner, &mut window.owner);
+        std::mem::swap(&mut self.focus_at_end, &mut window.focus_at_end);
+        std::mem::swap(&mut self.focused_name, &mut window.focused_name);
+        std::mem::swap(&mut self.focus_names, &mut window.focus_names);
         self.window_view = Some(window.id);
         borrowed
     }
@@ -1367,24 +1522,40 @@ impl XgViewApp {
         window.page = self.scheduler.page();
         window.wanted_page = self.scheduler.wanted_page();
         window.focus = self.scheduler.focus();
-        self.scheduler.set_zoom(borrowed.zoom);
+        // Whatever this window's keys did to the magnification is its new
+        // claim. When this window owns the one magnification, the wall's claim
+        // stays given up - that is the hand-off: magnifying here took it from
+        // the wall. Otherwise the wall's own claim goes back for the rest of
+        // the frame. Only one of the two is ever live.
+        window.zoom = self.scheduler.zoom();
+        let wall_zoom = if self.zoom_owner == Some(window.id) {
+            None
+        } else {
+            borrowed.zoom
+        };
+        self.scheduler.set_zoom(wall_zoom);
         self.scheduler.set_page(borrowed.page);
         self.scheduler.set_wanted_page(borrowed.wanted_page);
         self.scheduler.set_focus(borrowed.focus);
         std::mem::swap(&mut self.slide, &mut window.slide);
         std::mem::swap(&mut self.nav, &mut window.nav);
+        std::mem::swap(&mut self.owner, &mut window.owner);
+        std::mem::swap(&mut self.focus_at_end, &mut window.focus_at_end);
+        std::mem::swap(&mut self.focused_name, &mut window.focused_name);
+        std::mem::swap(&mut self.focus_names, &mut window.focus_names);
         self.window_view = None;
     }
 
     /// The keys a window answers to itself.
     ///
-    /// The same ring as the wall: with a bar control in focus the arrows walk
-    /// the navigation layer, and with the page in focus they walk its tiles.
-    /// A direction off the top or bottom of the tiles hands the keys to the
-    /// window's own toolbar or status row, and Back comes off a bar the same
-    /// way. Magnifying is the one thing a window does not do: the picture and
-    /// the recording belong to the wall. Nor can a window turn its page - it
-    /// shows the one it was opened on.
+    /// The window borrows the wall's scheduler, navigation layer and focus
+    /// state for the length of its frame. Everything a key can mean - the
+    /// recording strip, its waiting mark, the timeline, the confirm key, the
+    /// layered Back - is then answered by the same pipeline the wall runs, on
+    /// this window's own context. What used to live here was a shortened copy
+    /// of that pipeline: each rule added to the wall had to be rediscovered
+    /// here, which is why a strip that worked magnified stopped working the
+    /// moment a recording opened.
     fn window_keys(&mut self, ctx: &egui::Context, window: &mut WallWindow) {
         // Borrowing swaps the wall's live state with this window's, so do it
         // only on a frame that actually has a key to answer. Most frames have
@@ -1393,91 +1564,12 @@ impl XgViewApp {
             return;
         }
         let borrowed = self.borrow_view(window);
-        let focused = ctx.memory(|memory| memory.focused());
-        let nav_owns = focused.is_some_and(|id| self.nav.owns(id));
-        let nav_kind = if nav_owns {
-            focused.map(|id| self.nav.kind(id))
-        } else {
-            None
-        };
-        let keys = Self::parse_keys(ctx, !nav_owns, nav_owns, nav_kind, false, false);
-
-        // F1 and F2 belong to the application, not to the window that happens
-        // to have the focus: a viewer in a secondary window still expects them
-        // to open the settings and the device window. Both panels are drawn on
-        // the main window, so the state is shared - `panel_keys` applies the
-        // same guard the wall does. `parse_keys` has already taken these out of
-        // the queue, so the wall's own `handle_keys` cannot see them here.
-        if self.panel_keys(keys.settings, keys.devices) {
-            // The panel is drawn on the wall, not here: ask the wall to come
-            // forward so the viewer sees what they just opened. A viewport can
-            // only raise itself, so this crosses as a flag to the wall's own
-            // update, which sends `Focus` from its context.
-            self.activate_wall_pending = true;
-        }
-
-        if keys.fullscreen {
+        self.handle_keys_on(Surface::window(ctx, window.id));
+        // F11 in a window toggles that window rather than the wall. The shared
+        // pipeline cannot reach it while it is out of `self.windows`, so it
+        // leaves the request here.
+        if self.fullscreen_toggle_window.take() == Some(window.id) {
             self.toggle_window_fullscreen(ctx, window);
-        }
-
-        if nav_owns {
-            // A control of the toolbar or status row has the keyboard: the
-            // layer decides where an arrow goes, in the same order the wall's
-            // bar walks.
-            self.keys_of_the_layer(ctx, &keys, nav_kind);
-            // Below the toolbar and above the status row there is only the
-            // page, so a vertical arrow off either bar gives the keys back.
-            let scope = focused.and_then(|id| self.nav.scope_of(id));
-            if keys.back
-                || (keys.down && scope == Some("toolbar"))
-                || (keys.up && scope == Some("status"))
-            {
-                self.leave_controls(ctx);
-            }
-            self.return_view(window, borrowed);
-            return;
-        }
-
-        // Walking the page keeps its focus box lit. The wall does this in
-        // `handle_keys` with `ring_armed_by`; a window's keys go through a
-        // different context, so it has to arm the same clock itself. Without
-        // it a pointer press lights the box once, the arrows move the focus,
-        // and the box then fades on the idle timer - the focus looked "lost"
-        // while it was only the cursor going out.
-        if keys.left || keys.right || keys.up || keys.down || keys.back {
-            self.ring_seen = Some(Instant::now());
-            self.ring_aimed = true;
-        }
-
-        // The page has the keyboard. Its tiles walk with the same planner the
-        // wall uses; only the step and what a blocked edge reaches are ours.
-        // A step that would turn the page is undone - a window shows the page
-        // it was opened on - which the step closure does as it goes.
-        let edge = self.walk_grid(&keys, |app, dir| {
-            let page = app.scheduler.page();
-            let focus = app.scheduler.focus();
-            let outcome = app.scheduler.navigate(dir);
-            if matches!(outcome, NavigateOutcome::PageTurned { .. }) {
-                app.scheduler.set_page(page);
-                app.scheduler.set_wanted_page(page);
-                app.scheduler.set_focus(focus);
-            }
-            outcome
-        });
-        // A vertical arrow off the top or bottom hands the keys to this
-        // window's own bar. The planner reports `Blocked` at the edge, never
-        // `PageTurned` - that is the wall's cue too, see `keys_of_the_grid`.
-        if let Some(scope) = match edge {
-            Some(Direction::Up) => Some("toolbar"),
-            Some(Direction::Down) => Some("status"),
-            _ => None,
-        } {
-            if let Some(id) = self.nav.first_in_scope(scope) {
-                ctx.memory_mut(|memory| memory.request_focus(id));
-            }
-        }
-        if keys.back {
-            self.scheduler.set_focus(None);
         }
         self.return_view(window, borrowed);
     }
@@ -1513,9 +1605,26 @@ impl XgViewApp {
                                     current.toolbar_label(),
                                 );
                                 ui.separator();
+                                // The touch screen has no Back key and no tile
+                                // arrow to leave a magnified picture by, so the
+                                // same way out the wall offers is drawn here.
+                                let zoomed = self.scheduler.is_zoomed();
+                                let back = if zoomed {
+                                    let response = icons::button(
+                                        ui,
+                                        Icon::Grid,
+                                        false,
+                                        &monitor_i18n::tr("toolbar-back-grid-tip"),
+                                    );
+                                    items.push((response.id, response.rect));
+                                    Some(response)
+                                } else {
+                                    None
+                                };
                                 let info = self.scheduler.page_info();
-                                let can_prev = self.can_advance(false);
-                                let can_next = self.can_advance(true);
+                                let bar_kind = SurfaceKind::Window(window.id);
+                                let can_prev = zoomed && self.can_advance_on(bar_kind, false);
+                                let can_next = zoomed && self.can_advance_on(bar_kind, true);
                                 let (previous, next) =
                                     Self::page_buttons(ui, info.page, info.page_count, can_prev, can_next);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -1537,6 +1646,12 @@ impl XgViewApp {
                                 self.name(&more, "toolbar-layout-more");
                                 items.push((more.id, more.rect));
                                 self.layout_picker_button(&more, Some(window.id));
+                                if let Some(back) = back {
+                                    self.name(&back, "toolbar-back-grid");
+                                    if back.clicked() {
+                                        self.zoom_out();
+                                    }
+                                }
                                 for (response, layout) in layouts {
                                     self.name(&response, layout_hint(layout));
                                     items.push((response.id, response.rect));
@@ -1549,21 +1664,16 @@ impl XgViewApp {
                                     items.push((previous.id, previous.rect));
                                 }
                                 if previous.clicked() {
-                                    self.advance(false, !previous.clicked_by(egui::PointerButton::Primary));
+                                    self.step_zoom_on(Surface::window(ui.ctx(), window.id), false);
                                 }
                                 if can_next {
                                     self.name(&next, "toolbar-next-page");
                                     items.push((next.id, next.rect));
                                 }
                                 if next.clicked() {
-                                    self.advance(true, !next.clicked_by(egui::PointerButton::Primary));
+                                    self.step_zoom_on(Surface::window(ui.ctx(), window.id), true);
                                 }
-                                items.sort_by(|(_, left), (_, right)| {
-                                    left.center().x.total_cmp(&right.center().x)
-                                });
-                                for (id, _) in &items {
-                                    self.nav.item_id(*id);
-                                }
+                                self.nav.register_row(&mut items);
                                 self.nav.close();
                 });
             });
@@ -1719,5 +1829,58 @@ mod window_bar_tests {
         let mut input = egui::InputState::default();
         input.events.push(key_event(egui::Key::A, true, false));
         assert!(!window_has_a_key_to_answer(&input));
+    }
+
+    #[test]
+    fn confirm_on_the_grid_magnifies_the_window() {
+        // Magnifying used to be a wall-only key, then a second copy was added
+        // to the window's grid branch. The two routes are now one: the window
+        // borrows its view and runs the shared pipeline, whose grid branch owns
+        // Confirm for every surface.
+        let source = include_str!("screens.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let from = source.find("fn window_keys(").unwrap();
+        let to = source[from..].find("fn window_toolbar(").map(|at| from + at).unwrap();
+        let body = &source[from..to];
+        assert!(
+            body.contains("self.handle_keys_on(Surface::window("),
+            "a window must run the same key pipeline as the wall"
+        );
+        assert!(
+            body.contains("self.borrow_view(window)") && body.contains("self.return_view(window, borrowed)"),
+            "and its own page must be borrowed for the whole pipeline"
+        );
+        let input = include_str!("input.rs");
+        let grid = input.find("fn keys_of_the_grid(").unwrap();
+        let grid = &input[grid..grid + 900];
+        assert!(
+            grid.contains("if keys.enter") && grid.contains("self.magnify_command()"),
+            "Confirm on the grid belongs to the shared pipeline"
+        );
+    }
+
+    #[test]
+    fn a_window_bars_seat_keeps_the_arrows_from_the_grid() {
+        // The strip's seat is not a navigation member. Its first arrow has to
+        // be spent walking onto the bar before either the grid or the magnified
+        // branch can read it. With both surfaces on one pipeline the rule is
+        // written once, and the bar's controls share one scope.
+        let input = include_str!("input.rs");
+        assert!(
+            input.contains("is_some_and(tilebar::owns)"),
+            "the shared pipeline must know when the bar owns the focus"
+        );
+        assert_eq!(
+            input.matches("tilebar::first_arrow_target(").count(),
+            1,
+            "the first arrow has one answer, not a copy for each surface"
+        );
+        let app = include_str!("mod.rs");
+        let scopes = app.find("fn wall_scopes(").unwrap();
+        let scopes = &app[scopes..scopes + 700];
+        assert!(
+            scopes.contains("(\"tile-bar-row\", ScopeDef::new(Axis::Row))"),
+            "the shared scopes include the bar's row"
+        );
     }
 }

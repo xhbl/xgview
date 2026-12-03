@@ -57,7 +57,7 @@ impl XgViewApp {
         // to ask about the stream a call would go to. Both go down the same
         // command channel in the order they are sent, so this one finds the
         // channel already pulling it.
-        if let Some(index) = self.scheduler.zoom() {
+        if let Some(index) = self.effective_zoom() {
             self.manager.probe_talk(index);
         }
         // The playback channel sits one past the last one a camera can take, so
@@ -233,7 +233,8 @@ impl XgViewApp {
         // that turned out to want the passphrase anchors itself instead.
         if self.file_job.is_none() && !self.passphrase.is_open() {
             if let Some(anchor) = self.file_dialog_anchor.take() {
-                self.restore_focus = Some(anchor);
+                let restore_focus = Some(anchor);
+                self.set_restore_focus(restore_focus, SurfaceKind::Wall);
             }
         }
     }
@@ -771,7 +772,8 @@ impl XgViewApp {
                     let count = self.apply_import_config(config);
                     self.say_imported(count, &origin);
                     self.passphrase.close();
-                    self.restore_focus = self.file_dialog_anchor.take().or(self.restore_focus);
+                    let restore_focus = self.file_dialog_anchor.take().or(self.restore_focus);
+                    self.set_restore_focus(restore_focus, SurfaceKind::Wall);
                     self.mark_dirty();
                 }
                 // A wrong passphrase and a damaged document read the same way,

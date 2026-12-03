@@ -104,10 +104,7 @@ impl XgViewApp {
                 self.apply_portrait_toolbar_c(ui, &mut items, c);
             });
         });
-        items.sort_by(|(_, left), (_, right)| left.center().x.total_cmp(&right.center().x));
-        for (id, _) in &items {
-            self.nav.item_id(*id);
-        }
+        self.nav.register_row(&mut items);
         self.nav.close();
         self.toolbar_items = items;
     }
@@ -523,11 +520,8 @@ impl XgViewApp {
 
         // A right to left group is laid out - and so recorded - from the right
         // end backwards; the reader and the remote both want it left to right.
-        items.sort_by(|(_, left), (_, right)| left.center().x.total_cmp(&right.center().x));
-        // Registered in that order, which is the order of the layer's row.
-        for (id, _) in &items {
-            self.nav.item_id(*id);
-        }
+        // Registered in visual order, which is the order of the layer's row.
+        self.nav.register_row(&mut items);
         self.nav.close();
         self.toolbar_items = items;
     }

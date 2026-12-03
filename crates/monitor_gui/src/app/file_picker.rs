@@ -870,7 +870,8 @@ impl XgViewApp {
         // end of that function never sees `file_job` go away. The button the
         // window was asked from takes the focus back here instead.
         if !self.passphrase.is_open() {
-            self.restore_focus = self.file_dialog_anchor.take().or(self.restore_focus);
+            let restore_focus = self.file_dialog_anchor.take().or(self.restore_focus);
+            self.set_restore_focus(restore_focus, SurfaceKind::Wall);
         }
         // A path is an answer only while the window has one. The export's is
         // the name the field held when Save was pressed - already asked about,

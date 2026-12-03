@@ -33,6 +33,162 @@ pub(super) fn consume_any(input: &mut egui::InputState, keys: &[Key]) -> bool {
     pressed
 }
 
+/// Every key the shared pipeline can read, on either surface.
+///
+/// A secondary window borrows its view only when its own input queue carries
+/// one of these. A key the pipeline reads but this list omits is dropped before
+/// `handle_keys_on` can see it - F1 and F2 were missed exactly that way. The
+/// list is kept here, next to the parser, so a new key has one place to be
+/// added; both the wall and the window answer from the same table.
+pub(super) const ANSWERED_KEYS: &[Key] = &[
+    Key::ArrowLeft,
+    Key::ArrowRight,
+    Key::ArrowUp,
+    Key::ArrowDown,
+    Key::Enter,
+    Key::Space,
+    Key::Escape,
+    Key::Backspace,
+    Key::BrowserBack,
+    Key::F1,
+    Key::F2,
+    Key::F11,
+    Key::PageUp,
+    Key::PageDown,
+    Key::Plus,
+    Key::Equals,
+    Key::Minus,
+    Key::Num1,
+    Key::Num2,
+    Key::Num3,
+    Key::Num4,
+    Key::Num5,
+    Key::Num6,
+    Key::Num7,
+    Key::Num8,
+    Key::Num9,
+    Key::Num0,
+];
+
+/// A focus answer that has to be made in the surface that drew the widget,
+/// rather than in the frame that happened to learn about it.
+#[derive(Clone, Copy)]
+pub(super) enum FocusOp {
+    Focus(Id),
+    /// Let go of the strip's seat if it still holds the focus. The question
+    /// which seat that is can only be answered in the surface that drew it.
+    SurrenderBarSeat,
+}
+
+/// Which of the surfaces the viewer can be looking at.
+///
+/// The two are not two copies of the application: the scheduler, the bar and the
+/// playback are shared, and only the context and the page are a surface's own.
+/// Naming the surface at every input and focus call is what keeps a wall-only
+/// assumption from creeping back into code a secondary window also runs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SurfaceKind {
+    Wall,
+    Window(u64),
+}
+
+/// A surface and the context its widgets were drawn in.
+///
+/// egui keeps focus, the event queue and the accessibility tree per `Context`.
+/// A `ViewportCommand` or a `request_focus` sent through the wall's context to
+/// an id drawn in a window lands on a widget that context never saw; the strip
+/// and its recorder are the proof. Every focus answer therefore travels with
+/// the surface it belongs to.
+#[derive(Clone, Copy)]
+pub(super) struct Surface<'a> {
+    pub(super) ctx: &'a egui::Context,
+    pub(super) kind: SurfaceKind,
+}
+
+impl SurfaceKind {
+    pub(super) fn window_id(self) -> Option<u64> {
+        match self {
+            SurfaceKind::Window(id) => Some(id),
+            SurfaceKind::Wall => None,
+        }
+    }
+}
+
+/// A press on the strip, with the focus it was aimed at.
+///
+/// Usually the focus is the surface's own, read from its context. A system
+/// media key is the exception: it arrives on the wall's frame while the strip
+/// may belong to a window, so its context is the wall's but its focus has to be
+/// read from the surface that drew the controls. One entrance then answers all
+/// three ways in - key, pointer and media - with the same ring rules.
+#[derive(Clone, Copy)]
+pub(super) struct BarPress<'a> {
+    pub(super) ctx: &'a egui::Context,
+    pub(super) kind: SurfaceKind,
+    pub(super) focused: Option<Id>,
+}
+
+impl<'a> BarPress<'a> {
+    pub(super) fn on(surface: Surface<'a>) -> Self {
+        Self { ctx: surface.ctx, kind: surface.kind, focused: surface.focused() }
+    }
+
+    /// A command that arrived on `ctx` but belongs to another surface's strip.
+    pub(super) fn for_kind(ctx: &'a egui::Context, kind: SurfaceKind, focused: Option<Id>) -> Self {
+        Self { ctx, kind, focused }
+    }
+}
+
+impl<'a> Surface<'a> {
+    pub(super) fn wall(ctx: &'a egui::Context) -> Self {
+        Self { ctx, kind: SurfaceKind::Wall }
+    }
+
+    pub(super) fn window(ctx: &'a egui::Context, id: u64) -> Self {
+        Self { ctx, kind: SurfaceKind::Window(id) }
+    }
+
+    pub(super) fn is_wall(&self) -> bool {
+        self.kind == SurfaceKind::Wall
+    }
+
+    pub(super) fn window_id(&self) -> Option<u64> {
+        self.kind.window_id()
+    }
+
+    pub(super) fn focused(&self) -> Option<Id> {
+        self.ctx.memory(|memory| memory.focused())
+    }
+
+    pub(super) fn request_focus(&self, id: Id) {
+        self.ctx.memory_mut(|memory| memory.request_focus(id));
+    }
+
+    pub(super) fn surrender_focus(&self, id: Id) {
+        self.ctx.memory_mut(|memory| memory.surrender_focus(id));
+    }
+
+    /// Whether this surface is the one drawing the magnified picture's strip.
+    ///
+    /// The bar itself is one application-wide object. Only its widgets are
+    /// painted in one surface at a time, and every focus net that touches them
+    /// has to be answered there.
+    pub(super) fn draws_bar(&self, app: &XgViewApp) -> bool {
+        match self.kind {
+            SurfaceKind::Wall => app.wall_draws_tile_bar(),
+            SurfaceKind::Window(id) => app.zoom_owner == Some(id),
+        }
+    }
+
+    /// Spent when a wall key was read in a secondary window: the panels are
+    /// drawn on the wall, so the wall has to be brought forward to see one.
+    pub(super) fn raise_wall(&self, app: &mut XgViewApp) {
+        if !self.is_wall() {
+            app.activate_wall_pending = true;
+        }
+    }
+}
+
 impl XgViewApp {
     /// Remembers where a press went down, so the release can be read as a tap.
     ///
@@ -41,7 +197,9 @@ impl XgViewApp {
     /// here while it lasts. A second finger while the press is down is a pinch -
     /// or the beginning of one - and is remembered too, because the touches are
     /// gone by the release.
-    pub(super) fn track_tap(&mut self, ctx: &egui::Context) {
+    pub(super) fn track_tap(&mut self, surface: Surface) {
+        let ctx = surface.ctx;
+        self.tap_view = surface.window_id();
         ctx.input(|input| {
             // A tap is the left button's, and a touch's: the right one is the
             // timeline's to widen itself with, and reading it here as well would
@@ -65,14 +223,22 @@ impl XgViewApp {
     /// the picture, one that slid is a pan being reached for, and a pinch is two
     /// fingers: the magnified viewport's bar goes on none of them. See
     /// [`TAP_SECS`] and [`TAP_POINTS`].
-    pub(super) fn tap_release(&mut self, ctx: &egui::Context) -> Option<egui::Pos2> {
+    pub(super) fn tap_release(&mut self, surface: Surface) -> Option<egui::Pos2> {
+        let ctx = surface.ctx;
         let (origin, started) = self.tap_press?;
+        // A press belongs to the viewport it went down in. The release reads
+        // this viewport's pointer position; pairing it with a press from
+        // another screen judged a click by two unrelated points.
+        if self.tap_view != surface.window_id() {
+            return None;
+        }
         let released = ctx.input(|input| input.pointer.any_released());
         if !released {
             return None;
         }
         // The press is over either way, so it is never read twice.
         self.tap_press = None;
+        self.tap_view = None;
         let multi = std::mem::take(&mut self.tap_multi);
         if multi {
             return None;
@@ -96,7 +262,7 @@ impl XgViewApp {
     /// [`Self::back`], which leaves the exit question to a Back that arrives
     /// with the bars already on screen.
     pub(super) fn back_is_a_door(&self) -> bool {
-        !self.scheduler.is_zoomed() && !self.discovery.open && !self.show_settings
+        !self.any_zoomed() && !self.discovery.open && !self.show_settings
     }
 
     /// Whether one event, with the remote's focus on the wall, asks for the
@@ -341,7 +507,8 @@ impl XgViewApp {
         ))
     }
 
-    pub(super) fn back(&mut self, ctx: &egui::Context) {
+    pub(super) fn back(&mut self, surface: Surface) {
+        let ctx = surface.ctx;
         // BACK / Esc unwinds one layer at a time: the magnified viewport, then
         // whatever was opened over the wall. With nothing left to close, the
         // wall answers - and with the bars away that answer is the bars
@@ -358,7 +525,7 @@ impl XgViewApp {
         // viewer is in it from the start, so it cannot have been what the press
         // meant, and unwinding it would put an exit out of reach. F11 and the
         // settings panel's own checkbox are what toggle it.
-        if self.scheduler.is_zoomed() {
+        if self.any_zoomed() {
             // Back unwinds the magnification a layer at a time: the bar the
             // viewport carries, and then the magnification itself. It is the one
             // key that gets out of it now - the confirm key is the bar's.
@@ -374,7 +541,7 @@ impl XgViewApp {
                 // press would have put it - on the microphone, not on whichever
                 // control happens to hold that index now. See
                 // [`XgViewApp::ring_follows_the_call`].
-                self.ring_follows_the_call(ctx, TileBarAction::Hangup);
+                self.ring_follows_the_call(BarPress::on(surface), TileBarAction::Hangup);
             } else if self.tile_bar.is_open() && !self.tile_bar_pinned() {
                 // A pinned strip is not a layer to back out of: it is up for as
                 // long as the picture is magnified, and Back is the way out of
@@ -384,6 +551,12 @@ impl XgViewApp {
             } else {
                 self.zoom_out();
             }
+            self.exit_armed = None;
+        } else if !surface.is_wall() {
+            // The panels behind a window belong to the wall. A Back with no
+            // picture magnified here is spent: asking to leave the program from
+            // a second screen would close the viewer's wall out from under
+            // them.
             self.exit_armed = None;
         } else if self.discovery.open {
             self.discovery.open = false;
@@ -576,7 +749,7 @@ impl XgViewApp {
                     ctx.memory_mut(|memory| memory.surrender_focus(mirror.id));
                     if let Some(next) = self.nav.next_in_scope(mirror.id) {
                         ctx.memory_mut(|memory| memory.request_focus(next));
-                        self.reveal_next = Some(next);
+                        self.reveal_next.insert(None, next);
                     }
                 }
             }
@@ -742,7 +915,8 @@ impl XgViewApp {
         let none = Modifiers::NONE;
         let back = ctx.input_mut(|input| consume_any(input, &BACK_WITH_BACKSPACE));
         if back {
-            self.restore_focus = self.combined_info_picker.close_restoring();
+            let restore_focus = self.combined_info_picker.close_restoring();
+            self.set_restore_focus(restore_focus, SurfaceKind::Wall);
             return;
         }
 
@@ -1064,16 +1238,7 @@ impl XgViewApp {
     /// a secondary window: F1 and F2 work wherever the viewer's focus is, but
     /// the panels they open are the wall's, drawn on the main window.
     pub(super) fn dialog_open_for_panels(&self) -> bool {
-        self.discovery.open
-            || self.layout_editor.is_open()
-            || self.camera_edit.is_open()
-            || self.remove_confirm.is_open()
-            || self.system_confirm.is_open()
-            || self.passphrase.is_open()
-            // The file window is a modal like the rest: a panel key pressed
-            // under it would open something behind a window the viewer cannot
-            // see past.
-            || self.file_job.is_some()
+        self.any_panel_is(Self::DIALOG_PANELS) || self.panel_is(PanelKind::FileJob)
     }
 
     /// The two panel keys, F1 for settings and F2 for adding devices.
@@ -1115,7 +1280,8 @@ impl XgViewApp {
     /// behind one, and a picker is a modal of its own and owns them the same
     /// way. The magnified viewport's bar is taken down before any of them acts,
     /// so that the two are never up at once - see [`crate::tilebar`].
-    fn keys_of_the_application(&mut self, ctx: &egui::Context, keys: &Keys) {
+    fn keys_of_the_application(&mut self, surface: Surface, keys: &Keys) {
+        let ctx = surface.ctx;
         // A dialog owns the screen while it is up: nothing behind it answers the
         // pointer, and the keys that open a panel are spent the same way, so one
         // dialog can never be stacked on another.
@@ -1123,10 +1289,19 @@ impl XgViewApp {
         // On the wall the panel is already on the screen in front; only a
         // secondary window needs the wall brought forward, and it asks for that
         // from its own key handler.
-        let _ = self.panel_keys(keys.settings, keys.devices);
+        if self.panel_keys(keys.settings, keys.devices) {
+            surface.raise_wall(self);
+        }
         if keys.fullscreen && !dialog_open {
-            let enabled = !self.fullscreen;
-            self.set_fullscreen(ctx, enabled);
+            if surface.is_wall() {
+                let enabled = !self.fullscreen;
+                self.set_fullscreen(ctx, enabled);
+            } else {
+                // The window itself is taken out of `self.windows` while it is
+                // painted, so it cannot be reached from here. Its own key
+                // handler applies this once the shared pipeline returns.
+                self.fullscreen_toggle_window = surface.window_id();
+            }
         }
         // A key that opens a panel, or changes the shape of the wall, is not the
         // magnified viewport's bar's: it takes the bar down before it acts, so
@@ -1147,7 +1322,9 @@ impl XgViewApp {
             && (keys.settings
                 || keys.devices
                 || keys.fullscreen
-                || (!pages_are_the_strips && (keys.page_prev || keys.page_next))
+                || (!pages_are_the_strips
+                    && (keys.page_prev || keys.page_next)
+                    && (surface.is_wall() || self.scheduler.is_zoomed()))
                 || keys.layout.iter().any(|pressed| *pressed))
         {
             self.tile_bar.hide();
@@ -1173,61 +1350,67 @@ impl XgViewApp {
             .is_some_and(|focused| tilebar::index_of(focused).is_some())
     }
 
-    /// The wall's own keys: the page turns and the layout digits.
+    /// Whether a picker or a file window owns the wall's layout keys.
     ///
-    /// Spent while a picker is up, so that a press cannot change the wall behind
-    /// it. Back is answered below, where the panels are unwound.
-    fn keys_of_the_wall(&mut self, ctx: &egui::Context, keys: &Keys) {
-        // The picker is a modal: while it is up the wall's own keys - page
-        // turns and the layout digits - are spent, so a press cannot change the
-        // wall behind it. Back is answered below, where the panels are unwound.
-        // The file window is one of them: its own rows take the arrows, and a
-        // page turned underneath it would move the wall the viewer is not
-        // looking at.
-        if self.file_job.is_none()
-            && !self.layout_editor.is_open()
-            && !self.layout_picker.is_open()
-            && !self.portrait_aspect_picker.is_open()
-            && !self.combined_info_picker.is_open()
-        {
+    /// The digits and the page keys are spent while one is up, so a press
+    /// cannot change the wall behind a window the viewer is not looking at.
+    fn layout_keys_are_spent(&self) -> bool {
+        self.any_panel_is(Self::LAYOUT_PANELS)
+    }
+
+    /// Page keys: the wall turns pages, a magnified surface steps its channels.
+    ///
+    /// A secondary window's grid stands on one page and does not turn it; its
+    /// magnified picture steps the cameras that page shows, not the whole
+    /// channel list. While the strip has the focus these keys are its events,
+    /// answered by `keys_off_the_grid` instead.
+    fn keys_of_the_page(&mut self, surface: Surface, keys: &Keys) {
+        if self.layout_keys_are_spent() || self.strip_has_focus(surface.ctx) {
+            return;
+        }
+        if surface.is_wall() {
             // A page key turns the page from wherever the focus is, but the
-            // bounce a turn at the edge makes - to the other page button -
-            // belongs to a focus that was standing on one of those buttons: the
-            // turn is what took the button it stood on away. A tile's focus, or
-            // a focus anywhere else, turns the page and stays put.
-            let on_page_button = self.page_button_has_focus(ctx);
-            // A page key is the events while the strip has the focus, and the
-            // wall's page everywhere else: the strip is what the remote is in,
-            // and paging the wall behind it would be a second answer to one
-            // press.
-            if !self.strip_has_focus(ctx) {
-                // Which window answers is the remote's question: media and
-                // keypad events carry no window of their own, so the one last
-                // in front takes them. See [`XgViewApp::page_command`].
-                if keys.page_prev {
-                    self.page_command(false, on_page_button);
-                }
-                if keys.page_next {
-                    self.page_command(true, on_page_button);
-                }
+            // bounce at the edge belongs to a focus standing on a page button.
+            let on_page_button = self.page_button_has_focus(surface.ctx);
+            if keys.page_prev {
+                self.page_command(false, on_page_button);
             }
-            for (slot, pressed) in keys.layout.iter().enumerate() {
-                if !*pressed {
-                    continue;
+            if keys.page_next {
+                self.page_command(true, on_page_button);
+            }
+        } else if self.scheduler.is_zoomed() {
+            if keys.page_prev {
+                self.step_zoom_on(surface, false);
+            }
+            if keys.page_next {
+                self.step_zoom_on(surface, true);
+            }
+        }
+    }
+
+    /// The layout digits, on whichever surface read them.
+    ///
+    /// A window shows one page but its grid is still the viewer's to choose;
+    /// the same command the toolbar and the picker use answers the digits here.
+    fn keys_of_the_layout(&mut self, keys: &Keys) {
+        if self.layout_keys_are_spent() {
+            return;
+        }
+        for (slot, pressed) in keys.layout.iter().enumerate() {
+            if !*pressed {
+                continue;
+            }
+            if self.is_portrait() {
+                if let Some(layout) = GridLayout::PORTRAIT.get(slot) {
+                    self.set_layout(*layout);
                 }
-                if self.is_portrait() {
-                    // Upright, the digits pick the four stacked grids.
-                    if let Some(layout) = GridLayout::PORTRAIT.get(slot) {
-                        self.set_layout(*layout);
-                    }
-                } else {
-                    // The digit is the viewport count; the last slot is `0`,
-                    // which stands for the ten-cell layout. 12, 13 and 16 have
-                    // no digit.
-                    let digit = if slot == 9 { 0 } else { slot as u8 + 1 };
-                    if let Some(layout) = GridLayout::for_digit(digit) {
-                        self.set_layout(layout);
-                    }
+            } else {
+                // The digit is the viewport count; the last slot is `0`,
+                // which stands for the ten-cell layout. 12, 13 and 16 have
+                // no digit.
+                let digit = if slot == 9 { 0 } else { slot as u8 + 1 };
+                if let Some(layout) = GridLayout::for_digit(digit) {
+                    self.set_layout(layout);
                 }
             }
         }
@@ -1240,7 +1423,8 @@ impl XgViewApp {
     /// [`Self::keys_off_the_grid`]'s, and with it on the strip the strip reads
     /// them itself - the time moves under a cursor that does not, and a held key
     /// walks further the longer it is held. See [`XgViewApp::timeline_input`].
-    fn keys_of_the_magnified(&mut self, ctx: &egui::Context, keys: &Keys) {
+    fn keys_of_the_magnified(&mut self, surface: Surface, keys: &Keys) {
+        let ctx = surface.ctx;
         let bar_owns_keys = self.tile_bar.is_open()
             && ctx.memory(|memory| memory.focused()).is_some_and(tilebar::owns);
         if bar_owns_keys {
@@ -1250,10 +1434,10 @@ impl XgViewApp {
         // are the next and previous channel in channel order, and Up and
         // Down have no grid to walk, so they go straight to the bars.
         if keys.left {
-            self.step_zoom(false);
+            self.step_zoom_on(surface, false);
         }
         if keys.right {
-            self.step_zoom(true);
+            self.step_zoom_on(surface, true);
         }
         if keys.down {
             // Upright, the pinned strip stands along the bottom of the picture
@@ -1268,15 +1452,15 @@ impl XgViewApp {
             // by geometry - off the very control this frame has just given it.
             // See [`Self::claim_the_strip`].
             if self.tile_bar_pinned() {
-                self.strip_claim = true;
+                self.strip_claims.insert(surface.kind.window_id());
             } else {
                 // A floating bar is not up unless it has been asked for, and
                 // the status row is what lies below the picture.
-                self.hand_off(ctx, Bar::Status);
+                self.hand_off_on(surface, Bar::Status);
             }
         }
         if keys.up {
-            self.hand_off(ctx, Bar::Toolbar);
+            self.hand_off_on(surface, Bar::Toolbar);
         }
         // The confirm key brings the viewport's bar up rather than unwinding
         // the magnification: Back is the way out now, a layer at a time. A
@@ -1299,9 +1483,9 @@ impl XgViewApp {
                 self.tile_bar.show(tilebar::Dock::Bottom, Instant::now());
             }
             if self.tile_bar_pinned() {
-                self.claim_the_strip(ctx);
+                self.claim_the_strip(surface);
             } else {
-                ctx.memory_mut(|memory| memory.request_focus(tilebar::seat()));
+                surface.request_focus(tilebar::seat());
             }
         }
     }
@@ -1325,13 +1509,57 @@ impl XgViewApp {
     /// below: on a recording, whose strip is three lines deep, the fit button on
     /// the second - the fifth control of thirteen, which is where a viewer saw
     /// the ring appear and asked why. Nothing is latched on the frame after a
-    /// press, so an arrow asks for the ring through [`Self::strip_claim`] and it
+    /// press, so an arrow asks for the ring through `strip_claims` and it
     /// is put down as the next frame begins. The confirm key latches no
     /// direction and may ask directly.
-    fn claim_the_strip(&self, ctx: &egui::Context) {
+    fn claim_the_strip(&self, surface: Surface) {
         let target =
             self.first_live_control().map(tilebar::control).unwrap_or_else(tilebar::seat);
-        ctx.memory_mut(|memory| memory.request_focus(target));
+        surface.request_focus(target);
+    }
+
+    /// The navigation scope a bar's controls are registered under. Shared by
+    /// both surfaces: the wall registers its rows as well as the window does,
+    /// so a question about a bar has one name on every surface.
+    fn bar_scope(bar: Bar) -> &'static str {
+        match bar {
+            Bar::Toolbar => "toolbar",
+            Bar::Status => "status",
+        }
+    }
+
+    /// Whether the remote's ring is on a bar of the surface that owns the keys.
+    ///
+    /// The wall answers from the cached ids it drew; a window answers from its
+    /// own navigation layer, which is borrowed into the app while its frame is
+    /// painted. One question, one entrance, with the answer's source decided
+    /// by the surface.
+    fn bar_has_focus_on(&self, surface: Surface, bar: Bar) -> bool {
+        if surface.is_wall() {
+            match bar {
+                Bar::Toolbar => self.toolbar_has_focus(surface.ctx),
+                Bar::Status => self.status_has_focus(surface.ctx),
+            }
+        } else {
+            surface
+                .focused()
+                .and_then(|id| self.nav.scope_of(id))
+                .is_some_and(|found| found == Self::bar_scope(bar))
+        }
+    }
+
+    /// Hands the remote's ring to a bar on the surface that owns the keys.
+    /// The wall's row is entered by its cached geometry, a window's by the
+    /// first control of its scope; the target is never requested in another
+    /// surface's context.
+    fn hand_off_on(&mut self, surface: Surface, bar: Bar) {
+        if surface.is_wall() {
+            self.hand_off(surface.ctx, bar);
+            return;
+        }
+        if let Some(id) = self.nav.first_in_scope(Self::bar_scope(bar)) {
+            surface.request_focus(id);
+        }
     }
 
     /// Walk the grid with the arrow keys, whichever surface owns the keys.
@@ -1369,7 +1597,7 @@ impl XgViewApp {
 
     /// The wall's own arrows: they walk the grid, and the confirm key magnifies
     /// what has the focus.
-    fn keys_of_the_grid(&mut self, ctx: &egui::Context, keys: &Keys) {
+    fn keys_of_the_grid(&mut self, surface: Surface, keys: &Keys) {
         // A window has no bar above or below its page to step into: a blocked
         // arrow there is the end of the walk, not an invitation to the wall's
         // own bars.
@@ -1377,8 +1605,8 @@ impl XgViewApp {
         if let Some(edge) = self.walk_grid(keys, |app, dir| app.navigate_command(dir)) {
             if on_the_wall {
                 match edge {
-                    Direction::Up => self.hand_off(ctx, Bar::Toolbar),
-                    Direction::Down => self.hand_off(ctx, Bar::Status),
+                    Direction::Up => self.hand_off_on(surface, Bar::Toolbar),
+                    Direction::Down => self.hand_off_on(surface, Bar::Status),
                     _ => {}
                 }
             }
@@ -1489,7 +1717,8 @@ impl XgViewApp {
     ///
     /// The layer ends the chain: with the wall not holding the keys, one of
     /// these surfaces has them, and nothing below this point is reached.
-    fn keys_off_the_grid(&mut self, ctx: &egui::Context, keys: &Keys) {
+    fn keys_off_the_grid(&mut self, surface: Surface, keys: &Keys) {
+        let ctx = surface.ctx;
         // The recording's strip has the focus: its arrows are its own and it
         // reads them itself, and the page keys are the events - the marks on the
         // strip and the two buttons on the bar are the same list. Back is not
@@ -1533,7 +1762,7 @@ impl XgViewApp {
                 // press would have put it - on the microphone, not on whichever
                 // control happens to hold that index now. See
                 // [`XgViewApp::ring_follows_the_call`].
-                self.ring_follows_the_call(ctx, TileBarAction::Hangup);
+                self.ring_follows_the_call(BarPress::on(surface), TileBarAction::Hangup);
             } else if self.tile_bar.is_open() && !self.tile_bar_pinned() {
                 self.tile_bar.hide();
                 self.leave_controls(ctx);
@@ -1541,19 +1770,23 @@ impl XgViewApp {
                 // The editor hangs over the Custom page: Back leaves the
                 // editor and puts that page back, with the ring on the control
                 // that opened it.
-                self.restore_focus = self.layout_editor.close_restoring();
+                let restore_focus = self.layout_editor.close_restoring();
+                self.set_restore_focus(restore_focus, SurfaceKind::Wall);
                 self.layout_picker.open(());
                 self.layout_picker_tab = Some(PickerTab::Custom);
                 // Keep the control that first opened the picker: leaving the
                 // editor and then backing out of the picker still has to
                 // return the ring to it. Clearing this here lost it forever.
             } else if self.layout_picker.is_open() {
-                self.restore_focus = self.layout_picker.close_restoring();
+                let restore_focus = self.layout_picker.close_restoring();
+                self.set_restore_focus(restore_focus, SurfaceKind::Wall);
             } else if self.portrait_aspect_picker.is_open() {
-                self.restore_focus = self.portrait_aspect_picker.close_restoring();
+                let restore_focus = self.portrait_aspect_picker.close_restoring();
+                self.set_restore_focus(restore_focus, SurfaceKind::Wall);
             } else if self.discovery.open {
                 self.discovery.open = false;
-                self.restore_focus = self.discovery.from.take();
+                let restore_focus = self.discovery.from.take();
+                self.set_restore_focus(restore_focus, SurfaceKind::Wall);
             } else if self.show_settings {
                 self.show_settings = false;
             } else {
@@ -1582,16 +1815,19 @@ impl XgViewApp {
                 // and a ring that was there a frame ago would read as none.
                 // See [`Self::start_playback`] and `tile_bar_overlay`.
                 if self.tile_bar_pinned() && self.focus_at_end == Some(tilebar::seat()) {
-                    self.back(ctx);
+                    self.back(surface);
                 } else {
                     self.leave_controls(ctx);
                 }
             }
-        } else if keys.down && !self.show_settings && self.toolbar_has_focus(ctx) {
+        } else if keys.down
+            && !self.show_settings
+            && (self.bar_has_focus_on(surface, Bar::Toolbar))
+        {
             // Below the bar there is only the wall, so the arrow that walks
             // off the bottom of it hands the keys back.
             self.leave_controls(ctx);
-        } else if keys.up && self.tile_bar_pinned() && self.scheduler.is_zoomed()
+        } else if keys.up && self.tile_bar_pinned() && self.any_zoomed()
             && self.bar_has_focus(ctx)
         {
             // Upright, the strip stands under the picture, so Up from it points
@@ -1600,7 +1836,9 @@ impl XgViewApp {
             // the picture keeps the keyboard. Up unwinds no magnification of its
             // own here; that is the second Back, once nothing has the ring.
             self.leave_controls(ctx);
-        } else if keys.up && self.status_has_focus(ctx) {
+        } else if keys.up
+            && (self.bar_has_focus_on(surface, Bar::Status))
+        {
             // The status row is below the wall, so the arrow back to the
             // wall from it is Up, the mirror of the one that came down.
             self.leave_controls(ctx);
@@ -1673,17 +1911,33 @@ impl XgViewApp {
         })
     }
 
-    pub(super) fn handle_keys(&mut self, ctx: &egui::Context) {
+    /// The one key pipeline both surfaces run.
+    ///
+    /// The wall and a secondary window differ in *where* the widgets were drawn,
+    /// not in what a key means. Passing the surface in keeps the waiting strip,
+    /// the confirm key, the recording's timeline and the layered Back in one
+    /// place: a secondary window used to carry a shortened copy of this body,
+    /// and every rule added here had to be rediscovered there.
+    pub(super) fn handle_keys_on(&mut self, surface: Surface) {
+        let ctx = surface.ctx;
+        // A panel drawn on the wall has no copy in a secondary window. Its keys
+        // are answered in the wall's context; letting a window step into one of
+        // these branches would move the focus of a widget this context never
+        // drew. The settings and the device window are the exception: F1/F2 are
+        // application keys and their guards decide when one may close.
+        if !surface.is_wall() && self.any_panel_is(Self::WALL_ONLY_PANELS) {
+            return;
+        }
         // The ring a direction press asked for, put down before anything of this
         // frame can be read against it - and before the early ways out below, so
         // that a request made on the frame a window opened is not left lying
         // about to be answered a minute later. The press is one frame behind the
         // request by design: see [`Self::claim_the_strip`].
-        if std::mem::take(&mut self.strip_claim)
+        if self.strip_claims.remove(&surface.kind.window_id())
             && self.tile_bar.is_open()
             && self.tile_bar_pinned()
         {
-            self.claim_the_strip(ctx);
+            self.claim_the_strip(surface);
         }
         // The old mouse dialog owns the keyboard while it is up. Its own
         // keybindings and egui's focus walk are how a viewer moves around it,
@@ -1782,17 +2036,22 @@ impl XgViewApp {
                 self.passphrase.close();
                 // Backing out of it leaves the export or import unasked for, and
                 // the button behind the prompt takes the focus again.
-                self.restore_focus = self.file_dialog_anchor.take().or(self.restore_focus);
+                let restore_focus = self.file_dialog_anchor.take().or(self.restore_focus);
+                self.set_restore_focus(restore_focus, SurfaceKind::Wall);
             } else if self.remove_confirm.is_open() {
                 // The focus goes back to the button that opened it, which is
                 // then forgotten: a closed window does not keep pointing at one.
-                self.restore_focus = self.remove_confirm.close_restoring();
+                let restore_focus = self.remove_confirm.close_restoring();
+                self.set_restore_focus(restore_focus, SurfaceKind::Wall);
             } else if self.system_confirm.is_open() {
-                self.restore_focus = self.system_confirm.close_restoring();
+                let restore_focus = self.system_confirm.close_restoring();
+                self.set_restore_focus(restore_focus, SurfaceKind::Wall);
             } else if self.camera_edit.is_open() {
-                self.restore_focus = self.camera_edit.close_restoring();
+                let restore_focus = self.camera_edit.close_restoring();
+                self.set_restore_focus(restore_focus, SurfaceKind::Wall);
             } else if self.download_panel.is_open() {
-                self.restore_focus = self.download_panel.close_restoring();
+                let restore_focus = self.download_panel.close_restoring();
+                self.set_restore_focus(restore_focus, SurfaceKind::Wall);
             }
             return;
         }
@@ -1833,7 +2092,7 @@ impl XgViewApp {
         // focus back to the control the window opened on and is spent doing
         // that, the way a seat's first arrow is spent on the magnified bar's
         // first control. See `tilebar::first_arrow_target`.
-        if !nav_owns {
+        if !nav_owns && surface.is_wall() {
             if let Some(anchor) = self.screen_anchor() {
                 if Self::direction_pressed(ctx) {
                     ctx.memory_mut(|memory| memory.request_focus(anchor));
@@ -1975,20 +2234,10 @@ impl XgViewApp {
                     if self.tile_bar_available(action) {
                         ctx.input_mut(|input| consume_any(input, &CONFIRM_KEYS));
                         if keys.enter_fresh {
-                            self.tile_bar_activate(action, ctx);
-                            // The microphone and the handset are the two ends of
-                            // one key, and starting or ending a call replaces the
-                            // row under the ring: an index that named the
-                            // microphone names nothing once the call is up. See
-                            // `ring_follows_the_call`.
-                            self.ring_follows_the_call(ctx, action);
-                            // The picture and its recording are the same two
-                            // ends of one key on a pinned strip: a ring kept
-                            // across the switch is the ring the viewer asked for,
-                            // and the place it was on names a control the other
-                            // row does not have. See
-                            // `ring_follows_the_switch`.
-                            self.ring_follows_the_switch(ctx, action);
+                            // The call's handset and the recording's way back
+                            // are both handled by the one entrance, so a key, a
+                            // pointer and a media command keep the same ring.
+                            self.activate_bar_action(BarPress::on(surface), action);
                             return;
                         }
                     }
@@ -2010,7 +2259,7 @@ impl XgViewApp {
         // +/- to work on the picture. `consume_key(NONE, ..)` leaves Ctrl+/- to
         // egui's UI zoom. Plus and Equals are OR-ed non-short-circuit so both
         // events are drained; Shift+= and the keypad key are separate variants.
-        if self.scheduler.is_zoomed() && !self.modal_is_up() && !self.show_settings {
+        if self.any_zoomed() && !self.modal_is_up() && !self.show_settings {
             let (zoom_in, zoom_out) = ctx.input_mut(|input| {
                 let none = Modifiers::NONE;
                 (
@@ -2026,8 +2275,9 @@ impl XgViewApp {
             }
         }
 
-        self.keys_of_the_application(ctx, &keys);
-        self.keys_of_the_wall(ctx, &keys);
+        self.keys_of_the_application(surface, &keys);
+        self.keys_of_the_page(surface, &keys);
+        self.keys_of_the_layout(&keys);
 
         // A control of the navigation layer: the arrow moves by declaration -
         // the scope's order, then its exits - and not by geometry. Answered
@@ -2038,17 +2288,17 @@ impl XgViewApp {
         }
 
         if !grid_owns {
-            self.keys_off_the_grid(ctx, &keys);
+            self.keys_off_the_grid(surface, &keys);
             return;
         }
 
         if self.scheduler.is_zoomed() {
-            self.keys_of_the_magnified(ctx, &keys);
+            self.keys_of_the_magnified(surface, &keys);
         } else {
-            self.keys_of_the_grid(ctx, &keys);
+            self.keys_of_the_grid(surface, &keys);
         }
         if keys.back {
-            self.back(ctx);
+            self.back(surface);
         }
     }
 }
@@ -2124,6 +2374,7 @@ mod tests {
     #[test]
     fn a_remote_scrolls_the_devices_body_too() {
         let input = include_str!("input.rs");
+        let input = &input[..input.find("#[cfg(test)]").unwrap_or(input.len())];
         let scopes = format!("Some(\"settings-body\" | \"{}\")", "dialog-body");
         assert!(input.contains(&scopes), "both bodies ask for the scroll");
         let dialogs = include_str!("../dialogs.rs");
@@ -2138,6 +2389,7 @@ mod tests {
     #[test]
     fn a_pinned_bar_is_not_the_application_keys_to_take_down() {
         let source = include_str!("input.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         let keys = source.find("let pages_are_the_strips = self.strip_has_focus(ctx);").unwrap();
         let tail = &source[keys..keys + 800];
         let hide = tail.find("self.tile_bar.hide();").expect("the keys still clear a floating bar");

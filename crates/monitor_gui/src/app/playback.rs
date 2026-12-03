@@ -405,7 +405,7 @@ impl XgViewApp {
     /// A channel index is a position in the wall's own list, so it is read back
     /// into an entry through the same mapping everything else uses.
     pub(super) fn magnified_camera(&self) -> Option<&CameraSource> {
-        let channel = self.scheduler.zoom()?;
+        let channel = self.effective_zoom()?;
         let slot = *self.config.active_slots().get(channel)?;
         self.config.cameras.get(slot)
     }
@@ -509,7 +509,11 @@ impl XgViewApp {
     /// about a recording is allowed to be outstanding.
     pub(super) fn playback_is_asking(&self) -> bool {
         self.playback_asking.is_some_and(|(channel, at)| {
-            at.elapsed() <= ANCHOR_WAIT && self.scheduler.zoom() == Some(channel)
+            // Asked on the wall's frame as well as a window's. When a window
+            // holds the zoom the scheduler's value here is the wall's (none),
+            // so reading it would say the question was abandoned and drop the
+            // box's answer - a press on the recording control did nothing.
+            at.elapsed() <= ANCHOR_WAIT && self.effective_zoom() == Some(channel)
         })
     }
 
@@ -522,13 +526,10 @@ impl XgViewApp {
     /// first Back would be spent letting it go, and Left and Right would walk
     /// a strip the viewer never asked to walk. Only the bar's own focus is
     /// given up; a window over the wall keeps whatever it was given.
-    pub(super) fn release_the_waiting_seat(&self, ctx: &egui::Context) {
-        if let Some(id) = ctx
-            .memory(|memory| memory.focused())
-            .filter(|id| tilebar::owns(*id))
-        {
-            ctx.memory_mut(|memory| memory.surrender_focus(id));
-        }
+    pub(super) fn release_the_waiting_seat(&mut self) {
+        // The answer arrives on the wall's frame, but the seat may have been
+        // drawn in a window. Let the surface that owns the strip decide.
+        self.queue_focus(self.bar_surface(), FocusOp::SurrenderBarSeat);
     }
 
     pub(super) fn enter_playback(&mut self) {
@@ -540,7 +541,8 @@ impl XgViewApp {
             tracing::debug!(target: "xgview::app", "enter playback: the box is still answering");
             return;
         }
-        let Some(channel) = self.scheduler.zoom() else {
+        // The magnified channel, whether the wall or a window holds it.
+        let Some(channel) = self.effective_zoom() else {
             tracing::debug!(target: "xgview::app", "enter playback: nothing magnified");
             return;
         };
@@ -601,7 +603,7 @@ impl XgViewApp {
     #[allow(clippy::too_many_arguments)]
     pub(super) fn start_playback(
         &mut self,
-        ctx: &egui::Context,
+        _ctx: &egui::Context,
         channel: usize,
         source: Source,
         window: (i64, i64),
@@ -738,7 +740,7 @@ impl XgViewApp {
         // spent letting go of a cursor nobody can see. See
         // [`Self::ring_follows_the_switch`] and
         // [`Self::place_the_anchored_ring`].
-        self.restore_focus = keep_ring.then(tilebar::seat);
+        self.set_restore_focus(keep_ring.then(tilebar::seat), self.bar_surface());
         // The wait held the keyboard on that same seat while the strip was one
         // turning mark. A box that answers within the frame never put it
         // there; a box that took a frame longer leaves it behind in the
@@ -748,7 +750,7 @@ impl XgViewApp {
         // the bar's own focus is given up: a window over the wall still owns
         // whatever it was given. See [`Self::playback_is_asking`].
         if !keep_ring {
-            self.release_the_waiting_seat(ctx);
+            self.release_the_waiting_seat();
         }
         // A new recording starts at normal speed whatever the last one was
         // played at, and says so: the channel's control outlives the request
@@ -1745,9 +1747,7 @@ impl XgViewApp {
         // the picture must not put one on the next camera: the first Right
         // would be spent lighting the strip instead of stepping back. See
         // [`Self::step_zoom`] and [`Self::focus_at_end`].
-        let keep_ring = self
-            .focus_at_end
-            .is_some_and(|id| tilebar::index_of(id).is_some());
+        let keep_ring = self.bar_focus().and_then(tilebar::index_of).is_some();
         let Some(playback) = self.playback.take() else {
             return;
         };
@@ -1760,7 +1760,7 @@ impl XgViewApp {
         // control that undoes it every frame, so it needs only a seat to stand
         // on until that frame is drawn. No ring was drawn: put no seat down,
         // for the reason above.
-        self.restore_focus = keep_ring.then(tilebar::seat);
+        self.set_restore_focus(keep_ring.then(tilebar::seat), self.bar_surface());
         self.manager.stop_clip(playback.index);
         self.channels.remove(&playback.index);
         self.textures.remove(&playback.index);

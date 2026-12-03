@@ -24,7 +24,7 @@ impl XgViewApp {
     /// page turn; changing the device clears the memory.
     fn sync_audio_sink(&mut self) {
         if !sound_is_wanted(
-            self.scheduler.is_zoomed(),
+            self.any_zoomed(),
             self.sound_on,
             self.call_mutes_speaker(),
         ) {
@@ -88,7 +88,8 @@ impl XgViewApp {
     /// brings it back. The sound switch is left as the viewer set it. See
     /// [`Self::set_talking`].
     pub(super) fn apply_audio(&mut self) {
-        let index = self.scheduler.zoom();
+        // The sound follows the magnified picture whichever surface holds it.
+        let index = self.effective_zoom();
         // The sound follows the picture: while a recording plays, the channel
         // that is audible is the one playing it, not the camera's own - which
         // is still running underneath and would otherwise be the only one the
@@ -152,7 +153,7 @@ impl XgViewApp {
             }
         }
         self.talking = on;
-        self.talk_index = on.then(|| self.scheduler.zoom()).flatten();
+        self.talk_index = on.then(|| self.effective_zoom()).flatten();
         self.manager.talk().set_talking(on);
         // A call replaces the whole row with the one control that ends it, and
         // the row that comes back afterwards is the one it was: the anchor the
@@ -514,7 +515,7 @@ impl XgViewApp {
     pub(super) fn magnified_has_audio(&self) -> bool {
         // The picture's channel, not the camera's: a recording that carries
         // sound shows the switch, and one that does not takes it away.
-        self.scheduler.zoom().is_some_and(|index| {
+        self.effective_zoom().is_some_and(|index| {
             self.view_channel(index)
                 .map_or(true, |channel| channel.audio || !channel.audio_known)
         })
@@ -538,7 +539,7 @@ impl XgViewApp {
     /// The main stream, whichever one the grid is pulling: a call goes to what
     /// the viewer is looking at, and that is the address the probe asked about.
     pub(super) fn magnified_stream_uri(&self) -> Option<String> {
-        let index = self.scheduler.zoom()?;
+        let index = self.effective_zoom()?;
         let slot = self.config.active_slots().get(index).copied()?;
         let camera = self.config.cameras.get(slot)?;
         Some(camera.stream_uri(StreamKind::Main).to_string())
