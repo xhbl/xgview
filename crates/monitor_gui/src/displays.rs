@@ -67,7 +67,13 @@ pub fn adapters() -> Vec<(String, String)> {
 
 #[cfg(target_os = "macos")]
 mod macos {
+    use std::collections::HashMap;
+
+    use cocoa::appkit::NSScreen;
+    use cocoa::base::{id, nil};
+    use cocoa::foundation::{NSArray, NSDictionary, NSAutoreleasePool, NSString};
     use core_graphics::display::{CGDirectDisplayID, CGDisplay};
+    use objc::{msg_send, sel, sel_impl};
 
     use monitor_core::workspace::{Screen, WindowRect};
 
@@ -108,11 +114,17 @@ mod macos {
     /// is in points with a top-left origin, the space winit's public position
     /// API uses; the work rectangles here are in physical pixels, so each is
     /// scaled by the display it belongs to.
+    ///
+    /// Called on the main UI thread: `NSScreen` is main-thread-only in AppKit,
+    /// and winit defers its own screen queries onto that thread for the same
+    /// reason. All callers here (startup restore, doctor, the settle watch)
+    /// already run there.
     pub(super) fn screens() -> Vec<Screen> {
         let Ok(displays) = CGDisplay::active_displays() else {
             return Vec::new();
         };
         let main = CGDisplay::main().id;
+        let work_areas = work_areas();
         let mut found = Vec::new();
         for id in displays {
             let display = CGDisplay::new(id);
@@ -130,11 +142,22 @@ mod macos {
                 .display_mode()
                 .map(|mode| scale(mode.pixel_width(), mode.width()))
                 .unwrap_or(1.0);
+            // NSScreen's visibleFrame is the only work area that leaves room
+            // for the menu bar and Dock; CGDisplayBounds alone includes them.
+            // Windows uses rcWork and X11 uses _NET_WORKAREA for the same job.
+            // The two APIs use opposite Y origins, so work_areas() has already
+            // flipped Cocoa's frame into CG's top-left space, in points.
+            let area = work_areas.get(&id).copied().unwrap_or(WorkArea {
+                x: bounds.origin.x as f32,
+                y: bounds.origin.y as f32,
+                width: points_width,
+                height: points_height,
+            });
             let work = WindowRect {
-                x: bounds.origin.x as f32 * factor,
-                y: bounds.origin.y as f32 * factor,
-                width: points_width * factor,
-                height: points_height * factor,
+                x: area.x * factor,
+                y: area.y * factor,
+                width: area.width * factor,
+                height: area.height * factor,
             };
             found.push(Screen {
                 work,
@@ -148,6 +171,79 @@ mod macos {
             });
         }
         found
+    }
+
+    /// A display's usable rectangle in points, top-left origin (CG's space).
+    #[derive(Clone, Copy)]
+    struct WorkArea {
+        x: f32,
+        y: f32,
+        width: f32,
+        height: f32,
+    }
+
+    /// The menu-bar-and-Dock-free area of each display, keyed by CG display id.
+    ///
+    /// Cocoa and CoreGraphics disagree on the Y axis: Cocoa puts the origin at
+    /// the bottom left of the main display and Y grows upward, CoreGraphics at
+    /// the top left and Y grows downward. Both report a display's full frame,
+    /// so the insets can be taken in Cocoa space and applied to the CG frame:
+    /// what is inset from the top in Cocoa is inset from the top in CG too.
+    fn work_areas() -> HashMap<CGDirectDisplayID, WorkArea> {
+        // Cocoa hands back autoreleased objects; the key below is alloc/init'd
+        // and made autoreleased explicitly. A pool drains all of them on exit.
+        objc::rc::autoreleasepool(|| unsafe {
+            let mut found = HashMap::new();
+            let screens: id = NSScreen::screens(nil);
+            if screens.is_null() {
+                return found;
+            }
+            let count = NSArray::count(screens);
+            let key: id = NSString::alloc(nil).init_str("NSScreenNumber").autorelease();
+            for i in 0..count {
+                let screen: id = NSArray::objectAtIndex(screens, i);
+                if screen.is_null() {
+                    continue;
+                }
+                let description: id = NSScreen::deviceDescription(screen);
+                if description.is_null() {
+                    continue;
+                }
+                // AppKit guarantees NSScreenNumber is an NSNumber.
+                let number: id = NSDictionary::objectForKey_(description, key);
+                if number.is_null() {
+                    continue;
+                }
+                // objc 0.2's msg_send! expands a `cargo-clippy` cfg that the
+                // current check-cfg lint does not know about.
+                #[allow(unexpected_cfgs)]
+                let display_id: CGDirectDisplayID = msg_send![number, unsignedIntValue];
+                let frame = NSScreen::frame(screen);
+                let visible = NSScreen::visibleFrame(screen);
+                let frame_top = frame.origin.y + frame.size.height;
+                let visible_top = visible.origin.y + visible.size.height;
+                let inset_top = (frame_top - visible_top) as f32;
+                let inset_left = (visible.origin.x - frame.origin.x) as f32;
+                let width = visible.size.width as f32;
+                let height = visible.size.height as f32;
+                if width < 1.0 || height < 1.0 {
+                    continue;
+                }
+                // In CG space the display's top edge is its bounds origin Y;
+                // inset from there by the same amount Cocoa reported.
+                let bounds = CGDisplay::new(display_id).bounds();
+                found.insert(
+                    display_id,
+                    WorkArea {
+                        x: (bounds.origin.x as f32) + inset_left,
+                        y: (bounds.origin.y as f32) + inset_top,
+                        width,
+                        height,
+                    },
+                );
+            }
+            found
+        })
     }
 
     /// The displays for the diagnostic listing.

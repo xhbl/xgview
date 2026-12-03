@@ -2558,7 +2558,7 @@ dependencies = [
 
 [[package]]
 name = "monitor_android"
-version = "2.4.33"
+version = "2.4.34"
 dependencies = [
  "android-activity",
  "eframe",
@@ -2570,7 +2570,7 @@ dependencies = [
 
 [[package]]
 name = "monitor_codec"
-version = "2.4.33"
+version = "2.4.34"
 dependencies = [
  "bytes",
  "ffmpeg-next",
@@ -2585,7 +2585,7 @@ dependencies = [
 
 [[package]]
 name = "monitor_core"
-version = "2.4.33"
+version = "2.4.34"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -2622,10 +2622,11 @@ dependencies = [
 
 [[package]]
 name = "monitor_gui"
-version = "2.4.33"
+version = "2.4.34"
 dependencies = [
  "android-activity",
  "anyhow",
+ "cocoa",
  "core-graphics 0.23.2",
  "cpal",
  "crossbeam-channel",
@@ -2639,6 +2640,7 @@ dependencies = [
  "monitor_i18n",
  "ndk 0.9.0",
  "ndk-context",
+ "objc",
  "raw-window-handle",
  "rustix 1.1.5",
  "souvlaki",
@@ -2652,7 +2654,7 @@ dependencies = [
 
 [[package]]
 name = "monitor_i18n"
-version = "2.4.33"
+version = "2.4.34"
 dependencies = [
  "fluent-bundle",
  "sys-locale",
@@ -5875,7 +5877,7 @@ checksum = "163b33ed8786455e2fa5d72f554057ce3f3182425434f756cd39c99839d88e23"
 
 [[package]]
 name = "xgview"
-version = "2.4.33"
+version = "2.4.34"
 dependencies = [
  "anyhow",
  "embed-resource",
