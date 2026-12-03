@@ -1120,6 +1120,18 @@ fn layout_hint(layout: GridLayout) -> &'static str {
 /// scopes, so the arrow keys walk their controls in draw order the same way on
 /// every screen. A window has its own `Nav` with just these three; the wall
 /// starts with them and adds the scopes of its panels and dialogs on top.
+/// The scopes of the dialogs either surface can open: the camera form and the
+/// removal question. They are declared beside the wall's other scopes but
+/// named apart, because a secondary window paints the same two dialogs and
+/// must walk them with the same declarations - a control registered in a scope
+/// the navigation layer has no definition for cannot be reached by an arrow.
+pub(super) fn dialog_scopes() -> Vec<(&'static str, ScopeDef)> {
+    vec![
+        ("edit-body", ScopeDef::new(Axis::Column)),
+        ("confirm-body", ScopeDef::new(Axis::Column)),
+    ]
+}
+
 pub(super) fn wall_scopes() -> Vec<(&'static str, ScopeDef)> {
     vec![
         ("wall", ScopeDef::new(Axis::Row)),
@@ -1498,6 +1510,15 @@ pub struct XgViewApp {
     /// only bring itself forward, so the request crosses here as a flag and is
     /// spent from the wall's own context. See `panel_keys`.
     activate_wall_pending: bool,
+    /// A window restored at startup was told to go full screen a couple of
+    /// frames in, and that resize took the foreground off the wall: winit's
+    /// `SetWindowPos` for a full screen change carries no `NOACTIVATE`, so
+    /// `with_active(false)` at creation cannot hold it. The time is when that
+    /// request went out; the wall asks for the focus back once, a few frames
+    /// later, when the resize and its focus events have all landed. Asking on
+    /// the same frame is a no-op, and asking when the wall still has the focus
+    /// is one too - so a short fixed wait covers both without a second rule.
+    wall_to_front: Option<Instant>,
     /// F11 arrived in a secondary window. The window is taken out of
     /// `self.windows` while it paints, so its own key handler applies the toggle
     /// to the window it still holds once the shared key pipeline returns.
@@ -2225,8 +2246,6 @@ impl XgViewApp {
             ("layout-editor-grid-row-5", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-editor-grid-row-4")).exit(Dir::Down, Exit::ScopeAt("layout-editor-grid-row-6"))),
             ("layout-editor-grid-row-6", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-editor-grid-row-5")).exit(Dir::Down, Exit::Scope("layout-editor-actions"))),
             ("layout-editor-actions", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-editor-grid-row-6"))),
-            ("edit-body", ScopeDef::new(Axis::Column)),
-            ("confirm-body", ScopeDef::new(Axis::Column)),
             ("passphrase-body", ScopeDef::new(Axis::Column)),
             ("juanz-row", ScopeDef::new(Axis::Row)),
             ("aspect-picker", ScopeDef::new(Axis::Column)),
@@ -2239,6 +2258,9 @@ impl XgViewApp {
         // The layout picker's rows: declared beside the picker, because a
         // window opens the same picker and walks it with the same scopes.
         scopes.extend(pickers::layout_picker_scopes());
+        // The camera form and the removal question can be opened here or in a
+        // window; both walk the one declaration.
+        scopes.extend(dialog_scopes());
         // The picker's own scopes are declared with the window that walks them;
         // see `file_picker::scopes`. The save panel's, likewise, beside the
         // panel: see `download::scopes`.
@@ -2324,6 +2346,7 @@ impl XgViewApp {
             on_top: OnTop::default(),
             come_forward: false,
             activate_wall_pending: false,
+            wall_to_front: None,
             fullscreen_toggle_window: None,
             focus_ops: HashMap::new(),
             restore_focus_view: None,
@@ -3920,13 +3943,19 @@ impl XgViewApp {
         PanelKind::Passphrase,
     ];
 
-    /// A picker or file window that consumes the layout digits and page keys.
+    /// A dialog that consumes the layout digits and page keys: while one is
+    /// up, a press must not turn a page or change a grid behind it. The camera
+    /// form and the removal question join this list because a window showing
+    /// one now runs the same key pipeline as the wall - before that, skipping
+    /// the pipeline was what kept the wall from answering those keys.
     const LAYOUT_PANELS: &'static [PanelKind] = &[
         PanelKind::FileJob,
         PanelKind::LayoutEditor,
         PanelKind::LayoutPicker,
         PanelKind::PortraitPicker,
         PanelKind::CombinedInfo,
+        PanelKind::CameraEdit,
+        PanelKind::RemoveConfirm,
     ];
 
     /// Whether a panel is up, answered against one list.
@@ -3960,16 +3989,6 @@ impl XgViewApp {
         self.layout_picker.is_open_elsewhere(kind)
             || self.camera_edit.is_open_elsewhere(kind)
             || self.remove_confirm.is_open_elsewhere(kind)
-    }
-
-    /// Whether a modal painted on `kind` is up. Its own keys are answered by
-    /// the modal while it is up, so that surface's key pipeline stands down -
-    /// the same question the old layout-picker gate asked, now covering the
-    /// camera windows as well with one owner-aware answer.
-    fn modal_is_up_on(&self, kind: SurfaceKind) -> bool {
-        self.layout_picker.is_open_on(kind)
-            || self.camera_edit.is_open_on(kind)
-            || self.remove_confirm.is_open_on(kind)
     }
 
     /// The anchor of a panel painted on `kind`, for the frame that has to put
@@ -4609,6 +4628,19 @@ impl XgViewApp {
         // a viewport can only be raised from its own update.
         if std::mem::take(&mut self.activate_wall_pending) {
             ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+        }
+        // The full screen a restored window asked for took the foreground in
+        // its resize, after `with_active(false)` had done its work at creation.
+        // Ask once, a few frames later, when every resize has landed: if the
+        // wall still has the focus the platform ignores the request, and if it
+        // lost it the wall comes back. A short, fixed wait covers both - asking
+        // on the same frame is a no-op, because the platform only raises a
+        // window it no longer considers frontmost.
+        if let Some(since) = self.wall_to_front {
+            if since.elapsed() >= Duration::from_millis(250) {
+                self.wall_to_front = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
         }
 
         // A suspension with a clock on it ends by itself, on the first frame
@@ -6678,9 +6710,13 @@ mod tests {
         );
         let leave = rest.find("// Nothing else is a layer").expect("the ring is the last answer");
         let head = &rest[..leave];
-        for panel in ["layout_editor.is_open()", "layout_picker.is_open()", "portrait_aspect_picker.is_open()", "show_settings"] {
+        for panel in ["layout_editor.is_open()", "portrait_aspect_picker.is_open()", "show_settings"] {
             assert!(head.contains(panel), "{panel} is a layer and Back must close it first");
         }
+        assert!(
+            !head.contains("layout_picker.is_open()"),
+            "the picker is answered earlier, by the owner-aware modal Back"
+        );
     }
 
     /// The layout editor is a page over the Custom picker, not a replacement
@@ -8033,7 +8069,7 @@ mod tests {
             "a magnified window's page keys step its channels"
         );
         let at = input.find("fn keys_of_the_application(").unwrap();
-        let body = &input[at..(at + 3200).min(input.len())];
+        let body = &input[at..(at + 3800).min(input.len())];
         assert!(
             body.contains("surface.is_wall() || self.scheduler.is_zoomed()"),
             "the strip goes down only when a page key was answered"
@@ -8237,16 +8273,21 @@ mod tests {
         }
     }
 
-    /// A window's modal Back is answered inside the borrow, with that window's
-    /// navigation layer in place, so a Backspace in a field stays a Backspace.
+    /// A dialog's Back is answered by the one pipeline on both surfaces. The
+    /// window reaches it inside its borrow, where `typing` sees the field this
+    /// viewport just drew - a Backspace in a name stays a Backspace.
     #[test]
-    fn a_windows_modal_back_is_answered_inside_the_borrow() {
+    fn a_dialogs_back_is_answered_by_the_one_pipeline() {
         let screens = include_str!("screens.rs");
         let screens = &screens[..screens.find("#[cfg(test)]").unwrap_or(screens.len())];
-        let borrow = screens.find("let borrowed = self.borrow_view(&mut window);").unwrap();
-        let grid = borrow + screens[borrow..].find("self.draw_grid(ui);").unwrap();
-        let back = grid + screens[grid..].find("self.back_out_of_modal(surface);").unwrap();
-        assert!(borrow < grid && grid < back, "the Back answer follows the draw inside the borrow");
+        assert!(
+            screens.contains("self.window_keys(child, &mut window);"),
+            "a window's keys, Back included, go through the shared pipeline"
+        );
+        assert!(
+            !screens.contains("self.back_out_of_modal(surface);"),
+            "Back is not answered a second time as the dialog is drawn"
+        );
         let input = include_str!("input.rs");
         let input = &input[..input.find("#[cfg(test)]").unwrap_or(input.len())];
         assert!(
@@ -8254,6 +8295,12 @@ mod tests {
             "one Back answer serves both surfaces"
         );
         assert!(input.contains("self.typing(ctx)"), "the answer still checks for a field");
+        // The dialog's Back is asked before the field gets to spend Backspace
+        // as a caret key, so a name cannot swallow the way out.
+        let pipeline = input.find("pub(super) fn handle_keys_on(").unwrap();
+        let back = input[pipeline..].find("if self.back_out_of_modal(surface)").unwrap() + pipeline;
+        let field = input[pipeline..].find("if typing && self.keys_of_the_field(").unwrap() + pipeline;
+        assert!(back < field, "the dialog answers Back before the field sees it");
     }
 
     /// A ring is a keyboard thing. A strip opened by a pointer or a touch
@@ -8336,11 +8383,11 @@ mod tests {
         assert!(body.contains("slot(self).reopen(payload)"));
         let input = include_str!("input.rs");
         let input = &input[..input.find("#[cfg(test)]").unwrap_or(input.len())];
-        // The two camera windows share the Back answer with the rest of the
-        // pipeline; the picker keeps its older branch. Both must read the
-        // owner before closing forgets it.
+        // All three dialogs that either surface can open share the one
+        // owner-aware Back answer. Each must read the owner before closing
+        // forgets it.
         let back = input.find("pub(super) fn back_out_of_modal(").unwrap();
-        let back = &input[back..(back + 3200).min(input.len())];
+        let back = &input[back..(back + 4500).min(input.len())];
         for name in ["remove_confirm", "camera_edit"] {
             let at = back.find(&format!("}} else if self.{name}.is_open_on(kind) {{")).unwrap();
             let owner = back[at..].find("let owner = self.").unwrap() + at;
@@ -8351,8 +8398,11 @@ mod tests {
                 "{name} gives its focus back in its own surface"
             );
         }
-        let at = input.find("} else if self.layout_picker.is_open() {").unwrap();
-        let body = &input[at..(at + 300).min(input.len())];
+        // The picker's Back used to live in the wall's own `back()` chain,
+        // which a window showing a modal never reached. It is one of the
+        // owner-aware answers in `back_out_of_modal` now.
+        let at = back.find("} else if self.layout_picker.is_open_on(kind) {").unwrap();
+        let body = &back[at..(at + 700).min(back.len())];
         assert!(
             body.contains("let owner = self.layout_picker.owner();")
                 && body.contains("self.set_restore_focus(restore_focus, owner)"),
@@ -8362,31 +8412,42 @@ mod tests {
 
     /// One painter and one hand-off for the camera windows, filtered by the
     /// owner each carries. Both surfaces call the same two entrances.
-    /// A modal on a surface answers that surface's keys; a modal elsewhere
-    /// leaves its keys to its own frame. The gate is one owner-aware question
-    /// for all three windows, not a copy per modal.
+    /// A dialog on either surface runs the one key pipeline: its controls are
+    /// in that surface's navigation layer, and standing the pipeline down left
+    /// a remote with a ring it could not move. A dialog owned by the other
+    /// surface is still turned away at the pipeline's own entrance.
     #[test]
-    fn a_surface_with_its_own_modal_stands_down_from_the_key_pipeline() {
-        let app = include_str!("mod.rs");
-        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
-        let at = app.find("fn modal_is_up_on(").unwrap();
-        let body = &app[at..(at + 500).min(app.len())];
-        assert_eq!(body.matches("is_open_on(kind)").count(), 3);
+    fn a_dialog_runs_the_same_key_pipeline_on_both_surfaces() {
         let screens = include_str!("screens.rs");
         let screens = &screens[..screens.find("#[cfg(test)]").unwrap_or(screens.len())];
         assert!(
-            screens.contains("let modal_owns_keys = self.modal_is_up_on(SurfaceKind::Window(window.id));"),
-            "the gate stands down only for a window's own modal"
+            screens.contains("self.window_keys(child, &mut window);"),
+            "a window always hands its keys to the shared pipeline"
         );
         assert!(
-            !screens.contains("if self.foreign_modal_is_up(SurfaceKind::Window(window.id)) {"),
-            "the gate must not be inverted: no modal means the keys still run"
+            !screens.contains("modal_owns_keys"),
+            "there is no second gate for a window's own dialog"
+        );
+        assert!(
+            !screens.contains("self.back_out_of_modal(surface);"),
+            "Back is answered once, inside the pipeline, not again as it draws"
         );
         let input = include_str!("input.rs");
         let input = &input[..input.find("#[cfg(test)]").unwrap_or(input.len())];
         assert!(
             input.contains("self.foreign_modal_is_up(surface.kind)"),
             "a modal owned elsewhere still early-returns inside the pipeline"
+        );
+        // The picker's Back is one owner-aware answer for both surfaces now.
+        let back = input.find("fn back_out_of_modal(").unwrap();
+        let back = &input[back..(back + 2800).min(input.len())];
+        assert!(
+            back.contains("self.layout_picker.is_open() && mine(self.layout_picker.owner())"),
+            "the picker closes from either surface through the same gate"
+        );
+        assert!(
+            back.contains("self.layout_picker.close_restoring()"),
+            "and puts the ring back on the surface that opened it"
         );
     }
 
@@ -8492,5 +8553,27 @@ mod tests {
         assert!(body.contains("if self.wall_draws_tile_bar() {\n            self.place_the_anchored_ring(ctx);"));
         let windows = include_str!("screens.rs");
         assert!(windows.contains("self.place_the_anchored_ring(child);"));
+    }
+
+    #[test]
+    fn a_restored_full_screen_window_gives_the_wall_back_its_foreground() {
+        let app = include_str!("mod.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
+        let at = app.find("if let Some(since) = self.wall_to_front").unwrap();
+        let body = &app[at..(at + 700).min(app.len())];
+        assert!(
+            body.contains("Duration::from_millis(250)")
+                && body.contains("ViewportCommand::Focus"),
+            "the wall asks once, after the resize has landed"
+        );
+        let windows = include_str!("screens.rs");
+        let windows = &windows[..windows.find("#[cfg(test)]").unwrap_or(windows.len())];
+        let at = windows.find("child.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true))").unwrap();
+        let body = &windows[at..(at + 900).min(windows.len())];
+        assert!(
+            body.contains("if window.arrives_inactive")
+                && body.contains("self.wall_to_front = Some(Instant::now())"),
+            "only a startup window's own full screen request starts the wait"
+        );
     }
 }

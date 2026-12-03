@@ -177,6 +177,14 @@ pub(super) struct WallWindow {
     born: Option<egui::Rect>,
     /// Whether it is being kept out of sight while it is carried.
     hidden: bool,
+    /// A window brought back with the startup batch arrives without taking
+    /// the foreground. Every viewport is created active by default, so a start
+    /// with several restored windows left the last one in front and named it
+    /// `active_view` - the viewer came back to a window they did not choose,
+    /// and a remote key without a window of its own went there. A window
+    /// opened during the session still arrives active, as the viewer asked,
+    /// even when its geometry came from the file.
+    arrives_inactive: bool,
     /// Commands to hand this window on its next frame: a window cannot be moved
     /// from outside its own viewport.
     pending: Vec<egui::ViewportCommand>,
@@ -421,10 +429,12 @@ impl WallWindow {
             // toolbar and status row around the page it shows. The wall's
             // panels and dialogs are not here: a window has none of them. The
             // layout picker it opens is walked with the same scopes the wall's
-            // is.
+            // is, and so are the camera form and the removal question it can
+            // open from its own row.
             nav: {
                 let mut scopes = super::wall_scopes();
                 scopes.extend(super::pickers::layout_picker_scopes());
+                scopes.extend(super::dialog_scopes());
                 Nav::new(&scopes)
             },
             owner: Owner::Grid,
@@ -444,6 +454,7 @@ impl WallWindow {
             bars: None,
             born: None,
             hidden: false,
+            arrives_inactive: false,
             pending: Vec::new(),
             pending_move: None,
             placed_at: Instant::now(),
@@ -812,6 +823,11 @@ impl XgViewApp {
             let id = self.next_window_id;
             self.next_window_id += 1;
             let mut window = WallWindow::restore(id, page, state, self.caps.remembers_place());
+            // Only the windows restored as a batch at startup stand down from
+            // the foreground. `open_window` also uses `restore` when a page has
+            // a remembered geometry, but that is a window the viewer just
+            // asked for: it has to arrive active like any other new one.
+            window.arrives_inactive = true;
             // Coming back full screen is the same request as pressing the key:
             // the picture and nothing else, no bar that fades after a moment.
             if window.fullscreen && self.window_hides_on_fullscreen() {
@@ -1172,6 +1188,16 @@ impl XgViewApp {
                     } else {
                         child.send_viewport_cmd(egui::ViewportCommand::Fullscreen(true));
                         window.fullscreen_sent = true;
+                        // A restored window starts inactive, but this resize
+                        // is a later activation of its own: winit's full
+                        // screen `SetWindowPos` carries no `NOACTIVATE`. Ask
+                        // for the wall a few frames later, after the resize
+                        // and its focus events have landed. Only startup
+                        // windows do this - an F11 the viewer pressed means
+                        // to keep that window.
+                        if window.arrives_inactive {
+                            self.wall_to_front = Some(Instant::now());
+                        }
                     }
                 }
                 if child.input(|input| input.viewport().focused.unwrap_or(false)) {
@@ -1280,15 +1306,14 @@ impl XgViewApp {
                 // strip did nothing in a window even though the same click on
                 // the wall worked.
                 self.track_tap(Surface::window(child, window.id));
-                // A window showing a modal lets the modal answer its keys.
-                // This used to ask only about the layout picker; the camera
-                // form and the removal question are now owned the same way,
-                // so one owner-aware question covers all three. Every other
-                // frame runs the same key pipeline as the wall.
-                let modal_owns_keys = self.modal_is_up_on(SurfaceKind::Window(window.id));
-                if !modal_owns_keys {
-                    self.window_keys(child, &mut window);
-                }
+                // A modal owned here runs the same key pipeline as the wall:
+                // its controls are in this viewport's navigation layer, so the
+                // arrows have to reach `keys_of_the_layer` through `window_keys`
+                // just as they do on the wall. Standing the whole pipeline down
+                // used to leave every dialog with a ring that could not move.
+                // A modal owned by another surface is turned away inside
+                // `handle_keys_on`, and the wall-only panels too.
+                self.window_keys(child, &mut window);
                 // Read where the wall reads it: after keys and restored focus
                 // have had their say, before the widgets are drawn.
                 let focus_before = child.memory(|memory| memory.focused());
@@ -1331,14 +1356,6 @@ impl XgViewApp {
                     .show(child, |ui| {
                         let borrowed = self.borrow_view(&mut window);
                         self.draw_grid(ui);
-                        // A modal here stands the rest of the pipeline down,
-                        // but Back is the only way out of a form for a remote.
-                        // Answer it inside the borrow: `typing` has to see the
-                        // field just drawn in this window's layer, or a
-                        // Backspace in a name would close the form instead.
-                        if modal_owns_keys {
-                            self.back_out_of_modal(surface);
-                        }
                         // A ring anchored by a switch of the recording strip
                         // goes on the control it names with *this* viewport's
                         // context: the control was drawn here. The wall's frame
@@ -1516,6 +1533,13 @@ impl XgViewApp {
         // the way, and nobody wants to watch that.
         if window.hidden {
             builder = builder.with_visible(false);
+        }
+        // A restored window does not pull the foreground off the wall: the
+        // viewer comes back to the wall they left, and `active_view` stays
+        // with it until they choose a window. Windows opened in this session
+        // keep the platform's default and arrive active.
+        if window.arrives_inactive {
+            builder = builder.with_active(false);
         }
         // Made beside the wall, on the display whose scaling it can honour.
         if let Some(born) = window.born {
@@ -1961,6 +1985,35 @@ mod window_bar_tests {
         );
     }
 
+    /// A dialog painted in a window registers its controls in that window's
+    /// navigation layer. A scope the layer has no definition for cannot be
+    /// walked, so the camera form and the removal question need the same
+    /// declaration the wall gives them - from one shared source.
+    #[test]
+    fn a_window_walks_the_dialogs_it_paints() {
+        let source = include_str!("screens.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let nav = source.find("nav: {").unwrap();
+        let nav = &source[nav..(nav + 420).min(source.len())];
+        assert!(
+            nav.contains("scopes.extend(super::dialog_scopes())"),
+            "a window declares the dialog scopes it registers controls in"
+        );
+        let app = include_str!("mod.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
+        assert_eq!(
+            app.matches("scopes.extend(dialog_scopes())").count(),
+            1,
+            "one declaration serves both surfaces"
+        );
+        let defs = app.find("fn dialog_scopes(").unwrap();
+        let defs = &app[defs..(defs + 400).min(app.len())];
+        assert!(
+            defs.contains("\"edit-body\"") && defs.contains("\"confirm-body\""),
+            "the camera form and the removal question both have a scope"
+        );
+    }
+
     #[test]
     fn a_window_bars_seat_keeps_the_arrows_from_the_grid() {
         // The strip's seat is not a navigation member. Its first arrow has to
@@ -1983,6 +2036,50 @@ mod window_bar_tests {
         assert!(
             scopes.contains("(\"tile-bar-row\", ScopeDef::new(Axis::Row).wrap())"),
             "the shared scopes include the bar's turning row"
+        );
+    }
+
+    #[test]
+    fn a_restored_window_arrives_without_taking_the_foreground() {
+        let source = include_str!("screens.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        // The flag is off for a window opened in this session and on only for
+        // one read back from the file - one owner, not a per-call-site choice.
+        let fresh = source.find("fn new(id: u64, page: usize)").unwrap();
+        let fresh = &source[fresh..(fresh + 1600).min(source.len())];
+        assert!(
+            fresh.contains("arrives_inactive: false"),
+            "a window the viewer opens still arrives active"
+        );
+        let restored = source.find("fn restore(id: u64").unwrap();
+        let restored = &source[restored..(restored + 700).min(source.len())];
+        assert!(
+            !restored.contains("arrives_inactive"),
+            "a remembered geometry alone does not decide the foreground"
+        );
+        // `open_window` reaches `restore` too, so the flag is set by the one
+        // caller that means "the startup batch", never by the constructor.
+        assert_eq!(
+            source.matches("arrives_inactive = true").count(),
+            1,
+            "one place asks a batch of restored windows to stand down"
+        );
+        let batch = source.find("arrives_inactive = true").unwrap();
+        let batch = &source[batch.saturating_sub(520)..(batch + 120).min(source.len())];
+        assert!(
+            batch.contains("WallWindow::restore(id, page, state")
+                && batch.contains("Only the windows restored as a batch at startup"),
+            "that place is the startup restore loop, not a remembered geometry"
+        );
+        // And the builder is the only place that turns the flag into a
+        // platform request: the wall stays in front because no viewport is
+        // created active behind its back.
+        let builder = source.find("fn window_builder(").unwrap();
+        let builder = &source[builder..(builder + 1200).min(source.len())];
+        assert!(
+            builder.contains("if window.arrives_inactive")
+                && builder.contains("builder.with_active(false)"),
+            "the no-activate request is made at creation, not by a later focus"
         );
     }
 }

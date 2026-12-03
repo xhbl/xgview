@@ -1365,7 +1365,14 @@ impl XgViewApp {
         if self.panel_keys(keys.settings, keys.devices) {
             surface.raise_wall(self);
         }
-        if keys.fullscreen && !dialog_open {
+        // The layout picker is a modal of its own, like the settings and the
+        // device windows above - a full screen behind it is another change to
+        // a picture the viewer cannot see past. F1 and F2 name it explicitly
+        // for the same reason.
+        let picker_open = self.layout_picker.is_open()
+            || self.portrait_aspect_picker.is_open()
+            || self.combined_info_picker.is_open();
+        if keys.fullscreen && !dialog_open && !picker_open {
             if surface.is_wall() {
                 let enabled = !self.fullscreen;
                 self.set_fullscreen(ctx, enabled);
@@ -1875,10 +1882,6 @@ impl XgViewApp {
                 // Keep the control that first opened the picker: leaving the
                 // editor and then backing out of the picker still has to
                 // return the ring to it. Clearing this here lost it forever.
-            } else if self.layout_picker.is_open() {
-                let owner = self.layout_picker.owner();
-                let restore_focus = self.layout_picker.close_restoring();
-                self.set_restore_focus(restore_focus, owner);
             } else if self.portrait_aspect_picker.is_open() {
                 let restore_focus = self.portrait_aspect_picker.close_restoring();
                 self.set_restore_focus(restore_focus, SurfaceKind::Wall);
@@ -2033,6 +2036,7 @@ impl XgViewApp {
             && mine(SurfaceKind::Wall))
             || (self.camera_edit.is_open() && mine(self.camera_edit.owner()))
             || (self.remove_confirm.is_open() && mine(self.remove_confirm.owner()))
+            || (self.layout_picker.is_open() && mine(self.layout_picker.owner()))
             || (self.system_confirm.is_open() && mine(SurfaceKind::Wall))
             || (self.download_panel.is_open() && mine(SurfaceKind::Wall));
         if !any || !self.dialog_back_pressed(ctx) {
@@ -2058,6 +2062,14 @@ impl XgViewApp {
         } else if self.camera_edit.is_open_on(kind) {
             let owner = self.camera_edit.owner();
             let restore_focus = self.camera_edit.close_restoring();
+            self.set_restore_focus(restore_focus, owner);
+        } else if self.layout_picker.is_open_on(kind) {
+            // The picker is owned by the surface that opened it, so the same
+            // Back closes it on either screen and puts the ring back there.
+            // This used to live in the grid's own key chain, which a window
+            // showing a modal never reached.
+            let owner = self.layout_picker.owner();
+            let restore_focus = self.layout_picker.close_restoring();
             self.set_restore_focus(restore_focus, owner);
         } else if self.download_panel.is_open() && kind == SurfaceKind::Wall {
             let restore_focus = self.download_panel.close_restoring();
