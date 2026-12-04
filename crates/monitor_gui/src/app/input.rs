@@ -250,7 +250,19 @@ impl XgViewApp {
         actions: &mut crate::grid::TileActions,
     ) {
         let ctx = surface.ctx;
-        if self.any_zoomed() {
+        // A panel over the wall owns every press inside it. The tap at the
+        // bottom of the stack is still recorded before anything is drawn, so
+        // without this the click that opens the settings - or one that lands
+        // on the wall while the panel is up - becomes the origin of a swap:
+        // hold it a moment and a thumbnail with two lit tiles appears under
+        // the panel as it closes. Magnification already cancels here; so do
+        // the sheet and the pickers, which are the other things covering the
+        // grid.
+        let wall_covered = self.show_settings
+            || self.layout_picker.is_open()
+            || self.tile_bar.is_open()
+            || self.modal_is_up();
+        if self.any_zoomed() || wall_covered {
             self.cancel_swap_drag(ctx);
             return;
         }

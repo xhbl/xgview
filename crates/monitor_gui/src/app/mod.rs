@@ -8656,6 +8656,16 @@ mod tests {
         assert!(gone > take, "PointerGone must be read after the release takes the drag");
         let multi = input.find("if (multi || cancelled)").unwrap();
         assert!(multi < take, "a pinch must be discarded before a release lands");
+        // A panel over the wall owns the press. The tap is recorded before
+        // anything is drawn, so the tracker itself has to refuse to start a
+        // drag while settings, a picker, the strip or a dialog is up.
+        let tracker = input.find("pub(super) fn track_swap_drag").unwrap();
+        let covered_end = tracker + input[tracker..].find("/// Which viewport a desktop point").unwrap();
+        let head = &input[tracker..covered_end];
+        assert!(head.contains("self.show_settings"), "settings must block a swap");
+        assert!(head.contains("self.layout_picker.is_open()"));
+        assert!(head.contains("self.modal_is_up()"));
+        assert!(head.contains("if self.any_zoomed() || wall_covered"));
         // No desktop-only gate on the gesture itself; Android swaps inside one
         // window through the same local hit path as a Wayland mouse.
         let tracker = input.find("pub(super) fn track_swap_drag").unwrap();

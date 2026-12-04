@@ -1242,6 +1242,14 @@ impl XgViewApp {
             })
         {
             self.show_settings = false;
+            // The press that dismissed the panel was read before drawing
+            // (`collect_events` records every primary press), and this early
+            // return skips both the tile and its tap release. Left behind, the
+            // press becomes the origin of a swap on the next frame, complete
+            // with thumbnail and two lit tiles. It closed a panel; it is not
+            // a gesture on the wall.
+            self.tap_press = None;
+            self.tap_view = None;
             return;
         }
         if area.width() < 24.0 || area.height() < 24.0 {
@@ -3032,6 +3040,12 @@ mod tests {
             dismiss < empty_wall,
             "a click on an empty wall must also close the settings panel"
         );
+        // The dismissing press is read before this method runs and this branch
+        // returns before the tile's tap release. Clearing it here is what keeps
+        // the panel click from becoming a swap on the next frame.
+        let branch = &tail[dismiss..(dismiss + 600).min(tail.len())];
+        assert!(branch.contains("self.tap_press = None"));
+        assert!(branch.contains("self.tap_view = None"));
     }
 
     #[test]
