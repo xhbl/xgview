@@ -103,15 +103,14 @@ impl XgViewApp {
         // Upright keeps none of them, so nothing is written back from there.
         let portrait = self.orientation.is_portrait();
         let layouts = (!portrait).then(|| self.scheduler.layouts().to_vec());
-        let order = (!portrait).then(|| self.config.active_order_ids());
         let group = self.config.group_mut();
         group.set_view(portrait, layout, page, focus);
         if let Some(layouts) = layouts {
             group.page_layouts = layouts;
         }
-        if let Some(order) = order {
-            group.order = order;
-        }
+        // The order is written where it changes - a tile drop or a confirmed
+        // list rearrangement. Copying the scheduler's enabled-only view back
+        // on every save would drop the disabled entries the list keeps.
     }
 
     pub(super) fn save_now(&mut self) {

@@ -74,15 +74,14 @@ impl XgViewApp {
         // exist on the landscape side; upright keeps the single grid the view
         // already carries.
         let layouts = (!portrait).then(|| self.scheduler.layouts().to_vec());
-        let order = (!portrait).then(|| self.config.active_order_ids());
         let group = self.config.group_mut();
         group.set_view(portrait, layout, page, focus);
         if let Some(layouts) = layouts {
             group.page_layouts = layouts;
         }
-        if let Some(order) = order {
-            group.order = order;
-        }
+        // The order is not parked here: a drag and a list rearrangement both
+        // write it where they happen, and copying the scheduler's enabled-only
+        // view back would drop the disabled entries the list keeps.
     }
 
     /// Loads the active group's view into the scheduler. The cameras follow on
@@ -238,17 +237,11 @@ impl XgViewApp {
         let mut dirty = false;
 
         let mut actions = RowActions::default();
-        // Only the group the selector chose. The slot is a position in the whole
-        // list, which is what the actions below write back through.
+        // Only the group the selector chose, in the one order the wall also
+        // reads. The slot is still a position in the whole list, which is what
+        // the actions below write back through.
         let active = self.config.active_group;
-        let slots: Vec<usize> = self
-            .config
-            .cameras
-            .iter()
-            .enumerate()
-            .filter(|(_, camera)| usize::from(camera.group) == active)
-            .map(|(slot, _)| slot)
-            .collect();
+        let slots = self.config.group_slots_in_display_order(active);
         for (row, slot) in slots.into_iter().enumerate() {
             let fill = if row % 2 == 0 {
                 theme::PANEL
@@ -486,14 +479,14 @@ impl XgViewApp {
             self.reorder_trigger_anchor = Some(trigger.id);
             if trigger.clicked() {
                 let active = self.config.active_group;
-                self.reorder = Some(
-                    self.config
-                        .cameras
-                        .iter()
-                        .filter(|camera| usize::from(camera.group) == active)
-                        .map(|camera| camera.id.clone())
-                        .collect(),
-                );
+                // Start from what is on screen, not from the file: a wall drag
+                // and this list are the same order now.
+                let slots = self.config.group_slots_in_display_order(active);
+                let order = slots
+                    .into_iter()
+                    .filter_map(|slot| self.config.cameras.get(slot).map(|camera| camera.id.clone()))
+                    .collect();
+                self.reorder = Some(order);
                 self.reorder_focus = true;
                 self.flash(monitor_i18n::tr("toast-reorder"), ToastKind::Info);
             }
@@ -741,11 +734,11 @@ impl XgViewApp {
         self.reorder_focus = false;
         let restore_focus = self.reorder_trigger_anchor;
         self.set_restore_focus(restore_focus, SurfaceKind::Wall);
-        if !self.config.apply_order(&order) {
+        if !self.config.set_group_order(&order) {
             return false;
         }
-        // A list reorder cancels any tile swap: the planner must forget the
-        // one it held, or the next sync would write the swap straight back.
+        // The list wrote the one order the wall reads. The planner still holds
+        // the old permutation, so it has to be rebuilt from the new ids.
         self.scheduler.restore_order(self.config.active_order());
         self.needs_sync = true;
         self.mark_dirty();

@@ -595,9 +595,10 @@ pub struct Group {
     /// `portrait_layout`; the two are never merged or derived from one another.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub page_layouts: Vec<Option<GridLayout>>,
-    /// Camera ids in the order the wall draws them, when the viewer has
-    /// swapped two tiles. Empty means the file order, and is never written:
-    /// a configuration that never swapped stays byte-for-byte what it was.
+    /// Camera ids in the one order the wall draws and the settings list
+    /// shows. A tile swap and a list rearrangement both write here; there is
+    /// no second, hidden order. Empty means file order, and is never written:
+    /// a configuration nobody rearranged stays byte-for-byte what it was.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub order: Vec<String>,
 }
@@ -1278,6 +1279,112 @@ impl AppConfig {
             .collect()
     }
 
+    /// Slots of one group in the order the viewer actually sees: the ids the
+    /// group chose first, then whatever is left in file order. A drag writes
+    /// only the enabled ids, so a disabled camera or an entry added later may
+    /// be absent from `order`; those are appended in file order instead of
+    /// vanishing from the settings list.
+    pub fn group_slots_in_display_order(&self, group: usize) -> Vec<usize> {
+        let slots: Vec<usize> = self
+            .cameras
+            .iter()
+            .enumerate()
+            .filter(|(_, camera)| usize::from(camera.group) == group)
+            .map(|(slot, _)| slot)
+            .collect();
+        let ids: Vec<String> = self
+            .groups
+            .get(group)
+            .map(|group| group.order.clone())
+            .unwrap_or_default();
+        let mut ordered = Vec::with_capacity(slots.len());
+        for id in ids {
+            if let Some(slot) = slots.iter().copied().find(|slot| self.cameras[*slot].id == id) {
+                if !ordered.contains(&slot) {
+                    ordered.push(slot);
+                }
+            }
+        }
+        for slot in slots {
+            if !ordered.contains(&slot) {
+                ordered.push(slot);
+            }
+        }
+        ordered
+    }
+
+    /// Writes the one order both the wall and the settings list read. Ids that
+    /// name no camera in the group are skipped and ones the list forgot are
+    /// appended in file order, so a camera added while the panel was open
+    /// cannot disappear. An identity order clears the key again, keeping a
+    /// configuration nobody rearranged byte-for-byte.
+    pub fn set_group_order(&mut self, order: &[String]) -> bool {
+        let active = self.active_index();
+        let valid: Vec<String> = self
+            .cameras
+            .iter()
+            .filter(|camera| usize::from(camera.group) == active)
+            .map(|camera| camera.id.clone())
+            .collect();
+        let mut clean = Vec::with_capacity(valid.len());
+        for id in order {
+            if valid.contains(id) && !clean.contains(id) {
+                clean.push(id.clone());
+            }
+        }
+        for id in &valid {
+            if !clean.contains(id) {
+                clean.push(id.clone());
+            }
+        }
+        let final_order = if clean == valid { Vec::new() } else { clean };
+        if self.groups[active].order == final_order {
+            return false;
+        }
+        self.groups[active].order = final_order;
+        true
+    }
+
+    /// Commits a wall drag. A swap only involves enabled cameras, so their ids
+    /// take the enabled places of the current order while disabled entries
+    /// keep where they stood in the list.
+    pub fn apply_wall_order(&mut self, wall: &[String]) -> bool {
+        let active = self.active_index();
+        let current = self.groups[active].order.clone();
+        let base: Vec<String> = if current.is_empty() {
+            self.cameras
+                .iter()
+                .filter(|camera| usize::from(camera.group) == active)
+                .map(|camera| camera.id.clone())
+                .collect()
+        } else {
+            current
+        };
+        let mut next = wall.iter();
+        let mut order = Vec::with_capacity(base.len());
+        for id in base {
+            let enabled = self
+                .cameras
+                .iter()
+                .find(|camera| camera.id == id && usize::from(camera.group) == active)
+                .map(|camera| camera.enabled)
+                .unwrap_or(false);
+            if enabled {
+                if let Some(id) = next.next() {
+                    order.push(id.clone());
+                }
+            } else {
+                order.push(id);
+            }
+        }
+        for id in next {
+            if !order.contains(id) {
+                order.push(id.clone());
+            }
+        }
+        self.set_group_order(&order)
+    }
+
     pub fn enabled_count(&self) -> usize {
         self.cameras
             .iter()
@@ -1432,58 +1539,6 @@ impl AppConfig {
         true
     }
 
-    /// Reorders the cameras of the active group to match `order`, a list of
-    /// camera identifiers.
-    ///
-    /// Only the active group moves - the order comes from the list the settings
-    /// page drew, which is that group's - and every other group's entries keep
-    /// their places. Identifiers that name no camera are skipped, and a camera
-    /// the list does not mention keeps its place at the end: an order built a
-    /// moment ago - before a removal or an import - therefore cannot drop an
-    /// entry. The order decides the channel index and the place on the wall, so
-    /// this is what a rearranged list is written back as. Returns `true` when
-    /// the resulting order differs from the current one.
-    pub fn apply_order(&mut self, order: &[String]) -> bool {
-        let active = self.active_group;
-        let positions: Vec<usize> = self
-            .cameras
-            .iter()
-            .enumerate()
-            .filter(|(_, camera)| usize::from(camera.group) == active)
-            .map(|(position, _)| position)
-            .collect();
-        let before: Vec<String> =
-            positions.iter().map(|position| self.cameras[*position].id.clone()).collect();
-
-        let mut group: Vec<CameraSource> =
-            positions.iter().map(|position| self.cameras[*position].clone()).collect();
-        let mut ordered: Vec<CameraSource> = Vec::with_capacity(group.len());
-        for id in order {
-            if let Some(position) = group.iter().position(|camera| &camera.id == id) {
-                ordered.push(group.remove(position));
-            }
-        }
-        ordered.append(&mut group);
-
-        let changed = ordered
-            .iter()
-            .map(|camera| camera.id.as_str())
-            .ne(before.iter().map(String::as_str));
-        for (position, camera) in positions.into_iter().zip(ordered) {
-            self.cameras[position] = camera;
-        }
-        if changed {
-            // Physically reordering the camera list and swapping two tiles are
-            // two different views of the wall. Keeping a tile order across a
-            // list reorder would apply the swap twice, so the list is now the
-            // truth. An unchanged list is not an edit and leaves it alone.
-            if let Some(group) = self.groups.get_mut(active) {
-                group.order.clear();
-            }
-        }
-        changed
-    }
-
     /// Clamps each group's `page` / `focus` once the camera list changed.
     pub fn normalize(&mut self) {
         if self.version == 0 {
@@ -1571,14 +1626,16 @@ impl AppConfig {
                 .iter()
                 .filter(|camera| usize::from(camera.group) == index && camera.enabled)
                 .count();
-            // A swapped order is a user asset, but a hand-edited one can name
-            // cameras that are not here or repeat one. Only touch a non-empty
-            // list: filling an empty one would make a file that never swapped
-            // grow an "order" key on the next save.
+            // The one order is a user asset, but a hand-edited one can name
+            // cameras that are not here or repeat one. It covers every entry
+            // of the group, enabled or not: only the wall skips disabled ones,
+            // the list still shows them. Only touch a non-empty list: filling
+            // an empty one would make a file nobody rearranged grow an
+            // "order" key on the next save.
             let ids: Vec<String> = self
                 .cameras
                 .iter()
-                .filter(|camera| usize::from(camera.group) == index && camera.enabled)
+                .filter(|camera| usize::from(camera.group) == index)
                 .map(|camera| camera.id.clone())
                 .collect();
             if !self.groups[index].order.is_empty() {
@@ -2441,7 +2498,8 @@ mod tests {
     }
 
     /// A group's order is its own: reordering one leaves the other groups' work
-    /// where it was.
+    /// where it was. The camera entries themselves never move; only the order
+    /// the wall and the list read changes.
     #[test]
     fn a_reorder_moves_only_the_active_group() {
         let mut config = AppConfig::default();
@@ -2450,17 +2508,22 @@ mod tests {
         let group = config.add_group(String::new());
         config.active_group = group;
         let x = config.upsert_camera(CameraSource::new("x", "rtsp://10.0.0.3/live"));
+        let file_order = |config: &AppConfig| -> Vec<String> {
+            config.cameras.iter().map(|camera| camera.id.clone()).collect()
+        };
 
         // The second group's single camera cannot move; the first group's two
         // are untouched by it.
-        assert!(!config.apply_order(&[b.clone(), a.clone()]));
-        assert_eq!(config.cameras.iter().map(|camera| camera.name.clone()).collect::<Vec<_>>(), vec!["a", "b", "x"]);
+        assert!(!config.set_group_order(&[b.clone(), a.clone()]));
+        assert_eq!(config.groups[group].order, Vec::<String>::new());
+        assert_eq!(file_order(&config), vec![a.clone(), b.clone(), x.clone()]);
 
-        // Swapping the first group's order moves those two and nothing else.
+        // Swapping the first group's order changes that group alone.
         config.active_group = 0;
-        assert!(config.apply_order(&[b.clone(), a.clone()]));
-        assert_eq!(config.cameras.iter().map(|camera| camera.name.clone()).collect::<Vec<_>>(), vec!["b", "a", "x"]);
-        assert_eq!(config.find_camera(&x).unwrap().name, "x");
+        assert!(config.set_group_order(&[b.clone(), a.clone()]));
+        assert_eq!(config.groups[0].order, vec![b.clone(), a.clone()]);
+        assert_eq!(config.groups[group].order, Vec::<String>::new());
+        assert_eq!(file_order(&config), vec![a, b, x]);
     }
 
     /// The built-in group stands; removing another takes its cameras with it and
@@ -2720,29 +2783,85 @@ mod tests {
         assert_eq!(config.cameras.len(), 1);
     }
 
-    /// The order a rearranged list is written back as. An identifier that names
-    /// no camera is skipped, and an entry the list forgets keeps its place at
-    /// the end rather than disappearing from the wall.
+    /// The one order a rearranged list is written back as. An identifier that
+    /// names no camera is skipped, an entry the list forgets keeps its place
+    /// at the end, and the camera entries themselves never move.
     #[test]
-    fn apply_order_reorders_and_keeps_the_entries_it_was_not_given() {
+    fn set_group_order_keeps_the_entries_it_was_not_given() {
         let mut config = AppConfig::default();
         let a = config.upsert_camera(CameraSource::new("a", "rtsp://10.0.0.1/live"));
         let b = config.upsert_camera(CameraSource::new("b", "rtsp://10.0.0.2/live"));
         let c = config.upsert_camera(CameraSource::new("c", "rtsp://10.0.0.3/live"));
-        let ids = |config: &AppConfig| -> Vec<String> {
+        let file_ids = |config: &AppConfig| -> Vec<String> {
             config.cameras.iter().map(|camera| camera.id.clone()).collect()
         };
 
-        assert!(config.apply_order(&[c.clone(), a.clone(), b.clone()]));
-        assert_eq!(ids(&config), vec![c.clone(), a.clone(), b.clone()]);
+        assert!(config.set_group_order(&[c.clone(), a.clone(), b.clone()]));
+        assert_eq!(config.group().order, vec![c.clone(), a.clone(), b.clone()]);
+        assert_eq!(config.active_order(), vec![2, 0, 1]);
+        assert_eq!(file_ids(&config), vec![a.clone(), b.clone(), c.clone()]);
 
         // The order that is already in place changes nothing.
-        assert!(!config.apply_order(&[c.clone(), a.clone(), b.clone()]));
+        assert!(!config.set_group_order(&[c.clone(), a.clone(), b.clone()]));
 
         // A list that forgets an entry, and one that names a stranger: the
-        // forgotten camera stays, at the end.
-        assert!(config.apply_order(&[b.clone(), "nobody".to_string(), c.clone()]));
-        assert_eq!(ids(&config), vec![b, c, a]);
+        // forgotten camera stays, at the end of the order.
+        assert!(config.set_group_order(&[b.clone(), "nobody".to_string(), c.clone()]));
+        assert_eq!(config.group().order, vec![b.clone(), c.clone(), a.clone()]);
+        assert_eq!(config.active_order(), vec![1, 2, 0]);
+        assert_eq!(file_ids(&config), vec![a.clone(), b.clone(), c.clone()]);
+
+        // Rearranging back to the file order drops the key again.
+        assert!(config.set_group_order(&[a.clone(), b.clone(), c.clone()]));
+        assert!(config.group().order.is_empty());
+    }
+
+    /// The settings list shows the same order as the wall, disabled entries
+    /// included; a wall drag only changes the enabled places of it.
+    #[test]
+    fn one_display_order_covers_the_wall_and_the_list() {
+        let mut config = AppConfig::default();
+        let a = config.upsert_camera(CameraSource::new("a", "rtsp://10.0.0.1/live"));
+        let b = config.upsert_camera(CameraSource::new("b", "rtsp://10.0.0.2/live"));
+        let c = config.upsert_camera(CameraSource::new("c", "rtsp://10.0.0.3/live"));
+        let d = config.upsert_camera(CameraSource::new("d", "rtsp://10.0.0.4/live"));
+        config.cameras[3].enabled = false;
+
+        assert!(config.set_group_order(&[c.clone(), d.clone(), b.clone(), a.clone()]));
+        assert_eq!(config.group_slots_in_display_order(0), vec![2, 3, 1, 0]);
+        assert_eq!(config.active_order(), vec![2, 1, 0]);
+
+        assert!(config.apply_wall_order(&[a.clone(), b.clone(), c.clone()]));
+        assert_eq!(config.group().order, vec![a, d, b, c]);
+        assert_eq!(config.group_slots_in_display_order(0), vec![0, 3, 1, 2]);
+        assert_eq!(config.active_order(), vec![0, 1, 2]);
+    }
+
+    /// The settings list starts from what the wall shows, so moving a row
+    /// afterwards edits that order instead of wiping it out.
+    #[test]
+    fn a_list_reorder_after_a_wall_drag_keeps_the_drag_order() {
+        let mut config = AppConfig::default();
+        let a = config.upsert_camera(CameraSource::new("a", "rtsp://10.0.0.1/live"));
+        let b = config.upsert_camera(CameraSource::new("b", "rtsp://10.0.0.2/live"));
+        let c = config.upsert_camera(CameraSource::new("c", "rtsp://10.0.0.3/live"));
+        let d = config.upsert_camera(CameraSource::new("d", "rtsp://10.0.0.4/live"));
+        let shown = |config: &AppConfig| -> Vec<String> {
+            config
+                .group_slots_in_display_order(0)
+                .into_iter()
+                .map(|slot| config.cameras[slot].id.clone())
+                .collect()
+        };
+
+        assert!(config.apply_wall_order(&[b.clone(), a.clone(), c.clone()]));
+        assert_eq!(shown(&config), vec![b.clone(), a.clone(), c.clone(), d.clone()]);
+
+        let mut moved = shown(&config);
+        moved.swap(0, 2);
+        assert!(config.set_group_order(&moved));
+        assert_eq!(shown(&config), vec![c, a, b, d.clone()]);
+        assert_eq!(config.active_order(), vec![2, 0, 1, 3]);
     }
 
     #[test]
@@ -2771,10 +2890,10 @@ mod tests {
         assert!(config.group().order.is_empty());
         assert!(!config.to_json().unwrap().contains("\"order\""));
 
-        // Rearranging the camera list is a different operation; it wins.
+        // A list rearrangement writes the same order a wall drag would.
         config.group_mut().order = vec![c.clone(), a.clone(), b.clone()];
-        config.apply_order(&[b.clone(), c.clone(), a.clone()]);
-        assert!(config.group().order.is_empty());
+        assert!(config.set_group_order(&[b.clone(), c.clone(), a.clone()]));
+        assert_eq!(config.group().order, vec![b.clone(), c.clone(), a.clone()]);
     }
 
     /// The two switches are invisible until someone turns them on: a wall

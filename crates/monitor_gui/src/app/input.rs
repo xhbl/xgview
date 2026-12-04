@@ -332,11 +332,12 @@ impl XgViewApp {
                 actions.double_click_pos = None;
                 if let Some((_, target)) = drag.target {
                     if self.scheduler.swap_channels(drag.source, target) {
-                        // The configuration is the durable copy: remember the
-                        // swap as ids now, so a later camera add/remove cleans
-                        // it by identity instead of by a stale channel number.
+                        // Both the wall and the settings list read this one
+                        // order. Writing ids now also lets a later camera
+                        // add/remove clean it by identity, not by a stale
+                        // channel number.
                         let ids = self.config.ids_for_order(self.scheduler.order());
-                        self.config.group_mut().order = ids;
+                        self.config.apply_wall_order(&ids);
                         self.needs_sync = true;
                         self.mark_dirty();
                     }
