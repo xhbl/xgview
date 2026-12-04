@@ -109,7 +109,7 @@ pub(super) struct WallWindow {
     /// to the pages the group has right now; the wish is kept, so a page taken
     /// away by a layout change comes back when the pages do.
     wanted_page: usize,
-    page: usize,
+    pub(super) page: usize,
     focus: Option<usize>,
     /// The channel this window has magnified, if any. Only one channel on the
     /// wall is magnified at a time, and this is where a window keeps its claim:
@@ -142,6 +142,19 @@ pub(super) struct WallWindow {
     /// window is full screen, where the rectangle is the screen's and would
     /// take the window's own size and place away.
     geometry: Option<egui::Rect>,
+    /// The viewport's inside, in desktop points. A global pointer is hit-tested
+    /// against `geometry` (the frame) and turned into a local point with this
+    /// one, so a cross-window drop lands on the right cell.
+    pub(super) inner: Option<egui::Rect>,
+    /// The ppp `inner` was measured in. A global pointer is in the scale of
+    /// the display it is over, which can differ from a window's own ppp on a
+    /// mixed-DPI wall; converting by the wrong one slides a dragged thumbnail
+    /// further off the cursor the further it gets from the desktop origin.
+    pub(super) ppp: f32,
+    /// A cross-window swap has just hovered this window. Raising a viewport is
+    /// a command its own context has to send, so the drag only marks this and
+    /// the window's frame spends it.
+    pub(super) focus_pending: bool,
     /// What the file said about this window, kept while the wall is still
     /// waiting to see whether the display it belongs on turns up.
     saved: Option<WindowState>,
@@ -452,6 +465,9 @@ impl WallWindow {
             title: String::new(),
             idle_since: Instant::now(),
             geometry: None,
+            inner: None,
+            ppp: 1.0,
+            focus_pending: false,
             saved: None,
             screen: None,
             degraded: false,
@@ -1106,6 +1122,9 @@ impl XgViewApp {
             self.close_all_windows();
             return;
         }
+        // The scheduler is lent to each window below. Keep the wall's page for
+        // a swap that starts in one of them and drops on the wall itself.
+        self.swap_wall_page = Some(self.scheduler.page());
         for id in self.windows.iter().map(|window| window.id).collect::<Vec<_>>() {
             let Some(index) = self.windows.iter().position(|window| window.id == id) else {
                 continue;
@@ -1121,6 +1140,17 @@ impl XgViewApp {
                     closed = true;
                     return;
                 }
+                // A swap dragged in from another window is hovering this one.
+                // Only this context can raise this viewport, so the request is
+                // carried on the window and spent here, a frame later.
+                if std::mem::take(&mut window.focus_pending) {
+                    child.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                // Where this viewport actually is, for a swap dragged in from
+                // another surface. Unlike the placement memory below, a hit
+                // test wants the rectangle even when the window is full screen.
+                window.inner = child.input(|input| input.viewport().inner_rect);
+                window.ppp = child.pixels_per_point();
                 // A window's ring is a navigation layer of its own, every bit
                 // as much as the wall's: it starts its frame empty and closes
                 // it by publishing what was drawn as the layout the next
@@ -1811,6 +1841,12 @@ impl XgViewApp {
     /// `chrome.visible` is read where it changes.
     pub(super) fn window_bars_are_up(&self, window: &WallWindow) -> bool {
         if self.layout_picker.is_open_on(SurfaceKind::Window(window.id)) {
+            return true;
+        }
+        // The swap hint is painted in the status bar. A long press holds the
+        // pointer still long enough for full screen to fade the bars out, so
+        // keep them until the drag ends.
+        if self.swap_drag.is_some_and(|drag| drag.active) {
             return true;
         }
         let may_hide = Self::mode_may_hide(

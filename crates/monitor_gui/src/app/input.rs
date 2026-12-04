@@ -189,7 +189,384 @@ impl<'a> Surface<'a> {
     }
 }
 
+/// A press that is waiting to become a tile swap.
+///
+/// `claimed` means a sideways slide won the race: the 18% paging threshold was
+/// crossed before the long press could take over, so this press must never
+/// swap. `active` is the opposite - the long press took the gesture over, and
+/// the page must not turn.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct SwapDrag {
+    pub(super) surface: SurfaceKind,
+    pub(super) source: usize,
+    pub(super) source_cell: usize,
+    pub(super) origin: egui::Pos2,
+    pub(super) started: f64,
+    pub(super) claimed: bool,
+    pub(super) active: bool,
+    pub(super) last: egui::Pos2,
+    pub(super) target: Option<(usize, usize)>,
+    /// Which viewport the target cell belongs to. A cell number means nothing
+    /// on its own: every window draws its own page with the same numbering.
+    pub(super) target_surface: Option<SurfaceKind>,
+    /// The source tile's picture, held for the thumbnail that follows the
+    /// pointer. `None` until the first frame, and on Android, where a native
+    /// pointer cannot be sampled across windows.
+    pub(super) preview: Option<crate::video::VideoSurface>,
+    /// The viewport believed to be in front, starting with the one the press
+    /// went down in and following every hover that raised another one. A
+    /// rectangle alone cannot say which surface is visible at a point: a
+    /// window lying under the wall still covers that point geometrically.
+    pub(super) front: SurfaceKind,
+}
+
 impl XgViewApp {
+    /// Reads the pointer during a press and decides whether it is a page slide
+    /// or a long-press swap. The two are mutually exclusive: whichever
+    /// threshold arrives first owns the rest of the gesture.
+    ///
+    /// Call from the grid's draw pass, where the page's cells and the wall's
+    /// rectangle are known. A swap only exists on a desktop and never over a
+    /// magnified picture.
+    pub(super) fn track_swap_drag(
+        &mut self,
+        surface: Surface,
+        area: egui::Rect,
+        view: &PageView,
+        actions: &mut crate::grid::TileActions,
+    ) {
+        if cfg!(target_os = "android") || self.any_zoomed() {
+            self.swap_drag = None;
+            return;
+        }
+        let ctx = surface.ctx;
+        let (pressed, released, pos, gone) = ctx.input(|input| {
+            (
+                input.pointer.button_pressed(egui::PointerButton::Primary),
+                input.pointer.any_released(),
+                input.pointer.interact_pos(),
+                input.events.iter().any(|event| matches!(event, egui::Event::PointerGone)),
+            )
+        });
+        let native = self.swap_pointer;
+        if gone && native.is_none() {
+            self.swap_drag = None;
+            return;
+        }
+        let released = released
+            || native.is_some_and(|pointer| {
+                !pointer.primary_down && self.swap_drag.as_ref().is_some_and(|drag| drag.active)
+            });
+
+        let take = if self
+            .swap_drag
+            .as_ref()
+            .is_some_and(|drag| drag.surface == surface.kind)
+        {
+            released
+        } else {
+            false
+        };
+        let finished = if take { self.swap_drag.take() } else { None };
+
+        if let Some(drag) = finished {
+            if drag.active {
+                // A swap owns the click as well: the release must not also set
+                // focus, magnify a tile or put the bar up.
+                self.tap_press = None;
+                self.tap_view = None;
+                actions.focus = None;
+                actions.zoom = None;
+                actions.click_pos = None;
+                actions.double_click_pos = None;
+                if let Some((_, target)) = drag.target {
+                    if self.scheduler.swap_channels(drag.source, target) {
+                        // The configuration is the durable copy: remember the
+                        // swap as ids now, so a later camera add/remove cleans
+                        // it by identity instead of by a stale channel number.
+                        let ids = self.config.ids_for_order(self.scheduler.order());
+                        self.config.group_mut().order = ids;
+                        self.needs_sync = true;
+                        self.mark_dirty();
+                    }
+                }
+                ctx.request_repaint();
+            }
+        }
+
+        if released || !pressed || self.swap_drag.is_some() {
+            if let Some(drag) = &mut self.swap_drag {
+                if drag.surface != surface.kind {
+                    return;
+                }
+                drag.last = pos.unwrap_or(drag.last);
+            }
+            return;
+        }
+
+        let Some((origin, started)) = self.tap_press else { return };
+        if self.tap_view != surface.window_id() {
+            return;
+        }
+        let Some(cell) = crate::grid::cell_at(area, view.layout, origin, crate::grid::LINE) else {
+            return;
+        };
+        let Some(source) = view.cells.get(cell).copied().flatten() else {
+            return;
+        };
+        self.swap_drag = Some(SwapDrag {
+            surface: surface.kind,
+            source,
+            source_cell: cell,
+            origin,
+            started,
+            claimed: false,
+            active: false,
+            last: origin,
+            target: None,
+            target_surface: None,
+            preview: None,
+            front: surface.kind,
+        });
+    }
+
+    /// Which viewport a desktop point actually lands on.
+    ///
+    /// Rectangles alone cannot answer this: a window lying behind the wall
+    /// still covers the point geometrically, but the viewer cannot see it
+    /// there. The surface last brought forward therefore owns the point if it
+    /// contains it; only where it does not do we look through to the ones
+    /// below. That is also what makes a drag back onto the wall work after a
+    /// window was raised over part of it.
+    ///
+    /// The surface being painted is taken out of `self.windows` while it draws,
+    /// so its rectangle is handed in by the caller.
+    pub(super) fn swap_surface_at(
+        &self,
+        pointer: crate::displays::Pointer,
+        here: SurfaceKind,
+        here_rect: Option<egui::Rect>,
+        here_ppp: f32,
+        front: SurfaceKind,
+    ) -> Option<SurfaceKind> {
+        // Each rectangle is in its own viewport's points. Converting the
+        // pointer with the wrong ppp slides it by an amount that grows with
+        // the distance from the desktop origin - read as the dragged picture
+        // drifting away from the cursor on a mixed-DPI wall.
+        let rect_of = |kind: SurfaceKind| -> Option<(egui::Rect, f32)> {
+            match kind {
+                SurfaceKind::Wall => self.main_rect.map(|rect| (rect, self.main_ppp)),
+                SurfaceKind::Window(id) if Some(id) == here.window_id() => {
+                    here_rect.map(|rect| (rect, here_ppp))
+                }
+                SurfaceKind::Window(id) => self
+                    .windows
+                    .iter()
+                    .find(|window| window.id == id)
+                    .and_then(|window| window.inner.map(|rect| (rect, window.ppp))),
+            }
+        };
+        if rect_of(front).is_some_and(|(rect, ppp)| rect.contains(pointer.in_points(ppp))) {
+            return Some(front);
+        }
+        if here != front
+            && here_rect.is_some_and(|rect| rect.contains(pointer.in_points(here_ppp)))
+        {
+            return Some(here);
+        }
+        for window in self.windows.iter().rev() {
+            let kind = SurfaceKind::Window(window.id);
+            if kind == front || kind == here {
+                continue;
+            }
+            if window
+                .inner
+                .is_some_and(|rect| rect.contains(pointer.in_points(window.ppp)))
+            {
+                return Some(kind);
+            }
+        }
+        if front != SurfaceKind::Wall
+            && self
+                .main_rect
+                .is_some_and(|rect| rect.contains(pointer.in_points(self.main_ppp)))
+        {
+            return Some(SurfaceKind::Wall);
+        }
+        None
+    }
+
+    /// Advances an already-started swap. Called every frame after
+    /// [`Self::track_swap_drag`] so a long press can take the gesture over
+    /// before the page-slide code reads this frame's drag actions.
+    /// Finds the cell under a desktop point, in this viewport or another one.
+    /// No window enumeration is needed: the wall already knows the rectangle
+    /// of every viewport it owns, on every platform.
+    pub(super) fn swap_target_global(
+        &self,
+        pointer: crate::displays::Pointer,
+        source: usize,
+        here: SurfaceKind,
+        here_rect: Option<egui::Rect>,
+        here_ppp: f32,
+        front: SurfaceKind,
+    ) -> Option<(SurfaceKind, usize, usize)> {
+        // One viewport owns this point. Asking every rectangle in turn used to
+        // light up a cell in a window hidden behind the one being dragged in:
+        // the point fell through as soon as the visible cell was the source
+        // itself, or had no camera. Stopping at the owner keeps the highlight
+        // on the surface the viewer can actually see.
+        let owner = self.swap_surface_at(pointer, here, here_rect, here_ppp, front)?;
+        let (rect, ppp, page) = match owner {
+            SurfaceKind::Wall => (
+                self.main_rect?,
+                self.main_ppp,
+                // While the wall itself paints, the borrowed scheduler is the
+                // wall's. In a window's frame it holds that window's page, and
+                // the wall's own was kept when the windows started drawing.
+                if here == SurfaceKind::Wall {
+                    self.scheduler.page()
+                } else {
+                    self.swap_wall_page.unwrap_or_else(|| self.scheduler.page())
+                },
+            ),
+            SurfaceKind::Window(id) if Some(id) == here.window_id() => {
+                (here_rect?, here_ppp, self.scheduler.page())
+            }
+            SurfaceKind::Window(id) => {
+                let window = self.windows.iter().find(|window| window.id == id)?;
+                (window.inner?, window.ppp, window.page)
+            }
+        };
+        let at = pointer.in_points(ppp);
+        let total = self.scheduler.channel_count();
+        let layout = self.scheduler.layout_at(page);
+        let info = self.scheduler.info_at(page);
+        let cells = crate::grid::page_cells_with(layout, info.start, total, |slot| {
+            self.scheduler.channel_at(slot)
+        });
+        // `tile_rect` takes a rect already in desktop points and returns a
+        // rect in the same space, so the global point is compared as is.
+        let cell = crate::grid::cell_at(rect, layout, at, crate::grid::LINE)?;
+        let channel = cells
+            .get(cell)
+            .copied()
+            .flatten()
+            .filter(|channel| *channel != source)?;
+        Some((owner, cell, channel))
+    }
+
+    pub(super) fn settle_swap_drag(
+        &mut self,
+        surface: Surface,
+        area: egui::Rect,
+        view: &PageView,
+        actions: &mut crate::grid::TileActions,
+    ) {
+        let Some(mut drag) = self.swap_drag else { return };
+        if drag.surface != surface.kind || drag.claimed {
+            return;
+        }
+        let pos = drag.last;
+        let move_x = (pos.x - drag.origin.x).abs();
+        if !drag.active {
+            if move_x > area.width() * 0.18 {
+                drag.claimed = true;
+                self.swap_drag = Some(drag);
+                return;
+            }
+            let time = surface.ctx.input(|input| input.time);
+            if time - drag.started >= 0.4 && (pos - drag.origin).length() <= 6.0 {
+                drag.active = true;
+                // The picture is grabbed once, when the gesture becomes a
+                // swap: the drag is short and the tile must not be re-read
+                // from a page another window may now be showing.
+                drag.preview = self.view_texture(drag.source).map(|entry| entry.surface);
+            } else {
+                return;
+            }
+        }
+        // The long press owns this gesture: no page slide, no click, no zoom.
+        self.slide.dragging = false;
+        self.slide.drag = 0.0;
+        actions.drag_started = false;
+        actions.drag_delta = 0.0;
+        actions.drag_stopped = false;
+        actions.focus = None;
+        actions.zoom = None;
+        actions.click_pos = None;
+        actions.double_click_pos = None;
+        surface.ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+        // The native sample is the truth while crossing windows: egui's local
+        // pointer freezes at the viewport edge, so a frozen local hit must not
+        // win over a global point that is now in another window.
+        let here_rect = surface.ctx.input(|input| input.viewport().inner_rect);
+        let here_ppp = surface.ctx.pixels_per_point();
+        let pointer = self.swap_pointer;
+        let global_target = pointer
+            .filter(|_| monitor_core::workspace::caps().can_drag_across_windows)
+            .and_then(|pointer| {
+                self.swap_target_global(
+                    pointer,
+                    drag.source,
+                    surface.kind,
+                    here_rect,
+                    here_ppp,
+                    drag.front,
+                )
+            });
+        let (target, target_surface) = match global_target {
+            Some((kind, cell, channel)) => (Some((cell, channel)), Some(kind)),
+            None => {
+                let local = crate::grid::cell_at(area, view.layout, pos, crate::grid::LINE).and_then(
+                    |cell| {
+                        view.cells
+                            .get(cell)
+                            .copied()
+                            .flatten()
+                            .filter(|channel| *channel != drag.source)
+                            .map(|channel| (cell, channel))
+                    },
+                );
+                (local, local.map(|_| surface.kind))
+            }
+        };
+        drag.target = target;
+        drag.target_surface = target_surface;
+
+        // Move the front to whatever the pointer is over, including the
+        // surface the press started in: a window raised earlier may be hiding
+        // part of it, and coming back into view must bring it forward again.
+        // A secondary window has its own context and sends its own focus
+        // command; the wall is raised through the main one on the next pump.
+        let wanted = pointer
+            .and_then(|pointer| {
+                self.swap_surface_at(pointer, surface.kind, here_rect, here_ppp, drag.front)
+            })
+            .filter(|kind| *kind != drag.front);
+        if let Some(kind) = wanted {
+            match kind {
+                SurfaceKind::Window(id) if Some(id) == surface.kind.window_id() => {
+                    // This is the viewport currently painting. It is taken
+                    // out of `self.windows` for the duration of its frame, so
+                    // there is no `WallWindow` here to mark. Its own context
+                    // is the one that can raise it: send from right here.
+                    surface.ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+                }
+                SurfaceKind::Window(id) => {
+                    if let Some(window) = self.windows.iter_mut().find(|window| window.id == id) {
+                        window.focus_pending = true;
+                    }
+                }
+                SurfaceKind::Wall => self.activate_wall_pending = true,
+            }
+            drag.front = kind;
+        }
+
+        self.swap_drag = Some(drag);
+        surface.ctx.request_repaint();
+    }
+
     /// Remembers where a press went down, so the release can be read as a tap.
     ///
     /// egui forgets a press's start time on the frame the press ends, which is
@@ -2100,6 +2477,15 @@ impl XgViewApp {
             && (self.any_panel_is(Self::WALL_ONLY_PANELS)
                 || self.foreign_modal_is_up(surface.kind))
         {
+            return;
+        }
+        // A swap in flight owns Escape: the first Back cancels the drag rather
+        // than unwinding the wall underneath it.
+        if self.swap_drag.is_some()
+            && ctx.input(|input| input.key_pressed(Key::Escape))
+        {
+            self.swap_drag = None;
+            ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
             return;
         }
         // The ring a direction press asked for, put down before anything of this

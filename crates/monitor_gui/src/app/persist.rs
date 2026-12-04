@@ -39,6 +39,13 @@ impl XgViewApp {
         if self.scheduler.channel_count() != count {
             self.scheduler.set_channel_count(count);
         }
+        // The configuration owns the order: a camera deleted while another was
+        // added keeps the channel count, so only the id-based copy can say
+        // what the surviving cameras now mean.
+        let order = self.config.active_order();
+        if self.scheduler.order() != order.as_slice() {
+            self.scheduler.restore_order(order);
+        }
 
         // A layout press can take pages away. Close the windows on those
         // pages before the plan is made, so no channel is decoded for a
@@ -96,10 +103,14 @@ impl XgViewApp {
         // Upright keeps none of them, so nothing is written back from there.
         let portrait = self.orientation.is_portrait();
         let layouts = (!portrait).then(|| self.scheduler.layouts().to_vec());
+        let order = (!portrait).then(|| self.config.active_order_ids());
         let group = self.config.group_mut();
         group.set_view(portrait, layout, page, focus);
         if let Some(layouts) = layouts {
             group.page_layouts = layouts;
+        }
+        if let Some(order) = order {
+            group.order = order;
         }
     }
 
@@ -671,6 +682,7 @@ impl XgViewApp {
             } else {
                 self.config.group().page_layouts.clone()
             });
+            self.scheduler.restore_order(self.config.active_order());
             // Cameras no longer on the wall's plan. A scheduler built from
             // scratch remembers no plan, so the first `refresh` can only say
             // what to start: a channel that is on the new page is activated and

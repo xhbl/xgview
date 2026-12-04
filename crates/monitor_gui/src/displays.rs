@@ -19,6 +19,55 @@
 
 use monitor_core::workspace::Screen;
 
+/// A global pointer sample, in egui points with a top-left origin.
+///
+/// Winit's events stop at the viewport the pointer left; this is the outside
+/// view a drag needs while it is crossing to another window. `None` on a
+/// platform that cannot answer - a native Wayland client has no global
+/// pointer - means a drag stays in the viewport it started in.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Pointer {
+    /// Global position in egui points, using the scale of the display the
+    /// pointer is on. A viewport may use a different `pixels_per_point` (a UI
+    /// zoom, or a window born on another display), so `scale` travels with the
+    /// position: multiply back to physical pixels, then divide by the
+    /// viewport's own ppp before comparing with its rectangles.
+    pub pos: egui::Pos2,
+    pub scale: f32,
+    pub primary_down: bool,
+}
+
+impl Pointer {
+    /// This pointer in one viewport's point space.
+    pub fn in_points(self, pixels_per_point: f32) -> egui::Pos2 {
+        if pixels_per_point > 0.0 {
+            self.pos * (self.scale / pixels_per_point)
+        } else {
+            self.pos
+        }
+    }
+}
+
+/// Where the pointer is on the whole desktop, if the platform can say.
+pub fn pointer() -> Option<Pointer> {
+    #[cfg(windows)]
+    {
+        windows::pointer()
+    }
+    #[cfg(target_os = "linux")]
+    {
+        x11::pointer()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        macos::pointer()
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
+    {
+        None
+    }
+}
+
 /// The displays the wall may place a window on, in the platform's order.
 ///
 /// Empty means this program does not know where the windows are, and must not
@@ -67,9 +116,10 @@ pub fn adapters() -> Vec<(String, String)> {
 
 #[cfg(target_os = "macos")]
 mod macos {
+    use super::Pointer;
     use std::collections::HashMap;
 
-    use cocoa::appkit::NSScreen;
+    use cocoa::appkit::{NSEvent, NSScreen};
     use cocoa::base::{id, nil};
     use cocoa::foundation::{NSArray, NSDictionary, NSAutoreleasePool, NSString};
     use core_graphics::display::{CGDirectDisplayID, CGDisplay};
@@ -290,10 +340,46 @@ mod macos {
         Some(fields.iter().map(|byte| format!("{byte:02x}")).collect())
     }
 
+    /// AppKit's global mouse position, in points with a bottom-left origin.
+    /// Flip it into the top-left space the rest of this file uses. The point
+    /// is in points, but a viewport's `inner_rect` is physical pixels divided
+    /// by that viewport's ppp, so `scale` carries the backing factor of the
+    /// display the pointer is on: a Retina window and a non-Retina one must
+    /// not read the same global point as different local positions.
+    pub(super) fn pointer() -> Option<Pointer> {
+        let point = unsafe { NSEvent::mouseLocation(nil) };
+        let buttons = unsafe { NSEvent::pressedMouseButtons(nil) };
+        let main = CGDisplay::main();
+        let height = main.bounds().size.height as f32;
+        let pos = egui::pos2(point.x as f32, height - point.y as f32);
+        let display = CGDisplay::active_displays()
+            .ok()
+            .and_then(|ids| ids.into_iter().map(CGDisplay::new).find(|display| {
+                let bounds = display.bounds();
+                let x = bounds.origin.x as f32;
+                let y = bounds.origin.y as f32;
+                pos.x >= x
+                    && pos.x <= x + bounds.size.width as f32
+                    && pos.y >= y
+                    && pos.y <= y + bounds.size.height as f32
+            }))
+            .unwrap_or(main);
+        let scale = display
+            .display_mode()
+            .map(|mode| super::macos::scale(mode.pixel_width(), mode.width()))
+            .unwrap_or(1.0);
+        Some(Pointer {
+            pos,
+            scale,
+            primary_down: buttons & 1 == 1,
+        })
+    }
+
 }
 
 #[cfg(target_os = "linux")]
 mod x11 {
+    use super::Pointer;
     use monitor_core::workspace::{Screen, WindowRect};
     use x11rb::connection::Connection;
     use x11rb::protocol::randr::{self, ConnectionExt as Randr};
@@ -605,6 +691,53 @@ mod x11 {
         Some(String::from_utf8_lossy(&reply.name).into_owned())
     }
 
+    // One X connection for the life of the thread: a drag samples the pointer
+    // every frame, and reconnecting each time would also race winit's own
+    // connection for the same display.
+    std::thread_local! {
+        static POINTER_CONNECTION: std::cell::RefCell<
+            Option<(x11rb::rust_connection::RustConnection, usize)>,
+        > = const { std::cell::RefCell::new(None) };
+    }
+
+    /// The root-window pointer, in points with a top-left origin. X11 gives
+    /// physical pixels; the scale of the display under the pointer converts
+    /// them into the space egui draws in. The implicit pointer grab X server
+    /// applies on ButtonPress keeps the release coming to the source window,
+    /// but the mask here is the authoritative button state while crossing.
+    pub(super) fn pointer() -> Option<Pointer> {
+        use x11rb::connection::Connection;
+
+        let (physical, down) = POINTER_CONNECTION.with(|cell| {
+            let mut held = cell.borrow_mut();
+            if held.is_none() {
+                *held = x11rb::connect(None).ok();
+            }
+            let (connection, number) = held.as_ref()?;
+            let root = connection.setup().roots.get(*number)?.root;
+            let reply = connection.query_pointer(root).ok()?.reply().ok()?;
+            let down = u16::from(reply.mask) & u16::from(xproto::KeyButMask::BUTTON1);
+            Some((egui::pos2(reply.root_x as f32, reply.root_y as f32), down))
+        })?;
+        let scale = super::screens()
+            .iter()
+            .find(|screen| {
+                let work = screen.work;
+                physical.x >= work.x
+                    && physical.x <= work.x + work.width
+                    && physical.y >= work.y
+                    && physical.y <= work.y + work.height
+            })
+            .map(|screen| screen.scale)
+            .filter(|scale| *scale > 0.0)
+            .unwrap_or(1.0);
+        Some(Pointer {
+            pos: physical / scale,
+            scale,
+            primary_down: down != 0,
+        })
+    }
+
     #[cfg(test)]
     mod tests {
         use super::{clip, parse_xsettings_dpi, randr_scaling};
@@ -696,6 +829,7 @@ mod x11 {
 
 #[cfg(windows)]
 mod windows {
+    use super::Pointer;
     use monitor_core::workspace::{Screen, WindowRect};
     use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT, TRUE};
     use windows_sys::Win32::Graphics::Gdi::{
@@ -818,5 +952,34 @@ mod windows {
     fn wide(bytes: &[u16]) -> String {
         let end = bytes.iter().position(|unit| *unit == 0).unwrap_or(bytes.len());
         String::from_utf16_lossy(&bytes[..end])
+    }
+
+    /// The cursor in physical pixels, converted to points with the scale of
+    /// the display it is on. The process is per-monitor DPI aware, so a mixed
+    /// DPI wall needs that per-display answer rather than the primary one.
+    pub(super) fn pointer() -> Option<Pointer> {
+        use windows_sys::Win32::Foundation::POINT;
+        use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON};
+        use windows_sys::Win32::UI::WindowsAndMessaging::GetCursorPos;
+
+        let mut point = POINT { x: 0, y: 0 };
+        if unsafe { GetCursorPos(&mut point) } == 0 {
+            return None;
+        }
+        let physical = egui::pos2(point.x as f32, point.y as f32);
+        let scale = super::screens()
+            .iter()
+            .find(|screen| {
+                let work = screen.work;
+                physical.x >= work.x
+                    && physical.x <= work.x + work.width
+                    && physical.y >= work.y
+                    && physical.y <= work.y + work.height
+            })
+            .map(|screen| screen.scale)
+            .filter(|scale| *scale > 0.0)
+            .unwrap_or(1.0);
+        let down = unsafe { GetAsyncKeyState(VK_LBUTTON as i32) as u16 } & 0x8000 != 0;
+        Some(Pointer { pos: physical / scale, scale, primary_down: down })
     }
 }

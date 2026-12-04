@@ -262,6 +262,10 @@ pub struct Scheduler {
     /// as it did before pages could have grids of their own, including the one
     /// that would otherwise read a list left over from a time the mode was on.
     page_layouts_enabled: bool,
+    /// Camera indices in the order the wall draws them. Empty is identity:
+    /// every slot is the channel of the same number. A swap rewrites two
+    /// entries; nothing else here needs to know a swap happened.
+    order: Vec<usize>,
     /// The page the viewer asked for.
     ///
     /// `page` is this one clamped to the pages there are at this moment. A
@@ -302,6 +306,7 @@ impl Scheduler {
             layout,
             page_layouts: Vec::new(),
             page_layouts_enabled: false,
+            order: Vec::new(),
             wanted_page: page,
             page,
             focus,
@@ -379,6 +384,69 @@ impl Scheduler {
         }
         self.page_layouts = layouts;
         self.normalize();
+    }
+
+    /// Puts the camera order a configuration kept back, as it was stored.
+    /// Empty means the file order and is the identity mapping.
+    pub fn restore_order(&mut self, order: Vec<usize>) {
+        self.order = order;
+        self.normalize();
+    }
+
+    pub fn order(&self) -> &[usize] {
+        &self.order
+    }
+
+    /// Channel drawn in a slot. A page still owns a range of slots; only the
+    /// camera at each one changes after a swap.
+    pub fn channel_at(&self, slot: usize) -> usize {
+        if self.order.is_empty() {
+            slot
+        } else {
+            self.order.get(slot).copied().unwrap_or(slot).min(self.channel_count.saturating_sub(1))
+        }
+    }
+
+    /// Slot a channel is drawn in, if the order still holds it.
+    pub fn slot_of(&self, channel: usize) -> Option<usize> {
+        if self.order.is_empty() {
+            (channel < self.channel_count).then_some(channel)
+        } else {
+            self.order.iter().position(|index| *index == channel)
+        }
+    }
+
+    /// Steps one slot forward or back and answers with the channel there.
+    /// Magnification walks slots, not channel numbers: after a swap the next
+    /// picture is the one in the next cell, not the one with the next id.
+    pub fn channel_step(&self, from: usize, forward: bool) -> Option<usize> {
+        let slot = self.slot_of(from)?;
+        let next = if forward { slot + 1 } else { slot.checked_sub(1)? };
+        (next < self.channel_count).then(|| self.channel_at(next))
+    }
+
+    /// Exchanges the cells of two channels. The first swap materialises an
+    /// identity order; further swaps only move two entries, so page capacities
+    /// and every other camera's cell stay exactly where they were.
+    pub fn swap_channels(&mut self, a: usize, b: usize) -> bool {
+        if a == b || a >= self.channel_count || b >= self.channel_count {
+            return false;
+        }
+        if self.order.is_empty() {
+            self.order = (0..self.channel_count).collect();
+        }
+        let Some(slot_a) = self.slot_of(a) else { return false };
+        let Some(slot_b) = self.slot_of(b) else { return false };
+        if slot_a == slot_b {
+            return false;
+        }
+        self.order.swap(slot_a, slot_b);
+        true
+    }
+
+    /// Channels drawn on the page whose slot range is `info`.
+    fn page_channels(&self, info: crate::layout::PageInfo) -> Vec<usize> {
+        (info.start..info.end).map(|slot| self.channel_at(slot)).collect()
     }
 
     /// The page the viewer asked for, before it is clamped to the pages there
@@ -643,26 +711,30 @@ impl Scheduler {
         if cell >= info.len() {
             self.focus = None;
         } else {
-            self.focus = Some(info.start + cell);
+            self.focus = Some(self.channel_at(info.start + cell));
         }
         self.normalize();
     }
 
     /// Moves the focus; turns the page when the focus leaves the current page.
     pub fn navigate(&mut self, dir: Direction) -> NavigateOutcome {
+        // Navigation walks cells in slot order. Focus is kept as a camera
+        // index, so it has to go into the walk as a slot and come back out as
+        // the camera now drawn there.
+        let focus_slot = self.focus.and_then(|focus| self.slot_of(focus));
         let outcome = layout::navigate_with(
             |page| self.layout_at(page),
             self.page,
-            self.focus,
+            focus_slot,
             dir,
             self.channel_count,
         );
         match outcome {
-            NavigateOutcome::Moved { focus } => self.focus = Some(focus),
+            NavigateOutcome::Moved { focus } => self.focus = Some(self.channel_at(focus)),
             NavigateOutcome::PageTurned { page, focus } => {
                 self.page = page;
                 self.wanted_page = page;
-                self.focus = Some(focus);
+                self.focus = Some(self.channel_at(focus));
             }
             NavigateOutcome::Blocked => {}
         }
@@ -678,7 +750,10 @@ impl Scheduler {
         if self.channel_count == 0 {
             return false;
         }
-        let Some(focus) = self.focus.or_else(|| Some(self.page_info().start)) else {
+        let Some(focus) = self
+            .focus
+            .or_else(|| Some(self.channel_at(self.page_info().start)))
+        else {
             return false;
         };
         let focus = focus.min(self.channel_count - 1);
@@ -744,16 +819,8 @@ impl Scheduler {
         let Some(current) = self.zoom else {
             return false;
         };
-        let next = if forward {
-            if current + 1 >= self.channel_count {
-                return false;
-            }
-            current + 1
-        } else {
-            if current == 0 {
-                return false;
-            }
-            current - 1
+        let Some(next) = self.channel_step(current, forward) else {
+            return false;
         };
         self.focus = Some(next);
         self.zoom = Some(next);
@@ -768,6 +835,9 @@ impl Scheduler {
     /// the width of the page a channel falls on is not the width of a fixed
     /// one.
     pub fn page_of(&self, index: usize) -> usize {
+        // Pages are ranges of slots. After a swap a channel's number says
+        // nothing about where it is drawn, so find its slot first.
+        let index = self.slot_of(index).unwrap_or(index);
         let mut start = 0;
         let mut page = 0;
         loop {
@@ -818,7 +888,7 @@ impl Scheduler {
                 // than a page's worth of sessions - see [`Self::park_others`].
                 let mut live = vec![index];
                 if !self.park_others {
-                    live.extend(page_info.start..page_info.end);
+                    live.extend(self.page_channels(page_info));
                     live.sort_unstable();
                     live.dedup();
                 }
@@ -833,12 +903,12 @@ impl Scheduler {
                 (vec![Some(index)], live)
             }
             None => {
-                let indices: Vec<usize> = (page_info.start..page_info.end).collect();
+                let channels = self.page_channels(page_info);
                 let mut cells = vec![None; page_info.capacity];
-                for (slot, index) in indices.iter().enumerate() {
+                for (slot, index) in channels.iter().enumerate() {
                     cells[slot] = Some(*index);
                 }
-                (cells, indices)
+                (cells, channels)
             }
         };
 
@@ -851,7 +921,7 @@ impl Scheduler {
                 continue;
             }
             let info = self.page_layout_info(view.page, total);
-            live.extend(info.start..info.end);
+            live.extend(self.page_channels(info));
             if let Some(single) = view.single.filter(|index| *index < total) {
                 live.push(single);
                 magnified.push(single);
@@ -964,16 +1034,31 @@ impl Scheduler {
         self.wanted_page = self.wanted_page.min(crate::config::MAX_PAGES - 1);
         self.page = self.wanted_page.min(pages - 1);
         if self.channel_count == 0 {
+            self.order.clear();
             self.focus = None;
             self.zoom = None;
             return;
+        }
+        if !self.order.is_empty() {
+            let mut clean = Vec::with_capacity(self.channel_count);
+            for &index in &self.order {
+                if index < self.channel_count && !clean.contains(&index) {
+                    clean.push(index);
+                }
+            }
+            for index in 0..self.channel_count {
+                if !clean.contains(&index) {
+                    clean.push(index);
+                }
+            }
+            self.order = clean;
         }
         match self.focus {
             Some(focus) if focus >= self.channel_count => {
                 self.focus = Some(self.channel_count - 1);
             }
             None => {
-                self.focus = Some(self.page_info().start);
+                self.focus = Some(self.channel_at(self.page_info().start));
             }
             _ => {}
         }
@@ -985,8 +1070,10 @@ impl Scheduler {
         // Keep the focus on the visible page so DPAD navigation stays coherent.
         let info = self.page_info();
         if let Some(focus) = self.focus {
-            if !info.contains(focus) {
-                self.focus = Some(info.start + focus.min(info.len().saturating_sub(1)));
+            let slot = self.slot_of(focus).unwrap_or(focus);
+            if !(info.start..info.end).contains(&slot) {
+                let target = slot.min(info.end.saturating_sub(1)).max(info.start);
+                self.focus = Some(self.channel_at(target));
             }
         }
     }
@@ -1005,6 +1092,51 @@ mod tests {
         (0..count)
             .map(|index| CameraSource::new(format!("cam {index}"), format!("rtsp://10.0.0.{index}/live")))
             .collect()
+    }
+
+    #[test]
+    fn a_swap_moves_pictures_not_pages_focus_or_zoom() {
+        let cameras = cameras(10);
+        let mut scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), 10);
+        let before = scheduler.schedule(&cameras, &one(&scheduler));
+
+        // Duplicates and stale indices are cleaned, missing ones appended.
+        scheduler.restore_order(vec![2, 2, 99]);
+        assert_eq!(scheduler.order(), &(0..10).map(|index| if index == 0 { 2 } else if index == 1 { 0 } else if index == 2 { 1 } else { index }).collect::<Vec<_>>());
+
+        let after = scheduler.schedule(&cameras, &one(&scheduler));
+        assert_eq!(after.page_info, before.page_info, "a swap changes no page count");
+        assert_eq!(after.visible[..4], [Some(2), Some(0), Some(1), Some(3)]);
+        assert_eq!(scheduler.focus(), Some(0), "focus stays a camera, not a cell");
+        assert_eq!(scheduler.slot_of(2), Some(0));
+        assert_eq!(scheduler.channel_at(0), 2);
+
+        scheduler.focus_cell(1);
+        assert_eq!(scheduler.focus(), Some(0), "the next cell holds camera 0");
+        scheduler.zoom_in();
+        assert_eq!(scheduler.zoom(), Some(0));
+        assert!(scheduler.zoom_step(true));
+        assert_eq!(scheduler.zoom(), Some(1), "a magnified step follows cells");
+        scheduler.zoom_out();
+
+        scheduler.restore_order(vec![]);
+        assert_eq!(scheduler.channel_at(0), 0, "an empty order is identity again");
+        assert_eq!(scheduler.schedule(&cameras, &one(&scheduler)).visible, before.visible);
+    }
+
+    #[test]
+    fn a_swap_leaves_the_last_pages_empty_cells_empty() {
+        let cameras = cameras(5);
+        let mut scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), cameras.len());
+        scheduler.restore_order(vec![4, 1, 2, 3, 0]);
+        scheduler.set_page(1);
+        let schedule = scheduler.schedule(&cameras, &one(&scheduler));
+        assert_eq!(schedule.page_info.start, 4);
+        assert_eq!(
+            schedule.visible,
+            vec![Some(0), None, None, None],
+            "mapping an empty slot to the last camera must not fill the wall with it"
+        );
     }
 
     #[test]

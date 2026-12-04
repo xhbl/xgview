@@ -116,6 +116,7 @@ impl XgViewApp {
         } else {
             self.config.group().page_layouts.clone()
         });
+        self.scheduler.restore_order(self.config.active_order());
         self.scheduler.set_base_layout(layout);
         self.scheduler.set_page(page);
         self.scheduler.set_focus(focus);
@@ -151,7 +152,7 @@ impl XgViewApp {
             let outgoing = PageView {
                 layout,
                 first: info.start,
-                cells: grid::page_cells(layout, info.start, total),
+                cells: grid::page_cells_with(layout, info.start, total, |slot| self.scheduler.channel_at(slot)),
             };
             self.slide.start(if forward { 1.0 } else { -1.0 }, Some(outgoing));
             self.needs_sync = true;
@@ -193,7 +194,7 @@ impl XgViewApp {
             Some(PageView {
                 layout,
                 first: info.start,
-                cells: grid::page_cells(layout, info.start, total),
+                cells: grid::page_cells_with(layout, info.start, total, |slot| self.scheduler.channel_at(slot)),
             })
         } else {
             None
@@ -231,10 +232,14 @@ impl XgViewApp {
             };
         };
         if kind == SurfaceKind::Wall {
-            if forward { zoom + 1 < self.scheduler.channel_count() } else { zoom > 0 }
+            self.scheduler.channel_step(zoom, forward).is_some()
         } else {
             let info = self.scheduler.page_info();
-            if forward { zoom + 1 < info.end } else { zoom > info.start }
+            let Some(slot) = self.scheduler.slot_of(zoom) else {
+                return false;
+            };
+            let target = if forward { slot + 1 } else { slot.saturating_sub(1) };
+            (!forward || slot > 0) && target >= info.start && target < info.end
         }
     }
 
@@ -322,17 +327,14 @@ impl XgViewApp {
                 return false;
             };
             let info = app.scheduler.page_info();
-            let next = if forward {
-                if current + 1 >= info.end {
-                    return false;
-                }
-                current + 1
-            } else {
-                if current <= info.start {
-                    return false;
-                }
-                current - 1
+            let Some(slot) = app.scheduler.slot_of(current) else {
+                return false;
             };
+            let target = if forward { slot + 1 } else { slot.saturating_sub(1) };
+            if (!forward && slot == 0) || !(info.start..info.end).contains(&target) {
+                return false;
+            }
+            let next = app.scheduler.channel_at(target);
             app.scheduler.set_zoom(Some(next));
             app.scheduler.set_focus(Some(next));
             true

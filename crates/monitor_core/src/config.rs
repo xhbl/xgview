@@ -595,6 +595,11 @@ pub struct Group {
     /// `portrait_layout`; the two are never merged or derived from one another.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub page_layouts: Vec<Option<GridLayout>>,
+    /// Camera ids in the order the wall draws them, when the viewer has
+    /// swapped two tiles. Empty means the file order, and is never written:
+    /// a configuration that never swapped stays byte-for-byte what it was.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub order: Vec<String>,
 }
 
 impl Group {
@@ -635,6 +640,7 @@ impl Default for Group {
             portrait_focus: None,
             custom_layouts: [None, None, None, None],
             page_layouts: Vec::new(),
+            order: Vec::new(),
         }
     }
 }
@@ -1207,6 +1213,71 @@ impl AppConfig {
             .collect()
     }
 
+    /// The active group's camera ids in the order the wall draws them, as
+    /// channel indices into [`Self::active_cameras`]. Empty means identity:
+    /// the file order, with no swap ever made.
+    ///
+    /// A hand-written `order` can repeat an id, name a camera from another
+    /// group, or omit one that was added later. Only the first occurrence of
+    /// an id in this group counts, and anything missing is appended in file
+    /// order so every channel has a slot.
+    pub fn active_order(&self) -> Vec<usize> {
+        let cameras = self.active_cameras();
+        let group = match self.groups.get(self.active_index()) {
+            Some(group) if !group.order.is_empty() => group,
+            _ => return Vec::new(),
+        };
+        let mut order = Vec::with_capacity(cameras.len());
+        for id in &group.order {
+            if let Some(index) = cameras.iter().position(|camera| &camera.id == id) {
+                if !order.contains(&index) {
+                    order.push(index);
+                }
+            }
+        }
+        for index in 0..cameras.len() {
+            if !order.contains(&index) {
+                order.push(index);
+            }
+        }
+        order
+    }
+
+    /// The active group's order as camera ids, cleaned by id rather than by
+    /// channel index. A camera removed and another added in the same frame
+    /// keeps `enabled_count()` unchanged, so an index-based cleanup would
+    /// silently keep an order that now points at different cameras.
+    pub fn active_order_ids(&self) -> Vec<String> {
+        let cameras = self.active_cameras();
+        let group = match self.groups.get(self.active_index()) {
+            Some(group) if !group.order.is_empty() => group,
+            _ => return Vec::new(),
+        };
+        let mut order = Vec::with_capacity(cameras.len());
+        for id in &group.order {
+            if cameras.iter().any(|camera| &camera.id == id) && !order.contains(id) {
+                order.push(id.clone());
+            }
+        }
+        for camera in &cameras {
+            if !order.contains(&camera.id) {
+                order.push(camera.id.clone());
+            }
+        }
+        order
+    }
+
+    /// Turns a scheduler order (channel indices) back into camera ids for
+    /// `Group.order`. Only the writing side needs this; reading maps ids to
+    /// indices once in [`Self::active_order`].
+    pub fn ids_for_order(&self, order: &[usize]) -> Vec<String> {
+        let cameras = self.active_cameras();
+        order
+            .iter()
+            .filter_map(|index| cameras.get(*index).map(|camera| camera.id.clone()))
+            .collect()
+    }
+
     pub fn enabled_count(&self) -> usize {
         self.cameras
             .iter()
@@ -1401,6 +1472,15 @@ impl AppConfig {
         for (position, camera) in positions.into_iter().zip(ordered) {
             self.cameras[position] = camera;
         }
+        if changed {
+            // Physically reordering the camera list and swapping two tiles are
+            // two different views of the wall. Keeping a tile order across a
+            // list reorder would apply the swap twice, so the list is now the
+            // truth. An unchanged list is not an edit and leaves it alone.
+            if let Some(group) = self.groups.get_mut(active) {
+                group.order.clear();
+            }
+        }
         changed
     }
 
@@ -1489,6 +1569,30 @@ impl AppConfig {
                 .iter()
                 .filter(|camera| usize::from(camera.group) == index && camera.enabled)
                 .count();
+            // A swapped order is a user asset, but a hand-edited one can name
+            // cameras that are not here or repeat one. Only touch a non-empty
+            // list: filling an empty one would make a file that never swapped
+            // grow an "order" key on the next save.
+            let ids: Vec<String> = self
+                .cameras
+                .iter()
+                .filter(|camera| usize::from(camera.group) == index && camera.enabled)
+                .map(|camera| camera.id.clone())
+                .collect();
+            if !self.groups[index].order.is_empty() {
+                let mut clean: Vec<String> = Vec::with_capacity(ids.len());
+                for id in self.groups[index].order.iter() {
+                    if ids.contains(id) && !clean.contains(id) {
+                        clean.push(id.clone());
+                    }
+                }
+                for id in &ids {
+                    if !clean.contains(id) {
+                        clean.push(id.clone());
+                    }
+                }
+                self.groups[index].order = clean;
+            }
             // A custom grid can arrive from a hand-edited file with bad
             // dimensions or a hole in it. Drop any such slot, and if the wall
             // is currently showing one, send it back to the default grid
@@ -2637,6 +2741,38 @@ mod tests {
         // forgotten camera stays, at the end.
         assert!(config.apply_order(&[b.clone(), "nobody".to_string(), c.clone()]));
         assert_eq!(ids(&config), vec![b, c, a]);
+    }
+
+    #[test]
+    fn a_swap_order_is_kept_only_when_somebody_swapped() {
+        let fresh = AppConfig::default();
+        assert!(!fresh.to_json().unwrap().contains("\"order\""));
+
+        let mut config = AppConfig::default();
+        let a = config.upsert_camera(CameraSource::new("a", "rtsp://10.0.0.1/live"));
+        let b = config.upsert_camera(CameraSource::new("b", "rtsp://10.0.0.2/live"));
+        let c = config.upsert_camera(CameraSource::new("c", "rtsp://10.0.0.3/live"));
+        assert!(config.active_order().is_empty(), "never swapped is identity");
+
+        // A hand-edited order repeats one and names a stranger; normalising
+        // keeps the first occurrence of each real id and appends what is left.
+        config.group_mut().order = vec![c.clone(), a.clone(), "nobody".to_owned(), c.clone()];
+        config.normalize();
+        assert_eq!(config.group().order, vec![c.clone(), a.clone(), b.clone()]);
+        assert_eq!(config.active_order(), vec![2, 0, 1]);
+        assert_eq!(config.active_order_ids(), vec![c.clone(), a.clone(), b.clone()]);
+        assert_eq!(config.ids_for_order(&config.active_order()), vec![c.clone(), a.clone(), b.clone()]);
+
+        // Clearing it really clears: normalise must not refill an empty list.
+        config.group_mut().order.clear();
+        config.normalize();
+        assert!(config.group().order.is_empty());
+        assert!(!config.to_json().unwrap().contains("\"order\""));
+
+        // Rearranging the camera list is a different operation; it wins.
+        config.group_mut().order = vec![c.clone(), a.clone(), b.clone()];
+        config.apply_order(&[b.clone(), c.clone(), a.clone()]);
+        assert!(config.group().order.is_empty());
     }
 
     /// The two switches are invisible until someone turns them on: a wall

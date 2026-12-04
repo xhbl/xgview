@@ -411,7 +411,7 @@ impl XgViewApp {
                 let total = app.config.enabled_count();
                 let info = app.scheduler.page_info();
                 let layout = app.scheduler.layout_at(info.page);
-                let cells = grid::page_cells(layout, info.start, total);
+                let cells = grid::page_cells_with(layout, info.start, total, |slot| app.scheduler.channel_at(slot));
                 // A cell names a place on the wall, which is a place in the
                 // active group's enabled cameras and not in the file: reading the
                 // number straight out of `cameras` is how this dialog came to

@@ -935,6 +935,20 @@ impl XgViewApp {
                     ui.separator();
                     ui.label(RichText::new(monitor_i18n::tr(name)).color(theme::FOCUS));
                 }
+                // A swap in flight is the one thing under way that has no
+                // shape on screen to name it. The status bar is painted by
+                // the wall and by every secondary window, so the hint reads
+                // on whichever surface the viewer is watching. Anchored here
+                // rather than floating over the toolbar, where it covered the
+                // controls and disappeared with the bars in full screen.
+                if self.swap_drag.is_some_and(|drag| drag.active) {
+                    ui.separator();
+                    ui.label(
+                        RichText::new(monitor_i18n::tr("swap-drag-hint"))
+                            .small()
+                            .color(theme::FOCUS),
+                    );
+                }
             });
             // The group has an id of its own as well: the row on the left grows
             // and shrinks with what it has to say - the name of the focused

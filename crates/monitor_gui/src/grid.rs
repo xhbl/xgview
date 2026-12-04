@@ -76,13 +76,35 @@ impl Tier {
 /// Channels visible on a page: one entry per grid cell (the vector length is
 /// always the layout capacity, `None` marks a cell past the last channel).
 pub fn page_cells(layout: GridLayout, start: usize, total: usize) -> Vec<Option<usize>> {
+    page_cells_with(layout, start, total, |slot| slot)
+}
+
+/// The same page, with each slot's camera chosen by the caller. The scheduler
+/// uses this to draw the wall in the viewer's swapped order; with the identity
+/// mapping it is exactly [`Self::page_cells`].
+pub fn page_cells_with(
+    layout: GridLayout,
+    start: usize,
+    total: usize,
+    channel_at: impl Fn(usize) -> usize,
+) -> Vec<Option<usize>> {
     let capacity = layout.capacity();
     (0..capacity)
         .map(|slot| {
-            let index = start + slot;
-            (index < total).then_some(index)
+            let slot = start + slot;
+            // Whether a cell exists is a question about the slot, not about
+            // the camera the caller draws there. A mapping that clamps an
+            // out-of-range slot to the last camera would otherwise answer
+            // `Some(last)` for every empty cell on the last page and fill the
+            // wall with one picture.
+            (slot < total).then(|| channel_at(slot))
         })
         .collect()
+}
+
+/// Cell under a point, for the pointer's own hit test during a drag.
+pub fn cell_at(area: Rect, layout: GridLayout, point: egui::Pos2, gap: f32) -> Option<usize> {
+    (0..layout.capacity()).find(|cell| tile_rect(area, layout, *cell, gap).contains(point))
 }
 
 /// Rectangle of one grid cell inside `area`.
@@ -1665,6 +1687,19 @@ pub fn empty_state(ui: &mut Ui, area: Rect, message: &str, hint: &str) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_clamped_channel_mapping_leaves_the_last_pages_cells_empty() {
+        // Five cameras in a 2x3 grid: the last page has one picture and five
+        // empty cells. A swapped order maps a slot past the end to the last
+        // camera, which must not turn those five holes into copies of it.
+        let cells = page_cells_with(GridLayout::N6, 4, 5, |slot| slot.min(4));
+        assert_eq!(cells, vec![Some(4), None, None, None, None, None]);
+
+        // The identity mapping still fills every page up to the channel count.
+        let full = page_cells_with(GridLayout::G2x2, 0, 5, |slot| slot);
+        assert_eq!(full, vec![Some(0), Some(1), Some(2), Some(3)]);
+    }
 
     #[test]
     fn diagnostic_text_names_every_failure_kind() {

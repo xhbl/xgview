@@ -74,10 +74,14 @@ impl XgViewApp {
         // exist on the landscape side; upright keeps the single grid the view
         // already carries.
         let layouts = (!portrait).then(|| self.scheduler.layouts().to_vec());
+        let order = (!portrait).then(|| self.config.active_order_ids());
         let group = self.config.group_mut();
         group.set_view(portrait, layout, page, focus);
         if let Some(layouts) = layouts {
             group.page_layouts = layouts;
+        }
+        if let Some(order) = order {
+            group.order = order;
         }
     }
 
@@ -109,6 +113,7 @@ impl XgViewApp {
         } else {
             self.config.group().page_layouts.clone()
         });
+        self.scheduler.restore_order(self.config.active_order());
         self.scheduler.set_base_layout(layout);
         self.scheduler.set_page(page);
         self.scheduler.set_focus(focus);
@@ -739,7 +744,9 @@ impl XgViewApp {
         if !self.config.apply_order(&order) {
             return false;
         }
-        // The order is the channel order: the plan follows it on the next sync.
+        // A list reorder cancels any tile swap: the planner must forget the
+        // one it held, or the next sync would write the swap straight back.
+        self.scheduler.restore_order(self.config.active_order());
         self.needs_sync = true;
         self.mark_dirty();
         true

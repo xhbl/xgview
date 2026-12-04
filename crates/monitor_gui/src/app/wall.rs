@@ -19,7 +19,7 @@ impl XgViewApp {
                 PageView {
                     layout,
                     first: info.start,
-                    cells: grid::page_cells(layout, info.start, total),
+                    cells: grid::page_cells_with(layout, info.start, total, |slot| self.scheduler.channel_at(slot)),
                 }
             }
         }
@@ -45,7 +45,7 @@ impl XgViewApp {
         Some(PageView {
             layout,
             first: info.start,
-            cells: grid::page_cells(layout, info.start, total),
+            cells: grid::page_cells_with(layout, info.start, total, |slot| self.scheduler.channel_at(slot)),
         })
     }
 
@@ -1104,6 +1104,86 @@ impl XgViewApp {
         actions
     }
 
+    /// The tile in hand: a small copy of the source picture, under the pointer.
+    ///
+    /// The point comes from the desktop rather than from egui's viewport input,
+    /// which stops at the window the pointer left. Each viewport therefore
+    /// draws the same thumbnail at its own local position, and it follows the
+    /// pointer across windows instead of freezing at an edge.
+    fn paint_swap_thumbnail(&self, ui: &mut egui::Ui, kind: SurfaceKind, drag: &SwapDrag) {
+        // Read the frame's single sample rather than the drag's copy: the copy
+        // is only refreshed by the surface the press started in, which may
+        // paint after this one. Every viewport then anchors to the same point.
+        let at = match self.swap_pointer {
+            Some(pointer) => {
+                let Some(origin) = ui.ctx().input(|input| input.viewport().inner_rect) else {
+                    return;
+                };
+                // `origin` is measured in this viewport's points, so the
+                // pointer has to be converted with this viewport's ppp, not
+                // with the scale of the display it happens to be over.
+                let global = pointer.in_points(ui.ctx().pixels_per_point());
+                let local = (global - origin.min).to_pos2();
+                if !ui.ctx().screen_rect().contains(local) {
+                    return;
+                }
+                local
+            }
+            None => {
+                // A platform with no global pointer keeps its drag in the
+                // viewport it started in, where the local point is the truth.
+                if drag.surface != kind {
+                    return;
+                }
+                drag.last
+            }
+        };
+        const WIDTH: f32 = 132.0;
+        const HEIGHT: f32 = 84.0;
+        // Centred on the pointer: the picture is what is being dragged, so the
+        // cursor belongs on it, not in the empty space beside it. An offset
+        // thumbnail reads as a second object that drifted away from the hand.
+        let thumb = egui::Rect::from_center_size(at, vec2(WIDTH, HEIGHT));
+        let border = thumb.expand(3.0);
+        let painter = ui.painter();
+        painter.rect_filled(border, egui::CornerRadius::same(7), egui::Color32::from_black_alpha(190));
+        if let Some(texture) = drag.preview {
+            let size = texture.size;
+            if size.x > 0.0 && size.y > 0.0 {
+                let scale = (WIDTH / size.x).min(HEIGHT / size.y);
+                let dest = egui::Rect::from_center_size(
+                    thumb.center(),
+                    vec2(size.x * scale, size.y * scale),
+                );
+                painter.image(
+                    texture.id,
+                    dest,
+                    egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                    egui::Color32::WHITE,
+                );
+            }
+        }
+        painter.rect_stroke(
+            border,
+            egui::CornerRadius::same(7),
+            egui::Stroke::new(theme::FOCUS_WIDTH, theme::FOCUS),
+            egui::StrokeKind::Inside,
+        );
+        let name = self
+            .config
+            .active_cameras()
+            .get(drag.source)
+            .map(|camera| camera.short_label(20))
+            .unwrap_or_default();
+        painter.text(
+            border.center_bottom() + vec2(0.0, 5.0),
+            egui::Align2::CENTER_TOP,
+            name,
+            FontId::proportional(11.0),
+            theme::TEXT,
+        );
+    }
+
     pub(super) fn draw_grid(&mut self, ui: &mut egui::Ui) {
         let area = ui.available_rect_before_wrap();
         // The band is what this frame paints, and no other frame's: a frame that
@@ -1406,6 +1486,60 @@ impl XgViewApp {
         }
 
         let mut actions = self.paint_view(ui, picture_area, &cameras, &view, dx, true, 2);
+
+        let surface = match self.window_view {
+            Some(id) => Surface::window(ui.ctx(), id),
+            None => Surface::wall(ui.ctx()),
+        };
+        self.track_swap_drag(surface, picture_area, &view, &mut actions);
+        self.settle_swap_drag(surface, picture_area, &view, &mut actions);
+        if let Some(drag) = self.swap_drag.filter(|drag| drag.active) {
+            // A cell number means the same thing in every window, but it is a
+            // different cell in each. Painting either mark on every surface
+            // turned unrelated pictures into solid blocks. The source goes on
+            // the surface the press started in; the target goes on whichever
+            // surface the native pointer is actually over.
+            if drag.surface == surface.kind {
+                let painter = ui.painter();
+                let source =
+                    grid::tile_rect(picture_area, view.layout, drag.source_cell, grid::LINE)
+                        .shrink(2.0);
+                // A veil, not a fill: the picture being moved has to stay
+                // readable while the viewer aims it at another cell.
+                painter.rect_filled(
+                    source,
+                    egui::CornerRadius::same(4),
+                    egui::Color32::from_black_alpha(72),
+                );
+                painter.rect_stroke(
+                    source,
+                    egui::CornerRadius::same(4),
+                    egui::Stroke::new(theme::FOCUS_WIDTH * 2.0, theme::FOCUS),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            if drag.target_surface == Some(surface.kind) {
+                // A cell number is only comparable to the source cell on the
+                // same surface. Two windows showing different pages use the
+                // same numbering for different cameras, so skipping "the same
+                // position" here swallowed the highlight on exactly those
+                // cross-window drops the gesture is for.
+                let source_here = drag.target_surface == Some(drag.surface);
+                if let Some((cell, _)) = drag
+                    .target
+                    .filter(|(cell, _)| !source_here || *cell != drag.source_cell)
+                {
+                    let target = grid::tile_rect(picture_area, view.layout, cell, grid::LINE);
+                    ui.painter().rect_stroke(
+                        target.shrink(1.0),
+                        egui::CornerRadius::same(4),
+                        egui::Stroke::new(theme::FOCUS_WIDTH * 2.0, theme::FOCUS),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+            self.paint_swap_thumbnail(ui, surface.kind, &drag);
+        }
 
         if actions.edit_camera.is_some() || actions.delete_camera.is_some() {
             let slots = self.config.active_slots();

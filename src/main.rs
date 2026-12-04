@@ -333,9 +333,10 @@ fn print_workspace(config: &AppConfig, path: &Path) {
     cli_print(&format!("configuration : {}\n", path.display()));
     let caps = workspace::caps();
     cli_print(&format!(
-        "capabilities  : position {}, enumerate {}\n",
+        "capabilities  : position {}, enumerate {}, drag across windows {}\n",
         yes_no(caps.can_position),
-        yes_no(caps.can_enumerate)
+        yes_no(caps.can_enumerate),
+        yes_no(caps.can_drag_across_windows)
     ));
 
     let screens = monitor_gui::displays::screens();

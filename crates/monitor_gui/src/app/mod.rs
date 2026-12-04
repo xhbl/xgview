@@ -39,7 +39,7 @@ use crate::nav::{Axis, Dir, Exit, Kind, Nav, ScopeDef};
 use crate::theme;
 use crate::tilebar;
 use crate::video::{VideoRenderer, VideoSurface};
-use self::input::{BarPress, FocusOp, Surface, SurfaceKind};
+use self::input::{BarPress, FocusOp, Surface, SurfaceKind, SwapDrag};
 use crate::window::{self, OnTop};
 use crate::RunOptions;
 
@@ -1592,6 +1592,18 @@ pub struct XgViewApp {
     /// viewport used to be paired with this origin, so a click on one screen
     /// could answer a press made on the other.
     tap_view: Option<u64>,
+    /// A press that may become a tile swap. Only a desktop pointer gets one;
+    /// the state belongs to the surface the press went down in.
+    swap_drag: Option<SwapDrag>,
+    /// The wall's page while a secondary window borrows the scheduler. A drag
+    /// that starts in a window and lands on the wall has to aim at the wall's
+    /// grid, not at the page the window borrowed for its own frame.
+    swap_wall_page: Option<usize>,
+    /// The desktop pointer sampled once for the whole frame. Each viewport
+    /// paints at a different time, so sampling inside `draw_grid` made the one
+    /// painted before the drag's own surface use last frame's position: the
+    /// thumbnail trailed the cursor and slid around as the pointer moved.
+    swap_pointer: Option<crate::displays::Pointer>,
     /// When the strip the last tap asked for may be put up.
     ///
     /// A tap opens the strip, and two taps in quick succession are the way back
@@ -1768,6 +1780,8 @@ pub struct XgViewApp {
     /// The wall's own rectangle on the desktop, in points, when the platform
     /// reports one. A new window is placed relative to it.
     main_rect: Option<Rect>,
+    /// The ppp `main_rect` is measured in; see [`Self::swap_pointer`].
+    main_ppp: f32,
     /// The displays the windows may stand on, as the platform last described
     /// them. Empty on a platform that places windows itself.
     screens: Vec<Screen>,
@@ -2164,6 +2178,7 @@ impl XgViewApp {
         } else {
             config.group().page_layouts.clone()
         });
+        scheduler.restore_order(config.active_order());
         let manager = ChannelManager::spawn(
             &handle,
             config.reconnect.clone(),
@@ -2369,6 +2384,9 @@ impl XgViewApp {
             tap_press: None,
             tap_multi: false,
             tap_view: None,
+            swap_drag: None,
+            swap_wall_page: None,
+            swap_pointer: None,
             tap_open_at: None,
             picture_zoom: PictureZoom::FULL,
             picture_rect: None,
@@ -2401,6 +2419,7 @@ impl XgViewApp {
             active_view: None,
             window_view: None,
             main_rect: None,
+            main_ppp: 1.0,
             screens: Vec::new(),
             caps: workspace::caps(),
             restore_phase: RestorePhase::Initial,
@@ -3398,6 +3417,16 @@ impl XgViewApp {
         self.pump_background(ctx);
         self.pump_media(ctx);
         self.collect_events(ctx);
+        // One pointer for the whole frame. The wall and each secondary window
+        // paint in turn; sampling in each viewport's draw pass left the ones
+        // painted earlier with an older position, which is read as the dragged
+        // thumbnail sliding away from the cursor. Only pay for a native query
+        // while a drag is actually in flight.
+        self.swap_pointer = self
+            .swap_drag
+            .is_some()
+            .then(crate::displays::pointer)
+            .flatten();
         // The strip a recording draws is kept as wide as it is drawn here,
         // rather than only where the viewer moves it: a read that ended in
         // nothing or in a failure left it short until the next drag. See
@@ -3485,6 +3514,7 @@ impl eframe::App for XgViewApp {
         // Where the wall stands on the desktop, for the windows opened from it:
         // a new window is placed beside it rather than on top of it.
         self.main_rect = ctx.input(|input| input.viewport().inner_rect);
+        self.main_ppp = ctx.pixels_per_point();
         // Which window the remote is talking to. A pointer and the keyboard land
         // on the window the system has in front by themselves; this is for the
         // events that carry no window of their own. Focus on the wall answers

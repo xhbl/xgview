@@ -165,6 +165,10 @@ pub struct Caps {
     /// Whether the displays can be listed, and so whether a window can be
     /// remembered as belonging to one.
     pub can_enumerate: bool,
+    /// Whether a drag can follow the pointer out of one viewport into another.
+    /// A native Wayland client cannot ask for a global pointer position, so a
+    /// drag there ends at the window it started in.
+    pub can_drag_across_windows: bool,
 }
 
 impl Caps {
@@ -178,18 +182,18 @@ impl Caps {
 pub fn caps() -> Caps {
     #[cfg(windows)]
     {
-        return Caps { can_position: true, can_enumerate: true };
+        return Caps { can_position: true, can_enumerate: true, can_drag_across_windows: true };
     }
     #[cfg(target_os = "macos")]
     {
         // CoreGraphics names the displays the same way winit does, so a window
         // can be remembered as belonging to one. A full screen window still
         // gets its own Space; the display match happens before that request.
-        return Caps { can_position: true, can_enumerate: true };
+        return Caps { can_position: true, can_enumerate: true, can_drag_across_windows: true };
     }
     #[cfg(target_os = "android")]
     {
-        return Caps { can_position: false, can_enumerate: false };
+        return Caps { can_position: false, can_enumerate: false, can_drag_across_windows: false };
     }
     #[cfg(all(unix, not(target_os = "macos"), not(target_os = "android")))]
     {
@@ -206,7 +210,7 @@ pub fn caps() -> Caps {
         if present("WAYLAND_DISPLAY") || present("WAYLAND_SOCKET") {
             // A compositor places windows itself: winit has no set_position on
             // this backend and no way to ask for a particular output either.
-            return Caps { can_position: false, can_enumerate: false };
+            return Caps { can_position: false, can_enumerate: false, can_drag_across_windows: false };
         }
         let x11 = present("DISPLAY");
         // Only this target's build enumerates displays, through RandR. A
@@ -214,10 +218,14 @@ pub fn caps() -> Caps {
         // list there is no display to remember a window on. A server older
         // than RandR 1.5 likewise answers nothing, and placement falls back
         // without pretending otherwise.
-        return Caps { can_position: x11, can_enumerate: x11 && cfg!(target_os = "linux") };
+        return Caps {
+            can_position: x11,
+            can_enumerate: x11 && cfg!(target_os = "linux"),
+            can_drag_across_windows: x11 && cfg!(target_os = "linux"),
+        };
     }
     #[allow(unreachable_code)]
-    Caps { can_position: false, can_enumerate: false }
+    Caps { can_position: false, can_enumerate: false, can_drag_across_windows: false }
 }
 
 /// Where a window goes, and whether it went there because it belongs there.

@@ -76,6 +76,10 @@ windows-sys = { version = "0.52", features = [
     # and EnumDisplayDevicesW live in GDI, the per-monitor scaling in Shcore.
     "Win32_Graphics_Gdi",
     "Win32_UI_HiDpi",
+    # A drag that leaves its viewport is followed with GetCursorPos; the
+    # button's own state is a cheap fallback when winit loses the release.
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
 ] }
 
 # macOS media keys (MPRemoteCommandCenter), same MSRV reason as Windows.
