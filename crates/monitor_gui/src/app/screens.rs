@@ -819,7 +819,7 @@ impl XgViewApp {
     /// arrangement still lands somewhere the viewer can see. A wall that has
     /// never had a window opens none.
     pub(super) fn restore_windows(&mut self) {
-        if !self.config.workspace {
+        if !self.config.multi_window {
             return;
         }
         self.refresh_screens();
@@ -1010,7 +1010,7 @@ impl XgViewApp {
     /// every frame, and a write per frame would be a file churned in the
     /// thousands while the viewer slides a window across the desk.
     pub(super) fn persist_windows(&mut self) {
-        if !self.config.workspace {
+        if !self.config.multi_window {
             return;
         }
         let snapshot = self.window_snapshot();
@@ -1028,7 +1028,7 @@ impl XgViewApp {
     /// Writes the window memory now, for the moments a wait cannot be taken:
     /// the wall is being closed, the group is changing, the mode is going off.
     pub(super) fn flush_windows(&mut self) {
-        if !self.config.workspace {
+        if !self.config.multi_window {
             return;
         }
         let snapshot = self.window_snapshot();
@@ -1096,7 +1096,7 @@ impl XgViewApp {
         }
         // The switch can be turned off while windows are up; the windows go
         // with it, and none of them is drawn again.
-        if !self.config.workspace {
+        if !self.config.multi_window {
             self.close_all_windows();
             return;
         }
@@ -1479,7 +1479,7 @@ impl XgViewApp {
                 // goes away, so opening that page again brings it back whole.
                 // The coalesced write may not have landed yet, so remember it
                 // here and flush before the seat is removed.
-                if self.config.workspace {
+                if self.config.multi_window {
                     let group = self.config.active_index();
                     let state = window.state(&self.screens, self.caps.remembers_place());
                     if let Some(persisted) = self.windows_persisted.as_mut() {

@@ -691,7 +691,7 @@ impl XgViewApp {
         // The advanced layout mode's one entry: another window, showing a page
         // of its own. One button and one meaning - a second window is a place
         // to look, not a state to switch.
-        let window = self.config.workspace.then(|| {
+        let window = self.config.multi_window.then(|| {
             let blocked = self.blocker_text();
             let tip = blocked.clone().unwrap_or_else(|| monitor_i18n::tr("window-new-tip"));
             let response = icons::button_sized(ui, Icon::WindowPlus, false, blocked.is_some(), &tip, 30.0);

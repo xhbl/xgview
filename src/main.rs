@@ -284,7 +284,7 @@ fn print_schedule(config: &AppConfig, path: &Path) {
         // The wall the group was left on, when each page keeps a grid of its
         // own: the blocks above describe one grid across every page, which is
         // no longer the whole story once pages can differ.
-        if config.workspace && !group.page_layouts.is_empty() {
+        if config.per_page_layouts(false) && !group.page_layouts.is_empty() {
             let mut scheduler = Scheduler::new(group.layout, group.page, group.focus, cameras.len());
             scheduler.set_page_layouts_enabled(true);
             scheduler.restore_layouts(group.page_layouts.clone());
@@ -367,8 +367,8 @@ fn print_workspace(config: &AppConfig, path: &Path) {
 
     let sidecar = WindowsFile::beside(path);
     cli_print(&format!("\nwindow memory : {}\n", sidecar.display()));
-    if !config.workspace {
-        cli_print("  the advanced layout mode is off; windows are not remembered\n");
+    if !config.multi_window {
+        cli_print("  additional windows are off; windows are not remembered\n");
         return;
     }
     let Some(file) = WindowsFile::load(&sidecar) else {

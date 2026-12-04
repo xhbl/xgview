@@ -19,14 +19,20 @@ const ZOOM_PARK_GRACE: Duration = Duration::from_secs(10);
 
 impl XgViewApp {
     pub(super) fn set_layout(&mut self, layout: GridLayout) {
-        let scope = self.config.workspace_scope;
+        // The scope follows the per-page switch: with it on a press belongs to
+        // the page on screen, with it off every page follows the same grid.
+        let scope = if self.config.per_page_layouts(false) {
+            LayoutScope::ThisPage
+        } else {
+            LayoutScope::AllPages
+        };
         // A press that would unify every page is not a no-op when the page on
         // screen already has that grid: the other pages may not, and the press
         // is the viewer saying they want no difference between pages. Grids
         // kept from before the per-page mode was turned off are not a
         // difference - nothing is reading them, so pressing the grid already
         // on screen has nothing to do.
-        let unifies = !self.config.workspace || scope == LayoutScope::AllPages;
+        let unifies = scope == LayoutScope::AllPages;
         let already = self.scheduler.layout() == layout
             && !self.any_zoomed()
             && (!unifies

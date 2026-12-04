@@ -666,14 +666,6 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-fn default_layout_scope() -> LayoutScope {
-    LayoutScope::ThisPage
-}
-
-fn is_this_page_scope(scope: &LayoutScope) -> bool {
-    *scope == LayoutScope::ThisPage
-}
-
 fn default_chrome_idle_secs() -> f32 {
     3.5
 }
@@ -842,20 +834,19 @@ pub struct AppConfig {
     /// The centre status panel is feedback, not OSD, and is never hidden.
     #[serde(default)]
     pub clean_view_osd: bool,
-    /// Desktop: per-page grids, and a wall that may be split across several
-    /// native windows, one page each.
+    /// Desktop: let the pages after the first keep a grid of their own.
     ///
-    /// Off by default, and off means the toolbar, the layout persistence and
-    /// the configuration file are exactly what they were before this existed.
-    /// One switch for both halves: a second window shows a page together with
-    /// its own grid, so "windows without per-page grids" is not a combination
-    /// worth being able to ask for.
+    /// The first page's grid is the group's own `layout`; this switch only
+    /// decides whether the other pages may differ from it. Off by default, and
+    /// off leaves the toolbar, the layout persistence and the configuration
+    /// file exactly as they were before this existed.
     #[serde(default, skip_serializing_if = "is_false")]
-    pub workspace: bool,
-    /// Which pages a layout button applies to while `workspace` is on. Only
-    /// meaningful there, and not written while it holds the default.
-    #[serde(default = "default_layout_scope", skip_serializing_if = "is_this_page_scope")]
-    pub workspace_scope: LayoutScope,
+    pub per_page_layouts: bool,
+    /// Desktop: show each page in its own native window, one per display.
+    /// Requires `per_page_layouts`: a second window shows a page together with
+    /// its own grid. Off leaves only the main window and no window memory.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub multi_window: bool,
     pub cameras: Vec<CameraSource>,
 }
 
@@ -896,8 +887,8 @@ impl Default for AppConfig {
             clean_view_fullscreen: default_clean_view_fullscreen(),
             clean_view_windowed: false,
             clean_view_osd: false,
-            workspace: false,
-            workspace_scope: LayoutScope::ThisPage,
+            per_page_layouts: false,
+            multi_window: false,
             cameras: Vec::new(),
         }
     }
@@ -911,7 +902,7 @@ impl AppConfig {
     /// checking the box again finds the grids just as they were left. Upright
     /// never has a landscape wall's grids, whether the box is ticked or not.
     pub fn per_page_layouts(&self, portrait: bool) -> bool {
-        self.workspace && self.workspace_scope == LayoutScope::ThisPage && !portrait
+        self.per_page_layouts && !portrait
     }
 
     /// Loads the configuration from an explicit path.
@@ -1423,7 +1414,15 @@ impl AppConfig {
         // group's grid, exactly as it did before the workspace existed.
         #[cfg(target_os = "android")]
         {
-            self.workspace = false;
+            self.per_page_layouts = false;
+            self.multi_window = false;
+        }
+        // A wall split across windows shows a page together with its own grid,
+        // so the two switches are not independent in that direction. A hand
+        // edited file may ask for windows without per-page grids; honouring it
+        // would let one window's layout press move another page.
+        if self.multi_window {
+            self.per_page_layouts = true;
         }
         // The shell's idle time has a slider and a document behind it, and a
         // document is only text: a value that cannot be a duration - infinite,
@@ -1525,6 +1524,12 @@ impl AppConfig {
                     *slot = None;
                 }
             }
+            // The first page is the group's own layout and never an override.
+            // A file written before that was spelled out can still hold one;
+            // drop it so it cannot be written back on the next sync.
+            if !group.page_layouts.is_empty() {
+                group.page_layouts[0] = None;
+            }
             while matches!(group.page_layouts.last(), Some(None)) {
                 group.page_layouts.pop();
             }
@@ -1545,13 +1550,13 @@ impl AppConfig {
             let per_page = |page: usize| {
                 group.page_layouts.get(page).copied().flatten().unwrap_or(base)
             };
-            let pages = if self.workspace {
+            let pages = if self.per_page_layouts(false) {
                 layout::page_count_with(count, per_page)
             } else {
                 layout::page_count(count, base.capacity())
             };
             let page = group.page.min(pages - 1);
-            let start = if self.workspace {
+            let start = if self.per_page_layouts(false) {
                 layout::page_start_with(page, per_page)
             } else {
                 page * base.capacity()
@@ -2640,34 +2645,37 @@ mod tests {
         assert_eq!(ids(&config), vec![b, c, a]);
     }
 
-    /// The advanced layout mode is invisible until someone turns it on: a wall
+    /// The two switches are invisible until someone turns them on: a wall
     /// that never did keeps the configuration file it had, with none of the new
     /// keys in it, and a document that does name them is read back.
     #[test]
-    fn the_workspace_keys_stay_out_of_a_configuration_that_never_used_them() {
+    fn the_layout_keys_stay_out_of_a_configuration_that_never_used_them() {
         let fresh = AppConfig::default();
         let json = fresh.to_json().unwrap();
-        assert!(!json.contains("\"workspace\""), "the switch must not be written while off");
-        assert!(!json.contains("\"workspace_scope\""), "the scope must not be written at its default");
+        assert!(!json.contains("\"per_page_layouts\""), "the switch must not be written while off");
+        assert!(!json.contains("\"multi_window\""), "the window switch must not be written while off");
         assert!(!json.contains("\"page_layouts\""), "no page was set apart");
 
         let legacy = AppConfig::from_json(r#"{"version":1,"cameras":[]}"#).unwrap();
-        assert!(!legacy.workspace);
-        assert_eq!(legacy.workspace_scope, LayoutScope::ThisPage);
+        assert!(!legacy.per_page_layouts);
+        assert!(!legacy.multi_window);
 
-        let turned_on = AppConfig::from_json(r#"{"version":1,"cameras":[],"workspace":true,"workspace_scope":"all-pages"}"#).unwrap();
+        let turned_on = AppConfig::from_json(r#"{"version":1,"cameras":[],"per_page_layouts":true}"#).unwrap();
         #[cfg(not(target_os = "android"))]
-        assert!(turned_on.workspace);
+        assert!(turned_on.per_page_layouts);
         // A phone reads the same document but has nowhere to put a second
-        // window, so the switch is parked there before anything can look at it.
+        // window, so both switches are parked before anything can look at them.
         #[cfg(target_os = "android")]
-        assert!(!turned_on.workspace);
-        assert_eq!(turned_on.workspace_scope, LayoutScope::AllPages);
+        assert!(!turned_on.per_page_layouts);
+        assert!(!turned_on.multi_window);
 
-        // The scope is only meaningful with the switch, and defaults when the
-        // document does not name it.
-        let switch_only = AppConfig::from_json(r#"{"version":1,"cameras":[],"workspace":true}"#).unwrap();
-        assert_eq!(switch_only.workspace_scope, LayoutScope::ThisPage);
+        // Windows without per-page grids is not a combination worth keeping:
+        // normalising such a file turns the grid switch on with it.
+        let windows_only = AppConfig::from_json(r#"{"version":1,"cameras":[],"multi_window":true}"#).unwrap();
+        #[cfg(not(target_os = "android"))]
+        assert!(windows_only.per_page_layouts, "a window shows a page with its own grid");
+        #[cfg(target_os = "android")]
+        assert!(!windows_only.multi_window);
     }
 
     /// Per-page grids are an asset: they survive a save and a load, the empty
@@ -2675,20 +2683,23 @@ mod tests {
     /// that no longer tiles is dropped instead of being drawn.
     #[test]
     fn per_page_grids_round_trip_are_capped_and_drop_the_broken_ones() {
-        let mut config = AppConfig { workspace: true, ..Default::default() };
-        config.group_mut().page_layouts = vec![Some(GridLayout::G3x3), None, Some(GridLayout::N10)];
+        let mut config = AppConfig { per_page_layouts: true, ..Default::default() };
+        // The first page is the group's base, never an override; a stray index
+        // zero is dropped on load rather than written back.
+        config.group_mut().page_layouts = vec![Some(GridLayout::G1x1), Some(GridLayout::G3x3), None, Some(GridLayout::N10)];
         let json = config.to_json().unwrap();
         assert!(json.contains("page_layouts"));
         let restored = AppConfig::from_json(&json).unwrap();
         assert_eq!(
             restored.group().page_layouts,
-            vec![Some(GridLayout::G3x3), None, Some(GridLayout::N10)]
+            vec![None, Some(GridLayout::G3x3), None, Some(GridLayout::N10)]
         );
 
         let mut plain = AppConfig::default();
         plain.group_mut().page_layouts = vec![Some(GridLayout::G1x1), None, None];
         plain.normalize();
-        assert_eq!(plain.group().page_layouts, vec![Some(GridLayout::G1x1)]);
+        // Index zero is never an override, and the empty tail is trimmed.
+        assert_eq!(plain.group().page_layouts, vec![]);
 
         // A hand-edited file: a custom grid that no longer tiles becomes `None`,
         // and a list longer than pages can be is capped.
@@ -2717,35 +2728,35 @@ mod tests {
     #[cfg(not(target_os = "android"))]
     #[test]
     fn a_page_kept_by_the_per_page_grids_is_clamped_against_them() {
-        let mut config = AppConfig { workspace: true, ..Default::default() };
+        let mut config = AppConfig { per_page_layouts: true, ..Default::default() };
         for index in 0..10 {
             let id = format!("cam{index}");
             config.upsert_camera(CameraSource::new(id.clone(), format!("rtsp://10.0.0.{index}/live")));
         }
-        // A base 4x4 holds all ten on one page; two 2x2 pages in front make
-        // three, the last of them holding the two cameras left over.
-        config.group_mut().layout = GridLayout::G4x4;
-        config.group_mut().page_layouts = vec![Some(GridLayout::G2x2), Some(GridLayout::G2x2)];
+        // The base is the first page's grid (2x2); a second 2x2 page makes
+        // three pages in all, the last holding the two cameras left over.
+        config.group_mut().layout = GridLayout::G2x2;
+        config.group_mut().page_layouts = vec![None, Some(GridLayout::G2x2)];
         config.group_mut().page = 2;
         config.group_mut().focus = None;
         config.normalize();
         assert_eq!(config.group().page, 2, "the third page exists through the 2x2 pages");
         assert_eq!(config.group().focus, Some(8), "a cursor with no cell starts the page");
 
-        // A page without an entry of its own follows the base: with only the
-        // first page set apart, the rest of the wall is one 4x4 page.
-        config.group_mut().page_layouts = vec![Some(GridLayout::G2x2)];
+        // A page with an entry of its own changes the count: four cameras on
+        // the first page and sixteen on the second hold all ten in two pages.
+        config.group_mut().layout = GridLayout::G2x2;
+        config.group_mut().page_layouts = vec![None, Some(GridLayout::G4x4)];
         config.group_mut().page = 9;
         config.group_mut().focus = None;
         config.normalize();
         assert_eq!(config.group().page, 1, "two pages, so the last one");
         assert_eq!(config.group().focus, Some(4), "and it starts after the 2x2");
 
-        // Off: the base grid is the only one, so the page goes back to the
-        // first. The grids themselves are kept for the day it goes back on.
-        config.workspace = false;
+        // Off: only the base grid counts, so a 2x2 base still has three pages
+        // and the second one stays. The per-page grids themselves are kept.
+        config.per_page_layouts = false;
         config.normalize();
-        assert_eq!(config.group().page, 0);
-        assert_eq!(config.group().page_layouts, vec![Some(GridLayout::G2x2)]);
+        assert_eq!(config.group().page, 1);
     }
 }

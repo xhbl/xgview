@@ -210,18 +210,21 @@ impl XgViewApp {
         // configuration file as they were.
         #[cfg(not(target_os = "android"))]
         {
-            let mut workspace = self.config.workspace;
+            let mut multi_window = self.config.multi_window;
             let response = self
                 .nav
-                .tracked(ui.checkbox(&mut workspace, monitor_i18n::tr("settings-workspace")));
+                .tracked(ui.checkbox(&mut multi_window, monitor_i18n::tr("settings-workspace")));
             if response.changed() {
                 // Where the windows stood is worth keeping even as the mode
                 // goes off: turning it back on finds the screens as they were.
-                if !workspace {
+                if !multi_window {
                     self.flush_windows();
                     self.close_all_windows();
                 }
-                self.config.workspace = workspace;
+                self.config.multi_window = multi_window;
+                // Until the two switches are drawn separately, this one keeps
+                // the old meaning: a wall in windows also has per-page grids.
+                self.config.per_page_layouts = multi_window;
                 // Per-page grids belong to the landscape side, and to the
                 // checkbox below: a phone standing upright keeps the single
                 // grid it has, and an unchecked box reads none either.
@@ -231,7 +234,7 @@ impl XgViewApp {
                 self.needs_sync = true;
                 // Switched back on: the screens the last run left behind come
                 // back, rather than the viewer having to open each one again.
-                if workspace {
+                if multi_window {
                     self.restore_windows();
                 }
                 dirty = true;
@@ -241,17 +244,13 @@ impl XgViewApp {
                     .small()
                     .color(theme::TEXT_DIM),
             );
-            if self.config.workspace {
-                let mut per_page = self.config.workspace_scope == LayoutScope::ThisPage;
+            if self.config.multi_window {
+                let mut per_page = self.config.per_page_layouts;
                 let response = self
                     .nav
                     .tracked(ui.checkbox(&mut per_page, monitor_i18n::tr("settings-workspace-per-page")));
                 if response.changed() {
-                    self.config.workspace_scope = if per_page {
-                        LayoutScope::ThisPage
-                    } else {
-                        LayoutScope::AllPages
-                    };
+                    self.config.per_page_layouts = per_page;
                     // The saved grids are left exactly where they are. What
                     // changes is whether they are read: unchecked, every page
                     // follows the wall's grid; checked again, each page takes
