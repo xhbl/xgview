@@ -1489,13 +1489,15 @@ impl AppConfig {
         if self.version == 0 {
             self.version = CONFIG_VERSION;
         }
-        // A phone has no second window and no switch to ask for one, but a
-        // configuration brought over from a desktop can still carry the flag.
-        // Park it before any page is clamped so the phone keeps reading the
-        // group's grid, exactly as it did before the workspace existed.
+        // A phone has no second window and no switch to ask for one, so a
+        // configuration brought over from a desktop must not carry the window
+        // flag into a platform with nowhere to put a second viewport. Per-page
+        // layouts are different: they need no window, only the pages the wall
+        // already has. They are kept, and the landscape wall reads them; the
+        // upright wall still follows its own single portrait grid, because
+        // `per_page_layouts(portrait)` stays false there.
         #[cfg(target_os = "android")]
         {
-            self.per_page_layouts = false;
             self.multi_window = false;
         }
         // The shell's idle time has a slider and a document behind it, and a
@@ -2791,12 +2793,9 @@ mod tests {
         assert!(!legacy.multi_window);
 
         let turned_on = AppConfig::from_json(r#"{"version":1,"cameras":[],"per_page_layouts":true}"#).unwrap();
-        #[cfg(not(target_os = "android"))]
+        // A phone keeps per-page layouts: they are pages the one wall already
+        // has, no window needed. Only the window switch is parked there.
         assert!(turned_on.per_page_layouts);
-        // A phone reads the same document but has nowhere to put a second
-        // window, so both switches are parked before anything can look at them.
-        #[cfg(target_os = "android")]
-        assert!(!turned_on.per_page_layouts);
         assert!(!turned_on.multi_window);
 
         // The two switches are independent: a hand written file asking for

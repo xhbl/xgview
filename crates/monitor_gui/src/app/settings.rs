@@ -203,10 +203,11 @@ impl XgViewApp {
             }
         });
         ui.add_space(theme::space::S);
-        // Desktop: two independent abilities. A wall on a single display may
-        // still want a different grid on each page; windows may be enabled
-        // with one grid shared by every page.
-        #[cfg(not(target_os = "android"))]
+        // Two independent abilities. A wall on a single display - including
+        // the phone's one window - may still want a different grid on each
+        // page. That needs no second window, so the switch is shown on every
+        // platform; only the landscape wall reads the grids, the upright one
+        // keeps its single portrait grid. Windows are desktop-only.
         {
             let mut per_page = self.config.per_page_layouts;
             let response = self
@@ -241,7 +242,10 @@ impl XgViewApp {
                         .color(theme::TEXT_DIM),
                 );
             }
+        }
 
+        #[cfg(not(target_os = "android"))]
+        {
             ui.add_space(theme::space::S);
             let mut multi_window = self.config.multi_window;
             let response = self

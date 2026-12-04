@@ -8679,6 +8679,27 @@ mod tests {
     }
 
     #[test]
+    fn a_phone_can_give_each_page_its_own_landscape_grid() {
+        // Per-page grids need pages, not windows, so the phone keeps the
+        // switch and the setting. Only the window checkbox is desktop-only,
+        // and the upright wall keeps reading its one portrait grid.
+        let settings = include_str!("settings.rs");
+        let settings = &settings[..settings.find("#[cfg(test)]").unwrap_or(settings.len())];
+        let per_page = settings.find("let mut per_page = self.config.per_page_layouts").unwrap();
+        let multi = settings.find("let mut multi_window = self.config.multi_window").unwrap();
+        let gate = settings[..multi].rfind("#[cfg(not(target_os = \"android\"))]").unwrap();
+        assert!(per_page < gate, "the per-page switch must be drawn on Android too");
+        let config = include_str!("../../../monitor_core/src/config.rs");
+        let config = &config[..config.rfind("#[cfg(test)]").unwrap_or(config.len())];
+        let at = config.find("pub fn per_page_layouts(&self, portrait: bool)").unwrap();
+        assert!(config[at..(at + 160).min(config.len())].contains("&& !portrait"));
+        let at = config.find("no switch to ask for one, so a").unwrap();
+        let body = &config[at..(at + 700).min(config.len())];
+        assert!(body.contains("self.multi_window = false"));
+        assert!(!body.contains("self.per_page_layouts = false"));
+    }
+
+    #[test]
     fn a_restored_full_screen_window_gives_the_wall_back_its_foreground() {
         let app = include_str!("mod.rs");
         let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
