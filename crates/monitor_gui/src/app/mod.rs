@@ -3391,7 +3391,24 @@ impl XgViewApp {
         live <= FRAME_PACED_TILES
     }
 
+    /// The cursor belongs to the gesture, not to one viewport. egui keeps
+    /// `cursor_icon` in each viewport's `PlatformOutput` across frames, and on
+    /// macOS the system cursor is global: one viewport left holding `Grabbing`
+    /// writes the hand back every time it repaints, long after the swap ended.
+    /// Both the wall's `frame` and every secondary viewport callback therefore
+    /// answer from this one shared state, so whichever viewport paints last -
+    /// and whichever one outlives the drag - restores the arrow.
+    /// Widgets and the hidden-bar path may override it later in the frame.
+    pub(super) fn swap_cursor(&self, ctx: &egui::Context) {
+        ctx.set_cursor_icon(if self.swap_drag.as_ref().is_some_and(|drag| drag.active) {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::Default
+        });
+    }
+
     pub fn frame(&mut self, ctx: &egui::Context) {
+        self.swap_cursor(ctx);
         #[cfg(any(windows, target_os = "macos"))]
         if let Some(session) = self.media_souvlaki.as_mut() {
             let playing = self.playback.is_some();
@@ -8583,6 +8600,54 @@ mod tests {
         assert!(body.contains("if self.wall_draws_tile_bar() {\n            self.place_the_anchored_ring(ctx);"));
         let windows = include_str!("screens.rs");
         assert!(windows.contains("self.place_the_anchored_ring(child);"));
+    }
+
+    #[test]
+    fn every_viewport_restores_the_cursor_after_a_cross_window_swap() {
+        // The system cursor is global, while egui caches `cursor_icon` in each
+        // viewport and egui-winit early-outs when a new value equals the one
+        // it last applied. A window that sat through a swap elsewhere must still
+        // be told "default", or the hand left by the source viewport stays on
+        // the desktop. Both frame entry points have to answer from the shared
+        // drag state, not just the one that started the gesture.
+        let app = include_str!("mod.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
+        let at = app.find("pub(super) fn swap_cursor").unwrap();
+        let body = &app[at..(at + 500).min(app.len())];
+        assert!(body.contains("swap_drag.as_ref().is_some_and(|drag| drag.active)"));
+        assert!(body.contains("CursorIcon::Grabbing") && body.contains("CursorIcon::Default"));
+        assert!(app.contains("    pub fn frame(&mut self, ctx: &egui::Context) {\n        self.swap_cursor(ctx);"));
+        let windows = include_str!("screens.rs");
+        assert!(windows.contains("ctx.show_viewport_immediate(viewport, builder, |child, _class| {"));
+        let at = windows.find("ctx.show_viewport_immediate").unwrap();
+        let body = &windows[at..(at + 700).min(windows.len())];
+        assert!(body.contains("self.swap_cursor(child);"));
+    }
+
+    #[test]
+    fn every_way_out_of_a_swap_restores_the_cursor_and_clears_the_drag() {
+        // Escape, the pointer leaving the desktop, zoom taking over and a
+        // window closing are all ways a swap ends without a release over its
+        // target. They must all go through the same teardown: clearing the
+        // state alone leaves the hand on a viewport that may never repaint,
+        // and leaves a stale drag that blocks the next gesture.
+        let input = include_str!("input.rs");
+        let input = &input[..input.find("#[cfg(test)]").unwrap_or(input.len())];
+        let at = input.find("pub(super) fn cancel_swap_drag").unwrap();
+        let body = &input[at..(at + 400).min(input.len())];
+        assert!(body.contains("swap_drag.take()"));
+        assert!(body.contains("CursorIcon::Default") && body.contains("request_repaint"));
+        // The Escape branch and the two early-outs in the drag tracker call
+        // the shared teardown, not a bare assignment.
+        assert!(input.matches("self.cancel_swap_drag(ctx);").count() >= 3);
+        assert!(!input.contains("            self.swap_drag = None;\n            return;"));
+        // A release ends the gesture on whichever viewport receives it, active
+        // or not; otherwise a press released over another window is stranded.
+        let at = input.find("let take = released").unwrap();
+        let body = &input[at..(at + 120).min(input.len())];
+        assert!(body.contains("released && self.swap_drag.is_some()"));
+        // Only the primary button ends it.
+        assert!(input.contains("input.pointer.button_released(egui::PointerButton::Primary)"));
     }
 
     #[test]

@@ -69,6 +69,7 @@ it in sensitive setups.
   - [The wall at a glance](#the-wall-at-a-glance)
   - [Grid layouts and paging](#grid-layouts-and-paging)
   - [Multiple windows and per-page layouts](#multiple-windows-and-per-page-layouts)
+  - [Swapping cameras by dragging](#swapping-cameras-by-dragging)
   - [Portrait mode](#portrait-mode)
   - [Zooming a camera](#zooming-a-camera)
   - [Watching recordings](#watching-recordings)
@@ -125,6 +126,7 @@ it in sensitive setups.
 | Portrait            | Where the device can stand upright - a phone or a tablet, not a television - the wall turns: four stacked grids, the on-screen display rotated with the video, a picture fit of its own per camera, and the page arrows floated at the screen edges. The settings panel is reached in landscape, and the choice is remembered across restarts - the wall comes up already turned |
 | Pagination          | Channels beyond the grid's capacity are paged; swipe, `PageUp` / `PageDown` or the toolbar slides between pages                                                                                                                                                                                                                                                                  |
 | Additional windows  | On Windows, Linux and macOS, each page can also be shown in its own native window, up to four, for a wall spread over several displays. The toolbar's new-window button opens a page that has no window yet; each window has its own page controls and full screen state. Size, position, display and the page it was left on are remembered per camera group in `xgvconfig.windows.json` beside the configuration, and on native Wayland the compositor decides the placement                                                                                                       |
+| Tile swapping       | On a desktop, press and hold a tile then drag it onto another to exchange the two cameras; the arrangement is saved per group. Windows, macOS and X11 can swap across additional windows, native Wayland within one window. A short swipe still turns pages and Escape cancels                    |
 | Focus navigation    | A 2 px cyan focus ring walks the tiles with the arrow keys or a TV remote's DPAD; the sideways arrows turn the page at the left and right edges, and the vertical ones stop at the top and bottom, where the wall hands the keys to the bars. It is the remote's cursor: a press of the mouse or a finger does not move it, and it is drawn only while that cursor is being handled - a key that walks it, or a click on a tile, brings it back and it goes again eight seconds later, on its own clock rather than the bars'. A page turn is never one of those: the page keys, the toolbar's page arrows and a swipe all move the picture rather than the ring, so all three behave alike - and a page turn, like a layout that moves the cursor under the viewer, takes a ring that is showing down with it. The bars are the other thing it has to do with: it is taken down as they hide and brought back as they appear, and a wall driven in full screen with the bars away keeps its ring |
 | Temporary zoom      | Double click, `DPAD_CENTER`, `Enter` or `Space` magnifies a viewport to 1x1, and a double press or `Esc` / `BACK` puts it back. The magnified picture carries a floating bar of its own along the bottom, laid out on the picture's own frame: the picture fit, the sound switch, the microphone where the camera takes a talk-back, and - held upright - the quarter turn. A quick tap anywhere on the picture brings the bar up and another puts it away; a press that lingers, a drag that does not turn the page and a pinch leave it as it was, and a double press is still the way back to the grid. A call in progress makes the bar modal: a press on the picture leaves it where it is, `Esc` / `BACK` ends the call before it puts the bar away, and a panel opening over the wall leaves the strip on screen. Upright and not turned, the bar is up from the start and stays; turned, or in landscape, it is asked for. The magnified view has a picture fit of its own, set from that bar and remembered per camera; the wall's landscape and portrait fits are untouched. Upright, the picture is drawn as the camera sends it - a landscape stream keeps its letterbox - until the quarter turn fills the screen, and that choice is one for the whole configuration |
 | Audio               | The magnified camera's sound plays through the machine's own output, off until the bar's speaker switch turns it on. Which output that is can be chosen in the settings - a machine with one sound card needs nothing, a kiosk with a USB dongle and a television on HDMI does, because the system's default is not always the one with a speaker behind it - and the microphone is chosen the same way. Where a camera offers a back channel, that bar also carries a microphone: pressing it opens a session of its own - the camera's `sendonly` track set up alone, one G.711 (PCMU / PCMA) packet every 20 ms - and the strip becomes one red handset while the call is up, which ends it, as does `Esc` / `BACK` or leaving the view. The picture's session never asks for a back channel and never holds the camera's speaker open: whether a camera can be talked to is asked once, on a short connection of its own, and the answer is remembered by address. A camera that will not take a call of its own gets the older arrangement instead - the back channel carried by the picture's session. On Android the call is full duplex: the platform's echo canceller is attached to the capture and the camera's sound is played on the voice-communication path through the speaker, which is the reference signal the canceller needs. Elsewhere there is no canceller, and a call is full duplex too unless the Audio tab's switch makes it half duplex - the camera's sound muted while the microphone is open - which is what a machine with the microphone beside its speaker wants, because a speaker playing into its own microphone howls. Hang up to listen again |
@@ -439,6 +441,28 @@ and restores the pages they were left on in that group. `--workspace-doctor`
 prints the displays, the window memory and where each saved window would go,
 which is useful when checking a deployment whose monitors were moved or
 switched off.
+
+### Swapping cameras by dragging
+
+Press and hold a tile for about half a second without moving, then drag it onto
+another tile and release: the two cameras change places. A small picture of the
+held camera follows the pointer, the tile under it is outlined, and a line in
+the status bar explains the gesture. The arrangement is saved with the group,
+so it survives a restart; switching groups restores each group's own order.
+Adding or removing a camera keeps the order of the ones that remain.
+
+A short horizontal swipe still turns pages, and an ordinary tap still selects
+or magnifies - the long press wins only when neither threshold is reached
+first. Press **Escape** at any point to cancel a swap without changing
+anything. A swap is a desktop feature: it is not offered while a camera is
+magnified, on the recording strip, or on Android.
+
+With additional windows open, a tile can be dragged from one window to another
+and dropped there. Windows on Windows, macOS and X11 can be dragged between,
+including across displays; hover over a window that lies behind another one
+and it comes to the front so the drop is visible. On native Wayland the
+compositor does not let the application read the pointer outside its own
+windows, so swapping works **within one window** there but not across them.
 
 ### Portrait mode
 

@@ -49,7 +49,19 @@ impl Pointer {
 }
 
 /// Where the pointer is on the whole desktop, if the platform can say.
+///
+/// This exists only to find a cell in *another* viewport, so it is worth
+/// nothing on a session that cannot drag across windows. Asking for it there
+/// is worse than useless: under Wayland the only X server to connect to is
+/// Xwayland, whose root-window `query_pointer` does not carry the compositor's
+/// button state. A release the compositor never delivered still reads as
+/// "button up", which ends a long press the instant it becomes active - the
+/// swap flashes and dies. Gate on the capability so such a session falls back
+/// to egui's own pointer and release events, which it does receive.
 pub fn pointer() -> Option<Pointer> {
+    if !monitor_core::workspace::caps().can_drag_across_windows {
+        return None;
+    }
     #[cfg(windows)]
     {
         windows::pointer()

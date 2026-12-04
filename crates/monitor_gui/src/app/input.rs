@@ -221,6 +221,20 @@ pub(super) struct SwapDrag {
 }
 
 impl XgViewApp {
+    /// Ends a swap that did not complete: Escape, the pointer leaving the
+    /// desktop, a window closing, a group losing the page, zoom taking over.
+    /// Every one of these must do what a normal release does for the cursor:
+    /// the frame began by asking for `Grabbing`, so leaving any of them to the
+    /// next repaint can strand the hand on a viewport that stops painting -
+    /// and on macOS that is the global cursor. Also wake the frame so the
+    /// state-bar hint goes away even on an otherwise idle viewer.
+    pub(super) fn cancel_swap_drag(&mut self, ctx: &egui::Context) {
+        if self.swap_drag.take().is_some() {
+            ctx.set_cursor_icon(egui::CursorIcon::Default);
+            ctx.request_repaint();
+        }
+    }
+
     /// Reads the pointer during a press and decides whether it is a page slide
     /// or a long-press swap. The two are mutually exclusive: whichever
     /// threshold arrives first owns the rest of the gesture.
@@ -235,42 +249,47 @@ impl XgViewApp {
         view: &PageView,
         actions: &mut crate::grid::TileActions,
     ) {
+        let ctx = surface.ctx;
         if cfg!(target_os = "android") || self.any_zoomed() {
-            self.swap_drag = None;
+            self.cancel_swap_drag(ctx);
             return;
         }
-        let ctx = surface.ctx;
         let (pressed, released, pos, gone) = ctx.input(|input| {
             (
                 input.pointer.button_pressed(egui::PointerButton::Primary),
-                input.pointer.any_released(),
+                // Only the primary button ends a swap. A right-click on the
+                // timeline while holding a tile must not silently finish it.
+                input.pointer.button_released(egui::PointerButton::Primary),
                 input.pointer.interact_pos(),
                 input.events.iter().any(|event| matches!(event, egui::Event::PointerGone)),
             )
         });
         let native = self.swap_pointer;
         if gone && native.is_none() {
-            self.swap_drag = None;
+            self.cancel_swap_drag(ctx);
             return;
         }
         let released = released
             || native.is_some_and(|pointer| {
-                !pointer.primary_down && self.swap_drag.as_ref().is_some_and(|drag| drag.active)
+                !pointer.primary_down && self.swap_drag.is_some()
             });
 
-        let take = if self
-            .swap_drag
-            .as_ref()
-            .is_some_and(|drag| drag.surface == surface.kind)
-        {
-            released
-        } else {
-            false
-        };
+        // Any viewport may end the gesture. An active drag drops onto the
+        // window under the pointer, which is often not the one it started in;
+        // a press that never became active can just as well be released over
+        // another window, and leaving it behind would freeze this app's input
+        // until Escape. Requiring only that *some* drag exists lets both end,
+        // while `finished.active` below keeps the non-swap case a clean no-op.
+        let take = released && self.swap_drag.is_some();
         let finished = if take { self.swap_drag.take() } else { None };
 
         if let Some(drag) = finished {
             if drag.active {
+                // Restore the arrow in the frame the gesture ends. The state
+                // at the top of `frame` still said active, so it asked for
+                // `Grabbing`, and a viewport that stops painting right after
+                // the drop would keep that as its last output forever.
+                ctx.set_cursor_icon(egui::CursorIcon::Default);
                 // A swap owns the click as well: the release must not also set
                 // focus, magnify a tile or put the bar up.
                 self.tap_press = None;
@@ -503,33 +522,41 @@ impl XgViewApp {
         let here_rect = surface.ctx.input(|input| input.viewport().inner_rect);
         let here_ppp = surface.ctx.pixels_per_point();
         let pointer = self.swap_pointer;
-        let global_target = pointer
-            .filter(|_| monitor_core::workspace::caps().can_drag_across_windows)
-            .and_then(|pointer| {
-                self.swap_target_global(
-                    pointer,
-                    drag.source,
-                    surface.kind,
-                    here_rect,
-                    here_ppp,
-                    drag.front,
-                )
-            });
-        let (target, target_surface) = match global_target {
-            Some((kind, cell, channel)) => (Some((cell, channel)), Some(kind)),
-            None => {
-                let local = crate::grid::cell_at(area, view.layout, pos, crate::grid::LINE).and_then(
-                    |cell| {
-                        view.cells
-                            .get(cell)
-                            .copied()
-                            .flatten()
-                            .filter(|channel| *channel != drag.source)
-                            .map(|channel| (cell, channel))
-                    },
-                );
-                (local, local.map(|_| surface.kind))
+        let sampling = pointer.filter(|_| monitor_core::workspace::caps().can_drag_across_windows);
+        let global_target = sampling.and_then(|pointer| {
+            self.swap_target_global(
+                pointer,
+                drag.source,
+                surface.kind,
+                here_rect,
+                here_ppp,
+                drag.front,
+            )
+        });
+        let (target, target_surface) = if sampling.is_some() {
+            // Where the desktop pointer is, is the truth. If it is over a gap,
+            // an empty cell, or no viewport at all, there is no target: falling
+            // back to the local point would use the position frozen at the
+            // viewport edge before the drag crossed over, swapping a tile the
+            // viewer is no longer pointing at.
+            match global_target {
+                Some((kind, cell, channel)) => (Some((cell, channel)), Some(kind)),
+                None => (None, None),
             }
+        } else {
+            // No desktop sampling (Wayland, touch): egui's own pointer is all
+            // there is, and it follows the drag inside this viewport.
+            let local = crate::grid::cell_at(area, view.layout, pos, crate::grid::LINE).and_then(
+                |cell| {
+                    view.cells
+                        .get(cell)
+                        .copied()
+                        .flatten()
+                        .filter(|channel| *channel != drag.source)
+                        .map(|channel| (cell, channel))
+                },
+            );
+            (local, local.map(|_| surface.kind))
         };
         drag.target = target;
         drag.target_surface = target_surface;
@@ -2484,7 +2511,7 @@ impl XgViewApp {
         if self.swap_drag.is_some()
             && ctx.input(|input| input.key_pressed(Key::Escape))
         {
-            self.swap_drag = None;
+            self.cancel_swap_drag(ctx);
             ctx.input_mut(|input| input.consume_key(egui::Modifiers::NONE, Key::Escape));
             return;
         }

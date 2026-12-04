@@ -744,6 +744,10 @@ impl XgViewApp {
         }
         let gone = self.windows.iter().map(|window| window.id).collect::<Vec<_>>();
         self.windows.clear();
+        // A drag may have started in a window that no longer exists. Dropping
+        // it here stops a later release from completing a swap against a cell
+        // that belonged to a page now gone.
+        self.swap_drag = None;
         for id in gone {
             self.relinquish_window_zoom(id);
             let kind = SurfaceKind::Window(id);
@@ -1136,6 +1140,11 @@ impl XgViewApp {
             let builder = self.window_builder(&window, index);
             let mut closed = false;
             ctx.show_viewport_immediate(viewport, builder, |child, _class| {
+                // The system cursor is global, but each viewport holds its own
+                // `cursor_icon` across frames. Without this, a window that
+                // painted during a swap keeps re-applying the hand on every
+                // later repaint, including after the drop landed elsewhere.
+                self.swap_cursor(child);
                 if child.input(|input| input.viewport().close_requested()) {
                     closed = true;
                     return;
@@ -1495,6 +1504,10 @@ impl XgViewApp {
             });
             if closed {
                 self.relinquish_window_zoom(window.id);
+                // The surface a drag started or targeted may be this window.
+                // Letting it survive means the next release swaps against a
+                // cell that no longer has a viewport.
+                self.swap_drag = None;
                 if self.active_view == Some(window.id) {
                     self.active_view = None;
                 }
