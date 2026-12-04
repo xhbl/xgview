@@ -65,8 +65,10 @@ impl XgViewApp {
     /// configuration is where a group's layout, paging and focus wait while it
     /// is not on the wall.
     pub(super) fn park_group_view(&mut self) {
+        // Park the group's own grid - the first page's - not the grid of
+        // whichever page is on screen, which may be an override.
         let (layout, page, focus) =
-            (self.scheduler.layout(), self.scheduler.page(), self.scheduler.focus());
+            (self.scheduler.base_layout(), self.scheduler.page(), self.scheduler.focus());
         let portrait = self.orientation.is_portrait();
         // The per-page grids are part of the view being parked, but they only
         // exist on the landscape side; upright keeps the single grid the view

@@ -80,7 +80,10 @@ impl XgViewApp {
             self.textures.remove(&index);
         }
 
-        let layout = self.scheduler.layout();
+        // The group's own grid is the first page's, not whichever page happens
+        // to be on screen: parking while standing on a page with its own grid
+        // must not rewrite the first page underneath the viewer.
+        let layout = self.scheduler.base_layout();
         let page = self.scheduler.page();
         let focus = self.scheduler.focus();
         // The grid, the page and the cursor all belong to the orientation

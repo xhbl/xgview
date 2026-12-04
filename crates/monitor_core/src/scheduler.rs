@@ -320,14 +320,21 @@ impl Scheduler {
         self.layout_at(self.page)
     }
 
+    /// The group's own grid: the first page's grid, and the one every page
+    /// follows while per-page layouts are off.
+    pub fn base_layout(&self) -> GridLayout {
+        self.layout
+    }
+
     /// The grid page `page` is drawn in.
     ///
-    /// While the per-page grids are off this is the group's own grid, whatever
-    /// the list beside it happens to hold - a configuration that once turned
-    /// the mode on and later off must not draw the grids it kept. While they are
-    /// on, a page without one falls back to the group's grid as well.
+    /// The first page is the group's own grid and never an override; the list
+    /// holds pages after it. While the per-page grids are off this is the
+    /// group's grid whatever the list happens to hold - a configuration that
+    /// once turned the mode on and later off must not draw the grids it kept.
+    /// While they are on, a page without one falls back to the group's grid.
     pub fn layout_at(&self, page: usize) -> GridLayout {
-        if !self.page_layouts_enabled {
+        if page == 0 || !self.page_layouts_enabled {
             return self.layout;
         }
         self.page_layouts
@@ -360,7 +367,16 @@ impl Scheduler {
     }
 
     /// Puts the grids a configuration kept back, as they were stored.
-    pub fn restore_layouts(&mut self, layouts: Vec<Option<GridLayout>>) {
+    pub fn restore_layouts(&mut self, mut layouts: Vec<Option<GridLayout>>) {
+        // A list written before the first page was defined as the base may
+        // still hold an entry for it. It is never read, and keeping it would
+        // write it back on the next sync.
+        if !layouts.is_empty() {
+            layouts[0] = None;
+            while matches!(layouts.last(), Some(None)) {
+                layouts.pop();
+            }
+        }
         self.page_layouts = layouts;
         self.normalize();
     }
@@ -501,8 +517,16 @@ impl Scheduler {
             // was given a new grid - the viewer asking for one page and getting
             // several. The scope switch is how every page is asked for at once.
             self.pin_layouts();
-            self.set_page_layout(self.page, layout);
-            self.layout = layout;
+            if self.page == 0 {
+                // The first page is the group's grid; pressing a grid while
+                // standing there sets the grid the other pages fall back to.
+                self.layout = layout;
+            } else {
+                // A press on another page belongs to that page alone. Writing
+                // the base here would move the first page, and every page
+                // without an override, underneath the viewer.
+                self.set_page_layout(self.page, layout);
+            }
         }
         self.normalize();
     }
@@ -518,7 +542,8 @@ impl Scheduler {
         if self.page_layouts.len() < pages {
             self.page_layouts.resize(pages, None);
         }
-        for page in 0..pages {
+        // The first page is the base grid itself, so it needs no entry.
+        for page in 1..pages {
             if self.page_layouts[page].is_none() {
                 self.page_layouts[page] = Some(self.layout);
             }
@@ -543,6 +568,11 @@ impl Scheduler {
     /// [`Self::set_layout`], which pins the other pages first, so that the grid
     /// it moves cannot reach them.
     pub fn set_page_layout(&mut self, page: usize, layout: GridLayout) {
+        if page == 0 {
+            // The first page is the group's own grid, not an override. Use
+            // set_base_layout to change it.
+            return;
+        }
         if self.page_layouts.len() <= page {
             self.page_layouts.resize(page + 1, None);
         }
@@ -1309,19 +1339,24 @@ mod tests {
     fn per_page_grids_are_ignored_while_the_mode_is_off() {
         let mut scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), 10);
         assert!(!scheduler.page_layouts_enabled());
-        scheduler.restore_layouts(vec![Some(GridLayout::G3x3)]);
+        // The first page is the base; an override on page two is ignored while
+        // the mode is off and a stray index zero is dropped on the way in.
+        scheduler.restore_layouts(vec![Some(GridLayout::G1x1), Some(GridLayout::G3x3)]);
         assert_eq!(scheduler.layout_at(0), GridLayout::G2x2);
         assert_eq!(scheduler.layout(), GridLayout::G2x2);
+        assert_eq!(scheduler.layout_at(1), GridLayout::G2x2);
 
         scheduler.set_page_layouts_enabled(true);
-        assert_eq!(scheduler.layout_at(0), GridLayout::G3x3);
+        assert_eq!(scheduler.layout_at(0), GridLayout::G2x2, "the first page is the base");
+        assert_eq!(scheduler.layout_at(1), GridLayout::G3x3);
         // A page nobody set apart follows the group.
-        assert_eq!(scheduler.layout_at(1), GridLayout::G2x2);
+        assert_eq!(scheduler.layout_at(2), GridLayout::G2x2);
 
         scheduler.set_page_layouts_enabled(false);
         assert_eq!(scheduler.layout_at(0), GridLayout::G2x2);
+        assert_eq!(scheduler.layout_at(1), GridLayout::G2x2);
         // Off does not forget: the grid is still there for the day it goes back on.
-        assert_eq!(scheduler.layouts(), &[Some(GridLayout::G3x3)]);
+        assert_eq!(scheduler.layouts(), &[None, Some(GridLayout::G3x3)]);
     }
 
     /// With no page given its own grid, every page lookup must be exactly the
@@ -1367,23 +1402,27 @@ mod tests {
 
         let mut scheduler = Scheduler::new(GridLayout::G2x2, 0, Some(0), 10);
         scheduler.set_page_layouts_enabled(true);
-        // Every page keeps the grid it was drawn in; the press lands on one.
-        scheduler.set_page_layout(0, GridLayout::G2x2);
+        // The first page is the base and cannot be given an override.
+        scheduler.set_page_layout(0, GridLayout::G3x3);
+        assert_eq!(scheduler.layout_at(0), GridLayout::G2x2, "index zero is not an override");
         scheduler.set_page(1);
         scheduler.set_layout(GridLayout::G4x4, LayoutScope::ThisPage);
-        assert_eq!(scheduler.layout_at(0), GridLayout::G2x2, "the other page is untouched");
+        assert_eq!(scheduler.layout_at(0), GridLayout::G2x2, "the first page is untouched");
+        assert_eq!(scheduler.base_layout(), GridLayout::G2x2, "and so is the base");
         assert_eq!(scheduler.layout_at(1), GridLayout::G4x4);
         assert_eq!(scheduler.layout_at(2), GridLayout::G2x2, "so is the one after it");
 
         scheduler.set_layout(GridLayout::G1x1, LayoutScope::AllPages);
         assert_eq!(scheduler.layout_at(0), GridLayout::G1x1);
         assert_eq!(scheduler.layout_at(1), GridLayout::G1x1);
-        assert_eq!(scheduler.layouts()[0], Some(GridLayout::G2x2), "the saved grids stay");
+        // Page two keeps the grid it was pinned to before the press; index
+        // zero stays empty because the first page is the base.
+        assert_eq!(scheduler.layouts(), &[None, Some(GridLayout::G4x4), Some(GridLayout::G2x2)]);
 
         scheduler.set_page_layouts_enabled(false);
         assert_eq!(scheduler.layout_at(0), GridLayout::G1x1, "still unified");
         scheduler.set_page_layouts_enabled(true);
-        assert_eq!(scheduler.layout_at(0), GridLayout::G2x2, "the old grid came back");
+        assert_eq!(scheduler.layout_at(1), GridLayout::G4x4, "the old grid came back");
     }
 
     /// A grid pressed on one page is that page's business alone: every page
@@ -1415,10 +1454,10 @@ mod tests {
                 );
             }
         }
-        // The group's own grid still follows the press: it is where a page that
-        // appears later - one more camera, one grid finer than any here - starts
-        // from.
-        assert_eq!(scheduler.layout_at(200), GridLayout::G4x4);
+        // The group's own grid is the first page's and a press on another page
+        // does not move it; a page that appears later starts from it.
+        assert_eq!(scheduler.base_layout(), GridLayout::G3x3);
+        assert_eq!(scheduler.layout_at(200), GridLayout::G3x3);
     }
 
     /// Stepping a grid starts from the one on screen, even when the group's
