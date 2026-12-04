@@ -986,9 +986,34 @@ impl XgViewApp {
                     // click outside the old popup and applies CloseOnClickOutside
                     // after the new position has been opened. Ignore that one
                     // close so the menu simply moves to the new pointer.
+                    // A touch long press is egui's `secondary_clicked` too
+                    // (it folds in `long_touched`), which opened this menu
+                    // under every swap. On the wall a hold belongs to the swap,
+                    // so only a real secondary button opens it there. Magnified
+                    // there is no swap to take over, and this menu is the only
+                    // way to reach Picture fit - so a hold still opens it.
+                    //
+                    // `Popup::context_menu` installs this same command but
+                    // keys it off `secondary_clicked`. Rebuild it with our own
+                    // decision instead of calling `.open()`: the `Memory`
+                    // branch is what records the pointer anchor and persists
+                    // the open state, and `.open()` would replace that branch
+                    // with a one-frame force that never anchors the menu.
+                    let right_click = response.clicked_by(egui::PointerButton::Secondary);
+                    let long_touch_may_open = zoomed && response.long_touched();
                     let moved_same_menu =
-                        response.secondary_clicked() && response.context_menu_opened();
+                        right_click && response.context_menu_opened();
+                    let open = right_click || long_touch_may_open;
+                    let close = response.clicked() && !long_touch_may_open;
+                    let command = if open {
+                        Some(true.into())
+                    } else if close {
+                        Some(false.into())
+                    } else {
+                        None
+                    };
                     let menu = egui::Popup::context_menu(&response)
+                        .open_memory(command)
                         // `Popup::menu` uses top_down_justified, whose
                         // cross_justify stretches every item to the area's
                         // full width. After the first sizing pass the area
@@ -2838,6 +2863,26 @@ mod tests {
         assert!(
             source.contains("PopupCloseBehavior::IgnoreClicks"),
             "that frame must not close the menu it just moved"
+        );
+        // egui folds a touch long press into `secondary_clicked`, which would
+        // open this menu under every swap. Only a real secondary button may on
+        // the wall; magnified there is no swap, and the hold is the only route
+        // to Picture fit, so it must still open there.
+        assert!(
+            source.contains("response.clicked_by(egui::PointerButton::Secondary)"),
+            "the menu must ask for a real right click"
+        );
+        assert!(
+            source.contains("let long_touch_may_open = zoomed && response.long_touched();"),
+            "a magnified hold must still reach the menu"
+        );
+        assert!(
+            source.contains("egui::Popup::context_menu(&response)\n                        .open_memory(command)"),
+            "the menu must keep the Memory branch so it anchors and stays open"
+        );
+        assert!(
+            !source.contains("egui::Popup::context_menu(&response)\n                        .open("),
+            "a forced open would drop the pointer anchor and the open state"
         );
     }
 

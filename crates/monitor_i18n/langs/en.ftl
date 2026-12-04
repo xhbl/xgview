@@ -385,6 +385,7 @@ wall-empty-hint-portrait = Switch to landscape to add a camera
 wall-empty-page-title = No cameras on this page
 wall-empty-page-hint = { $count } cameras in total · press ← / → to change page
 swap-drag-hint = Release to swap  ·  Esc to cancel
+swap-drag-hint-touch = Release to swap
 exit-hint = Press BACK again to quit
 
 ## Toasts

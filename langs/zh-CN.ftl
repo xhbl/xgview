@@ -379,6 +379,7 @@ wall-empty-hint-portrait = 请切换到横屏模式添加摄像头
 wall-empty-page-title = 本页没有摄像头
 wall-empty-page-hint = 共 { $count } 台摄像头，按 ← / → 切换到有画面的页
 swap-drag-hint = 松开完成换位  ·  Esc 取消
+swap-drag-hint-touch = 松开完成换位
 exit-hint = 再按一次返回退出
 
 ## 提示

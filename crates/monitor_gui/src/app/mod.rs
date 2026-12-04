@@ -8648,6 +8648,34 @@ mod tests {
         assert!(body.contains("released && self.swap_drag.is_some()"));
         // Only the primary button ends it.
         assert!(input.contains("input.pointer.button_released(egui::PointerButton::Primary)"));
+        // Touch lift emits Released and PointerGone in one frame. The vanishing
+        // check has to come after the take, or a touch swap is cancelled before
+        // it can land; a pinch or a system-cancelled touch must bail out first.
+        let take = input.find("let take = released").unwrap();
+        let gone = input.find("if gone && native.is_none()").unwrap();
+        assert!(gone > take, "PointerGone must be read after the release takes the drag");
+        let multi = input.find("if (multi || cancelled)").unwrap();
+        assert!(multi < take, "a pinch must be discarded before a release lands");
+        // No desktop-only gate on the gesture itself; Android swaps inside one
+        // window through the same local hit path as a Wayland mouse.
+        let tracker = input.find("pub(super) fn track_swap_drag").unwrap();
+        let tracker_end = input.find("/// Which viewport a desktop point").unwrap();
+        assert!(
+            !input[tracker..tracker_end].contains("cfg!(target_os = \"android\")"),
+            "the gesture entry must not be gated off on a phone"
+        );
+        // Only the stillness tolerance is platform-specific, and it lives in
+        // the activation gate - not in the entry that takes the press.
+        let settle = input.find("pub(super) fn settle_swap_drag").unwrap();
+        assert!(
+            input[settle..].contains("const STILL_POINTS: f32 = 16.0"),
+            "a finger's contact drift needs a wider tolerance than a mouse"
+        );
+        // Both status bars paint the hint: the portrait one is a separate row
+        // and used to leave a phone swap with no on-screen feedback at all.
+        let bars = include_str!("bars.rs");
+        let bars = &bars[..bars.find("#[cfg(test)]").unwrap_or(bars.len())];
+        assert!(bars.matches("self.paint_swap_hint(ui);").count() >= 2);
     }
 
     #[test]

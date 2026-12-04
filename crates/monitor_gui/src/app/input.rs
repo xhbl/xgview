@@ -250,11 +250,11 @@ impl XgViewApp {
         actions: &mut crate::grid::TileActions,
     ) {
         let ctx = surface.ctx;
-        if cfg!(target_os = "android") || self.any_zoomed() {
+        if self.any_zoomed() {
             self.cancel_swap_drag(ctx);
             return;
         }
-        let (pressed, released, pos, gone) = ctx.input(|input| {
+        let (pressed, released, pos, gone, multi, cancelled) = ctx.input(|input| {
             (
                 input.pointer.button_pressed(egui::PointerButton::Primary),
                 // Only the primary button ends a swap. A right-click on the
@@ -262,10 +262,20 @@ impl XgViewApp {
                 input.pointer.button_released(egui::PointerButton::Primary),
                 input.pointer.interact_pos(),
                 input.events.iter().any(|event| matches!(event, egui::Event::PointerGone)),
+                input.multi_touch().is_some(),
+                input.events.iter().any(|event| matches!(
+                    event,
+                    egui::Event::Touch { phase: egui::TouchPhase::Cancel, .. }
+                )),
             )
         });
         let native = self.swap_pointer;
-        if gone && native.is_none() {
+        // A second finger is a pinch, and a touch the system took away is an
+        // interruption, not a drop. Both carry a synthetic primary release on
+        // touch (see push_touch), so they must be caught before the release
+        // below can complete a swap at whatever cell was under the finger when
+        // the gesture was broken.
+        if (multi || cancelled) && self.swap_drag.is_some() {
             self.cancel_swap_drag(ctx);
             return;
         }
@@ -282,6 +292,16 @@ impl XgViewApp {
         // while `finished.active` below keeps the non-swap case a clean no-op.
         let take = released && self.swap_drag.is_some();
         let finished = if take { self.swap_drag.take() } else { None };
+
+        // A touch lift arrives as a release and a PointerGone in the same
+        // frame. The release above has already taken the drag by now, so this
+        // only fires for a pointer that vanished without a drop - a mouse
+        // leaving the window on a backend with no desktop sampling. Checking
+        // after the take is what lets the touch drop complete at all.
+        if gone && native.is_none() && self.swap_drag.is_some() {
+            self.cancel_swap_drag(ctx);
+            return;
+        }
 
         if let Some(drag) = finished {
             if drag.active {
@@ -495,7 +515,15 @@ impl XgViewApp {
                 return;
             }
             let time = surface.ctx.input(|input| input.time);
-            if time - drag.started >= 0.4 && (pos - drag.origin).length() <= 6.0 {
+            // A finger resting on glass wanders far more than a mouse at rest:
+            // six points would lose the long press to ordinary contact drift.
+            // The sideways threshold above still decides a real swipe; this
+            // only widens how far the finger may stray while it waits.
+            #[cfg(target_os = "android")]
+            const STILL_POINTS: f32 = 16.0;
+            #[cfg(not(target_os = "android"))]
+            const STILL_POINTS: f32 = 6.0;
+            if time - drag.started >= 0.4 && (pos - drag.origin).length() <= STILL_POINTS {
                 drag.active = true;
                 // The picture is grabbed once, when the gesture becomes a
                 // swap: the drag is short and the tile must not be re-read
