@@ -973,7 +973,7 @@ impl XgViewApp {
         // again as soon as it changes.
         self.windows_persisted = None;
         self.windows_dirty_at = None;
-        self.flash(monitor_i18n::tr("settings-workspace-forgotten"), ToastKind::Info);
+        self.flash(monitor_i18n::tr("settings-clear-window-positions-forgotten"), ToastKind::Info);
     }
 
     /// What the wall would write right now.

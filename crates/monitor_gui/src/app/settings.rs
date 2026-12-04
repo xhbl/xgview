@@ -203,74 +203,95 @@ impl XgViewApp {
             }
         });
         ui.add_space(theme::space::S);
-        // Desktop: the advanced layout mode - a grid per page, and later a wall
-        // split across several windows. One switch for both, because a second
-        // window shows a page together with its own grid. Off is what almost
-        // everyone has, and off leaves the toolbar, the interaction and the
-        // configuration file as they were.
+        // Desktop: two independent abilities with one dependency. A wall on a
+        // single display may still want a different grid on each page; a wall
+        // split into windows must have per-page grids, since a second window
+        // shows a page together with its own grid.
         #[cfg(not(target_os = "android"))]
         {
+            let mut per_page = self.config.per_page_layouts;
+            // A wall in windows cannot give up per-page grids: one window's
+            // layout press would move another window's page. Keep the box on
+            // and visible, but not changeable while windows are enabled.
+            let forced = self.config.multi_window;
+            if forced {
+                per_page = true;
+            }
+            let response = ui.add_enabled(
+                !forced,
+                egui::Checkbox::new(&mut per_page, monitor_i18n::tr("settings-per-page-layouts")),
+            );
+            self.nav.item(&response);
+            if response.changed() {
+                self.config.per_page_layouts = per_page;
+                let portrait = self.is_portrait();
+                self.scheduler
+                    .set_page_layouts_enabled(self.config.per_page_layouts(portrait));
+                self.needs_sync = true;
+                dirty = true;
+            }
+            ui.label(
+                RichText::new(monitor_i18n::tr("settings-per-page-layouts-hint"))
+                    .small()
+                    .color(theme::TEXT_DIM),
+            );
+            ui.add_space(theme::space::XS);
+            let clear = ui.button(monitor_i18n::tr("settings-clear-page-layouts"));
+            if self.nav.tracked(clear).clicked() {
+                self.scheduler.clear_page_layouts();
+                self.needs_sync = true;
+                self.mark_dirty();
+                dirty = true;
+                self.flash(monitor_i18n::tr("settings-clear-page-layouts-cleared"), ToastKind::Info);
+            }
+            ui.label(
+                RichText::new(monitor_i18n::tr("settings-clear-page-layouts-hint"))
+                    .small()
+                    .color(theme::TEXT_DIM),
+            );
+
+            ui.add_space(theme::space::S);
             let mut multi_window = self.config.multi_window;
             let response = self
                 .nav
-                .tracked(ui.checkbox(&mut multi_window, monitor_i18n::tr("settings-workspace")));
+                .tracked(ui.checkbox(&mut multi_window, monitor_i18n::tr("settings-multi-window")));
             if response.changed() {
-                // Where the windows stood is worth keeping even as the mode
+                // Where the windows stood is worth keeping even as the switch
                 // goes off: turning it back on finds the screens as they were.
                 if !multi_window {
                     self.flush_windows();
                     self.close_all_windows();
                 }
                 self.config.multi_window = multi_window;
-                // Until the two switches are drawn separately, this one keeps
-                // the old meaning: a wall in windows also has per-page grids.
-                self.config.per_page_layouts = multi_window;
-                // Per-page grids belong to the landscape side, and to the
-                // checkbox below: a phone standing upright keeps the single
-                // grid it has, and an unchecked box reads none either.
-                let portrait = self.is_portrait();
-                self.scheduler
-                    .set_page_layouts_enabled(self.config.per_page_layouts(portrait));
+                // Windows imply per-page grids. Turning windows off leaves the
+                // grid switch as the viewer had it.
+                if multi_window {
+                    self.config.per_page_layouts = true;
+                    let portrait = self.is_portrait();
+                    self.scheduler
+                        .set_page_layouts_enabled(self.config.per_page_layouts(portrait));
+                }
                 self.needs_sync = true;
-                // Switched back on: the screens the last run left behind come
-                // back, rather than the viewer having to open each one again.
                 if multi_window {
                     self.restore_windows();
                 }
                 dirty = true;
             }
             ui.label(
-                RichText::new(monitor_i18n::tr("settings-workspace-hint"))
+                RichText::new(monitor_i18n::tr("settings-multi-window-hint"))
                     .small()
                     .color(theme::TEXT_DIM),
             );
-            if self.config.multi_window {
-                let mut per_page = self.config.per_page_layouts;
-                let response = self
-                    .nav
-                    .tracked(ui.checkbox(&mut per_page, monitor_i18n::tr("settings-workspace-per-page")));
-                if response.changed() {
-                    self.config.per_page_layouts = per_page;
-                    // The saved grids are left exactly where they are. What
-                    // changes is whether they are read: unchecked, every page
-                    // follows the wall's grid; checked again, each page takes
-                    // back the grid it had. The windows are redrawn and their
-                    // channels rescheduled on this same frame.
-                    let portrait = self.is_portrait();
-                    self.scheduler
-                        .set_page_layouts_enabled(self.config.per_page_layouts(portrait));
-                    self.needs_sync = true;
-                    dirty = true;
-                }
-                ui.add_space(theme::space::XS);
-                // The one thing the viewer can do about a wall that opens its
-                // windows in the wrong places. It clears the memory, not the
-                // windows: they stay where they are until the next start.
-                let clear = ui.button(monitor_i18n::tr("settings-workspace-forget"));
-                if self.nav.tracked(clear).clicked() {
-                    self.clear_window_memory();
-                }
+            ui.add_space(theme::space::XS);
+            let clear = ui.button(monitor_i18n::tr("settings-clear-window-positions"));
+            if self.nav.tracked(clear).clicked() {
+                self.clear_window_memory();
             }
+            ui.label(
+                RichText::new(monitor_i18n::tr("settings-clear-window-positions-hint"))
+                    .small()
+                    .color(theme::TEXT_DIM),
+            );
         }
         ui.add_space(theme::space::S);
         ui.label(RichText::new(monitor_i18n::tr("settings-osd")).strong());

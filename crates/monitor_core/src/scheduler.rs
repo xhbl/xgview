@@ -559,6 +559,14 @@ impl Scheduler {
         self.normalize();
     }
 
+    /// Forgets every per-page grid, leaving the base - the first page's grid -
+    /// exactly as it was. The pages fall back to the base; the page the viewer
+    /// stands on is clamped again because the count may shrink.
+    pub fn clear_page_layouts(&mut self) {
+        self.page_layouts.clear();
+        self.normalize();
+    }
+
     /// Gives one page its own grid, leaving the others as they are.
     ///
     /// Gaps up to `page` are filled with `None`, not with the grid that happened
