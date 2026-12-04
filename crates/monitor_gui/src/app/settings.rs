@@ -203,25 +203,15 @@ impl XgViewApp {
             }
         });
         ui.add_space(theme::space::S);
-        // Desktop: two independent abilities with one dependency. A wall on a
-        // single display may still want a different grid on each page; a wall
-        // split into windows must have per-page grids, since a second window
-        // shows a page together with its own grid.
+        // Desktop: two independent abilities. A wall on a single display may
+        // still want a different grid on each page; windows may be enabled
+        // with one grid shared by every page.
         #[cfg(not(target_os = "android"))]
         {
             let mut per_page = self.config.per_page_layouts;
-            // A wall in windows cannot give up per-page grids: one window's
-            // layout press would move another window's page. Keep the box on
-            // and visible, but not changeable while windows are enabled.
-            let forced = self.config.multi_window;
-            if forced {
-                per_page = true;
-            }
-            let response = ui.add_enabled(
-                !forced,
-                egui::Checkbox::new(&mut per_page, monitor_i18n::tr("settings-per-page-layouts")),
-            );
-            self.nav.item(&response);
+            let response = self
+                .nav
+                .tracked(ui.checkbox(&mut per_page, monitor_i18n::tr("settings-per-page-layouts")));
             if response.changed() {
                 self.config.per_page_layouts = per_page;
                 let portrait = self.is_portrait();
@@ -235,20 +225,22 @@ impl XgViewApp {
                     .small()
                     .color(theme::TEXT_DIM),
             );
-            ui.add_space(theme::space::XS);
-            let clear = ui.button(monitor_i18n::tr("settings-clear-page-layouts"));
-            if self.nav.tracked(clear).clicked() {
-                self.scheduler.clear_page_layouts();
-                self.needs_sync = true;
-                self.mark_dirty();
-                dirty = true;
-                self.flash(monitor_i18n::tr("settings-clear-page-layouts-cleared"), ToastKind::Info);
+            if self.config.per_page_layouts {
+                ui.add_space(theme::space::XS);
+                let clear = ui.button(monitor_i18n::tr("settings-clear-page-layouts"));
+                if self.nav.tracked(clear).clicked() {
+                    self.scheduler.clear_page_layouts();
+                    self.needs_sync = true;
+                    self.mark_dirty();
+                    dirty = true;
+                    self.flash(monitor_i18n::tr("settings-clear-page-layouts-cleared"), ToastKind::Info);
+                }
+                ui.label(
+                    RichText::new(monitor_i18n::tr("settings-clear-page-layouts-hint"))
+                        .small()
+                        .color(theme::TEXT_DIM),
+                );
             }
-            ui.label(
-                RichText::new(monitor_i18n::tr("settings-clear-page-layouts-hint"))
-                    .small()
-                    .color(theme::TEXT_DIM),
-            );
 
             ui.add_space(theme::space::S);
             let mut multi_window = self.config.multi_window;
@@ -263,14 +255,6 @@ impl XgViewApp {
                     self.close_all_windows();
                 }
                 self.config.multi_window = multi_window;
-                // Windows imply per-page grids. Turning windows off leaves the
-                // grid switch as the viewer had it.
-                if multi_window {
-                    self.config.per_page_layouts = true;
-                    let portrait = self.is_portrait();
-                    self.scheduler
-                        .set_page_layouts_enabled(self.config.per_page_layouts(portrait));
-                }
                 self.needs_sync = true;
                 if multi_window {
                     self.restore_windows();
@@ -282,16 +266,18 @@ impl XgViewApp {
                     .small()
                     .color(theme::TEXT_DIM),
             );
-            ui.add_space(theme::space::XS);
-            let clear = ui.button(monitor_i18n::tr("settings-clear-window-positions"));
-            if self.nav.tracked(clear).clicked() {
-                self.clear_window_memory();
+            if self.config.multi_window {
+                ui.add_space(theme::space::XS);
+                let clear = ui.button(monitor_i18n::tr("settings-clear-window-positions"));
+                if self.nav.tracked(clear).clicked() {
+                    self.clear_window_memory();
+                }
+                ui.label(
+                    RichText::new(monitor_i18n::tr("settings-clear-window-positions-hint"))
+                        .small()
+                        .color(theme::TEXT_DIM),
+                );
             }
-            ui.label(
-                RichText::new(monitor_i18n::tr("settings-clear-window-positions-hint"))
-                    .small()
-                    .color(theme::TEXT_DIM),
-            );
         }
         ui.add_space(theme::space::S);
         ui.label(RichText::new(monitor_i18n::tr("settings-osd")).strong());

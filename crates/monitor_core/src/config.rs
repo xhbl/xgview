@@ -843,8 +843,9 @@ pub struct AppConfig {
     #[serde(default, skip_serializing_if = "is_false")]
     pub per_page_layouts: bool,
     /// Desktop: show each page in its own native window, one per display.
-    /// Requires `per_page_layouts`: a second window shows a page together with
-    /// its own grid. Off leaves only the main window and no window memory.
+    /// Independent of `per_page_layouts`: with that off the windows still show
+    /// their own pages, all of them in the one grid. Off leaves only the main
+    /// window and no window memory.
     #[serde(default, skip_serializing_if = "is_false")]
     pub multi_window: bool,
     pub cameras: Vec<CameraSource>,
@@ -1416,13 +1417,6 @@ impl AppConfig {
         {
             self.per_page_layouts = false;
             self.multi_window = false;
-        }
-        // A wall split across windows shows a page together with its own grid,
-        // so the two switches are not independent in that direction. A hand
-        // edited file may ask for windows without per-page grids; honouring it
-        // would let one window's layout press move another page.
-        if self.multi_window {
-            self.per_page_layouts = true;
         }
         // The shell's idle time has a slider and a document behind it, and a
         // document is only text: a value that cannot be a duration - infinite,
@@ -2669,11 +2663,14 @@ mod tests {
         assert!(!turned_on.per_page_layouts);
         assert!(!turned_on.multi_window);
 
-        // Windows without per-page grids is not a combination worth keeping:
-        // normalising such a file turns the grid switch on with it.
+        // The two switches are independent: a hand written file asking for
+        // windows with one grid for every page is honoured as written.
         let windows_only = AppConfig::from_json(r#"{"version":1,"cameras":[],"multi_window":true}"#).unwrap();
         #[cfg(not(target_os = "android"))]
-        assert!(windows_only.per_page_layouts, "a window shows a page with its own grid");
+        {
+            assert!(windows_only.multi_window);
+            assert!(!windows_only.per_page_layouts);
+        }
         #[cfg(target_os = "android")]
         assert!(!windows_only.multi_window);
     }

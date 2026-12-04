@@ -1081,8 +1081,14 @@ impl XgViewApp {
         let total = self.scheduler.page_count();
         for (index, window) in self.windows.iter_mut().enumerate() {
             let page = pages.get(index).copied().unwrap_or(0);
-            window.wanted_page = page.min(monitor_core::config::MAX_PAGES - 1);
-            window.page = page.min(total.saturating_sub(1));
+            // Both have to fit the group being entered. `prune_windows()` reads
+            // `wanted_page` to decide whether a window still has a page, and
+            // would close it - and truncate every group's saved row - if it
+            // still named a page this group does not have. The unclamped page
+            // stays in `group_pages` for the group just left, so switching back
+            // still finds where the viewer put this window.
+            window.wanted_page = page.min(total.saturating_sub(1));
+            window.page = window.wanted_page;
         }
         if !self.windows.is_empty() {
             self.needs_sync = true;

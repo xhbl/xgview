@@ -490,9 +490,10 @@ impl Scheduler {
     ///
     /// Where it lands depends on the mode and on the scope the settings hold:
     /// with the per-page grids off, or with every page in scope, the group's
-    /// own grid takes it and the per-page ones are dropped - the viewer has
-    /// just said they want no difference between pages. Otherwise only the page
-    /// on screen takes it, and the group's grid follows along as the base every
+    /// own grid takes it and the per-page ones are left untouched, just not
+    /// read - the viewer has said they want no difference between pages, and
+    /// turning the mode back on finds the grids as they were. Otherwise only
+    /// the page on screen takes it, and the group's grid is the base every
     /// unset page falls back to.
     ///
     /// The test is the mode flag, not whether the list is empty: the first

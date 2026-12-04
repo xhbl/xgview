@@ -368,7 +368,7 @@ fn print_workspace(config: &AppConfig, path: &Path) {
     let sidecar = WindowsFile::beside(path);
     cli_print(&format!("\nwindow memory : {}\n", sidecar.display()));
     if !config.multi_window {
-        cli_print("  additional windows are off; windows are not remembered\n");
+        cli_print("  additional windows are off; saved positions are kept but unused\n");
         return;
     }
     let Some(file) = WindowsFile::load(&sidecar) else {

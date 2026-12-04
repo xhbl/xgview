@@ -20,9 +20,9 @@ cloud, no account, MIT licensed.
   timeline, pick a day, jump between events and play at up to 8x, with the
   moment the picture is of shown in its corner.
 - **Cheap on the network and the CPU.** The grid pulls sub streams and
-  suspends the pages you are not looking at - sockets and decoders alike; only
-  a magnified tile pulls its main stream, or one pinned to it from the Cameras
-  tab.
+  suspends pages that are shown neither on the wall nor in an additional
+  window - sockets and decoders alike; only a magnified tile pulls its main
+  stream, or one pinned to it from the Cameras tab.
 - **Built to stay up.** Cameras reconnect on their own with configurable
   backoff, the wall can start at boot and run supervised, and a schedule can
   blank the screen and park every channel at night.
@@ -68,6 +68,7 @@ it in sensitive setups.
 - [Usage](#usage)
   - [The wall at a glance](#the-wall-at-a-glance)
   - [Grid layouts and paging](#grid-layouts-and-paging)
+  - [Multiple windows and per-page layouts](#multiple-windows-and-per-page-layouts)
   - [Portrait mode](#portrait-mode)
   - [Zooming a camera](#zooming-a-camera)
   - [Watching recordings](#watching-recordings)
@@ -99,8 +100,8 @@ it in sensitive setups.
 - **Cheap on bandwidth and CPU.** The grid pulls each camera's cheap sub stream;
   only a magnified camera switches to the main stream - or a camera pinned to it
   from its row in the Cameras tab, for a tile watched closely while the wall stays
-  a wall; channels on a page you are not looking at are suspended, sockets and
-  decoders alike.
+  a wall; channels on a page that is on neither the wall nor any additional
+  window are suspended, sockets and decoders alike.
 - **Remote-first and touch-first.** Everything from navigation to the settings
   panel is reachable with five DPAD keys, a finger or a mouse - no keyboard
   required.
@@ -120,14 +121,16 @@ it in sensitive setups.
 | Area                | What it does                                                                                                                                                                                                                                                                                                                                                                     |
 | ------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Grid layouts        | 1x1, 2x2, 3x3 and 4x4 as direct buttons, plus nine mixed layouts (2, 3, 5, 6, 7, 8, 10, 12, 13 cells) behind a graphical picker; switchable at runtime with the digit keys or the toolbar. Four **custom layouts** can hold a rectangular grid of any size up to 7x7, with cells merged into larger ones and split again - by button or by dragging across them - each saved and switchable from the picker. Held upright, the four stacked grids (1x1 to 1x4) stand in their place                                                                                                                |
+| Page layouts        | On the desktop, each page after the first can keep a grid of its own. A layout press on the first page changes the grid that every unset page falls back to; a press on another page changes only that page. Turning the switch off makes all pages follow the first page's grid again without throwing the saved per-page grids away. Landscape only                                                                                                                                                                                                      |
 | Portrait            | Where the device can stand upright - a phone or a tablet, not a television - the wall turns: four stacked grids, the on-screen display rotated with the video, a picture fit of its own per camera, and the page arrows floated at the screen edges. The settings panel is reached in landscape, and the choice is remembered across restarts - the wall comes up already turned |
 | Pagination          | Channels beyond the grid's capacity are paged; swipe, `PageUp` / `PageDown` or the toolbar slides between pages                                                                                                                                                                                                                                                                  |
+| Additional windows  | On Windows, Linux and macOS, each page can also be shown in its own native window, up to four, for a wall spread over several displays. The toolbar's new-window button opens a page that has no window yet; each window has its own page controls and full screen state. Size, position, display and the page it was left on are remembered per camera group in `xgvconfig.windows.json` beside the configuration, and on native Wayland the compositor decides the placement                                                                                                       |
 | Focus navigation    | A 2 px cyan focus ring walks the tiles with the arrow keys or a TV remote's DPAD; the sideways arrows turn the page at the left and right edges, and the vertical ones stop at the top and bottom, where the wall hands the keys to the bars. It is the remote's cursor: a press of the mouse or a finger does not move it, and it is drawn only while that cursor is being handled - a key that walks it, or a click on a tile, brings it back and it goes again eight seconds later, on its own clock rather than the bars'. A page turn is never one of those: the page keys, the toolbar's page arrows and a swipe all move the picture rather than the ring, so all three behave alike - and a page turn, like a layout that moves the cursor under the viewer, takes a ring that is showing down with it. The bars are the other thing it has to do with: it is taken down as they hide and brought back as they appear, and a wall driven in full screen with the bars away keeps its ring |
 | Temporary zoom      | Double click, `DPAD_CENTER`, `Enter` or `Space` magnifies a viewport to 1x1, and a double press or `Esc` / `BACK` puts it back. The magnified picture carries a floating bar of its own along the bottom, laid out on the picture's own frame: the picture fit, the sound switch, the microphone where the camera takes a talk-back, and - held upright - the quarter turn. A quick tap anywhere on the picture brings the bar up and another puts it away; a press that lingers, a drag that does not turn the page and a pinch leave it as it was, and a double press is still the way back to the grid. A call in progress makes the bar modal: a press on the picture leaves it where it is, `Esc` / `BACK` ends the call before it puts the bar away, and a panel opening over the wall leaves the strip on screen. Upright and not turned, the bar is up from the start and stays; turned, or in landscape, it is asked for. The magnified view has a picture fit of its own, set from that bar and remembered per camera; the wall's landscape and portrait fits are untouched. Upright, the picture is drawn as the camera sends it - a landscape stream keeps its letterbox - until the quarter turn fills the screen, and that choice is one for the whole configuration |
 | Audio               | The magnified camera's sound plays through the machine's own output, off until the bar's speaker switch turns it on. Which output that is can be chosen in the settings - a machine with one sound card needs nothing, a kiosk with a USB dongle and a television on HDMI does, because the system's default is not always the one with a speaker behind it - and the microphone is chosen the same way. Where a camera offers a back channel, that bar also carries a microphone: pressing it opens a session of its own - the camera's `sendonly` track set up alone, one G.711 (PCMU / PCMA) packet every 20 ms - and the strip becomes one red handset while the call is up, which ends it, as does `Esc` / `BACK` or leaving the view. The picture's session never asks for a back channel and never holds the camera's speaker open: whether a camera can be talked to is asked once, on a short connection of its own, and the answer is remembered by address. A camera that will not take a call of its own gets the older arrangement instead - the back channel carried by the picture's session. On Android the call is full duplex: the platform's echo canceller is attached to the capture and the camera's sound is played on the voice-communication path through the speaker, which is the reference signal the canceller needs. Elsewhere there is no canceller, and a call is full duplex too unless the Audio tab's switch makes it half duplex - the camera's sound muted while the microphone is open - which is what a machine with the microphone beside its speaker wants, because a speaker playing into its own microphone howls. Hang up to listen again |
 | Stream switching    | Every layout pulls the cheap sub stream (360P / 480P), the 1x1 grid included; a tile can be pinned to its main stream (1080P / 4K) from its row in Cameras, for the camera worth watching closely while the wall stays a wall - and a magnified viewport always pulls the main stream |
 | Seamless transition | The frame a tile was showing is held until the new stream delivers its first keyframe - no black or green frames                                                                                                                                                                                                                                                                 |
-| Suspend             | Channels on a non-visible page are suspended to save bandwidth, CPU and decoder handles                                                                                                                                                                                                                                                                                          |
+| Suspend             | Channels on a page shown neither on the wall nor in any additional window are suspended to save bandwidth, CPU and decoder handles                                                                                                                                                                                                                                                                                          |
 | Reconnection        | Exponential-backoff self-healing with a non-blocking "reconnecting…" overlay; the backoff shape and the handshake timeout are configurable and reach channels already running. Failures and retries are named in the active language - rejected credentials, unreachable, timed out, retrying, gave up - rather than shown as a raw English error string                                                                                                                                                                                                    |
 | Decoding            | H.264 and H.265 on the GPU where the machine offers a decoder (Direct3D 11 Video / CUDA on Windows, VAAPI / CUDA on Linux, VideoToolbox on macOS, `AMediaCodec` on Android) and on the CPU elsewhere - Android falling back to OpenH264 by itself for an H.264 stream its own decoder will not take; MJPEG on the CPU everywhere. Each tile shows `HW` or `SW`                   |
 | Codecs              | H.264, H.265 (HEVC) and MJPEG are decoded and displayed. H.265 uses the platform's decoder (VideoToolbox on macOS, `AMediaCodec` on Android) or FFmpeg on the desktop, on the GPU or the CPU. Android has no software HEVC, so a stream a device's own decoder will not take shows no picture - use its H.264 sub stream there                                                   |
@@ -136,12 +139,12 @@ it in sensitive setups.
 | Power management    | Keeps the machine awake and/or the screen on while the wall is up (`SetThreadExecutionState` on Windows, `caffeinate` on macOS, `systemd-inhibit` + the desktop's D-Bus inhibit on Linux, `WakeLock` + `FLAG_KEEP_SCREEN_ON` on Android); both switches default on                                                                                                               |
 | Blackout            | Scheduled periods, per weekday, in which the wall blanks itself and parks every channel - sockets closed, decoders dropped; input brings it back for a chosen number of minutes                                                                                                                                                                                                  |
 | Language            | English, Chinese, Russian, or any language added as an external `.ftl` pack; a partial pack falls back to English key by key                                                                                                                                                                                                                                                              |
-| Toolbar             | An on-screen bar for the layout, paging, full screen, settings and adding cameras, plus the orientation switch where the device can stand upright; usable with a mouse, touch or a remote                                                                                                                                                                                        |
+| Toolbar             | An on-screen bar for the layout, paging, full screen, settings and adding cameras, plus a new-window button while additional windows are enabled and the orientation switch where the device can stand upright; usable with a mouse, touch or a remote                                                                                                                                                                                        |
 | Discovery           | ONVIF WS-Discovery multicast probe, cross-subnet unicast scan, and a TCP 554/80/8000 fallback probe, followed by `GetProfiles` / `GetStreamUri`                                                                                                                                                                                                                                  |
 | Server import       | Import every camera in one go from Synology Surveillance Station (`SYNO.API.Auth` + `SYNO.SurveillanceStation.Camera`), Frigate (its API, each camera's main and sub stream paired by measured resolution) or a standalone go2rtc (`/api/streams`). The Manual tab also adds all cameras from one recorder at once, from address templates and a channel list such as `1-4,7,9-11`                                                                                                                               |
 | Recording playback  | Frigate recordings play in the magnified viewport: a timeline with recorded stretches and events, six zoom levels down to a calendar of days, play / pause, 1x-8x speed, ten-second and event jumps, sound at 1x, and corners that describe the moment on screen; playback carries on past gaps in the recording |
 | Cameras             | Add, edit, reorder and remove cameras - from the list or, on a desktop, a tile's right-click menu, which also carries Picture fit, Stream and Connection; a per-camera display aspect, held separately for landscape and portrait, a magnified-view fit of its own (set from that view's bar), a connection switch - `AUTO`/`RTSP`/`MSE` where a WebSocket address exists, `TCP`/`UDP` otherwise - and a stream switch that pins that camera's tile to its main stream |
-| Groups              | Named camera groups, each with its own cameras, a grid and paging of its own per orientation, switched from the settings; the same camera may sit in more than one                                                                                                                                                                                                               |
+| Groups              | Named camera groups, each with its own cameras, a grid and paging of its own per orientation, and its own remembered window pages; switched from the settings. The same camera may sit in more than one                                                                                                                                                                                                               |
 | Start on boot       | A Windows `HKCU\...\Run` registry entry (or a scheduled task), an XDG autostart entry on Linux, a LaunchAgent on macOS, and an Android `BOOT_COMPLETED` receiver                                                                                                                                                                                                                 |
 | Configuration       | Everything persisted to a cross-platform `xgvconfig.json`, with a passphrase-sealed export and an import that reads either form                                                                                                                                                                                                                                                  |
 
@@ -316,6 +319,10 @@ Everything is stored in one `xgvconfig.json`:
 | Android           | the app's private data folder                                                    |
 | Any               | set `XGVIEW_CONFIG_DIR` to override the folder, or pass `--config <PATH>`        |
 
+Additional windows keep their own positions in `xgvconfig.windows.json` beside
+`xgvconfig.json`; that file is separate from the settings, and
+`--workspace-doctor` explains what it would place where.
+
 The **About** tab exports and imports the file (on Android, an export writes
 straight to `Download/xgview`). On every platform an import - and on the desktop
 an export - opens a file browser drawn **inside the wall** rather than a dialog
@@ -391,9 +398,47 @@ a layout in use cannot be deleted out from under the wall.
 
 When there are more cameras than the grid can hold, the extra ones go onto
 further pages; move between pages with `PageUp` / `PageDown`, the toolbar arrows,
-or a horizontal swipe. Channels on the pages you are not looking at are
-suspended, so a wall of sixteen cameras does not open sixteen decoders to show
-four.
+or a horizontal swipe. Channels on pages shown neither on the wall nor in an
+additional window are suspended, so a wall of sixteen cameras does not open
+sixteen decoders to show four.
+
+### Multiple windows and per-page layouts
+
+On Windows, Linux and macOS the **Display** settings page has two independent
+switches, both off by default:
+
+- **Separate layout for each page** - the pages after the first may each keep a
+  grid of their own. The first page *is* the group's grid: pressing a layout
+  button there changes the grid every unset page falls back to, while pressing
+  one on another page changes only that page. With the switch off, every page
+  uses the first page's grid and the grids the other pages had are kept for the
+  day it is switched on again. **Clear page layouts** removes those per-page
+  grids without touching the first page. The switch and its button are for the
+  landscape view only.
+- **Enable additional windows** - show each page in a native window of its own,
+  up to four. The toolbar's new-window button opens a page that has no window
+  yet and is disabled once every page has one. Each window has its own page
+  controls, full screen state and title (`XGView — Page N`). Its size, location,
+  display and per-group page are kept in `xgvconfig.windows.json` next to
+  `xgvconfig.json`, so a restart puts the windows back where they stood. On
+  native Wayland the compositor places the windows; X11, Windows and macOS
+  remember which display each one was on. **Clear window positions** forgets
+  that memory; windows still open will be remembered again shortly.
+
+The two are independent: a single-window wall can still give each page a
+different grid, and additional windows can be opened with all pages sharing
+one grid - in that case a layout press applies to every page and every window.
+Turning either switch off does not delete what it controls: windows close but
+their positions are kept for when it is turned on again, and per-page grids are
+kept when the layout switch is off. Their clear buttons appear only while the
+corresponding switch is on.
+
+Only the page on the wall and the pages shown in additional windows are
+decoded; the rest are suspended as usual. A group switch keeps the windows open
+and restores the pages they were left on in that group. `--workspace-doctor`
+prints the displays, the window memory and where each saved window would go,
+which is useful when checking a deployment whose monitors were moved or
+switched off.
 
 ### Portrait mode
 
@@ -610,7 +655,7 @@ as a portable monitoring screen:
 
 | Tab      | What it holds                                                                                                                                                                                                        |
 | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Display  | Interface **language**, grid (presets and four viewer-drawn **custom grids** with rows/columns or merged cells), the four OSD corners and the items behind the combined ones, **Clean View** (hide the bars after an idle delay, in full screen and/or in a window, optionally taking the corner OSD with them), full screen at start-up, staying on top in full screen, the Android navigation bar |
+| Display  | Interface **language**, grid (presets and four viewer-drawn **custom grids** with rows/columns or merged cells), **Separate layout for each page** and **Enable additional windows** on the desktop (each with a clear button shown while the switch is on), the four OSD corners and the items behind the combined ones, **Clean View** (hide the bars after an idle delay, in full screen and/or in a window, optionally taking the corner OSD with them), full screen at start-up, staying on top in full screen, the Android navigation bar |
 | Cameras  | The group strip, and the group on the wall: its camera list (add, edit, reorder, remove; a display aspect for each orientation, the stream each tile pulls and the RTSP transport per camera), its name, Set as Default and Remove. An edit or a removal acts on the row the list shows, not on the first entry the identifier finds; with more than one group, the removal's heading names the group the camera is leaving |
 | Streams  | Reconnect timings (first retry, first-frame retry, max delay, handshake timeout, backoff factor / jitter / spread, attempts) and the hardware-decoding preference                                                    |
 | Blackout | The blank schedule: on/off, the periods (weekday, start, end), and how long the wall stays back after input                                                                                                          |
@@ -702,7 +747,8 @@ name and the number of cameras it holds.
 - **`Add Group…`** puts a new, empty group on the wall at once, named *New
   Group*, with the focus already in the name field at the foot of the page.
 - **A tab** switches the wall to that group; each group keeps its own grid
-  layout, page and focused tile, restored when it comes back on screen.
+  layout, page and focused tile, restored when it comes back on screen, and
+  additional windows remember which page of that group they were showing.
 - **The built-in group cannot be removed** - there is always one to add a camera
   to. Removing another group takes its cameras with it, after a confirmation.
 - **`Set as Default Group`** swaps the group with the built-in slot, so it is the
@@ -879,6 +925,8 @@ xgview [OPTIONS]
   --install-autostart  Register XGView for start-on-boot and exit
   --remove-autostart   Remove the start-on-boot registration and exit
   --print-schedule     Print the resolved grid / channel schedule and exit
+  --workspace-doctor   Print the displays, the window memory and the placement
+                       the wall would give each window, then exit
   --supervise          Keep the viewer running: start it again if it dies
   --console            Open a console window for log output (Windows only)
   -h, --help           Print this help
@@ -888,6 +936,11 @@ xgview [OPTIONS]
 `--print-schedule` is useful to validate a configuration on a headless box: it
 lists every page of every layout and shows which camera is decoded on which
 stream.
+
+`--workspace-doctor` is the matching check for a multi-display box: it lists the
+displays and their work areas, the saved window memory and where each saved
+window would be placed. When additional windows are off it still names the
+saved memory and says that it is kept but unused.
 
 `--supervise` keeps the viewer up rather than watching it once; see
 [Keep it running](#keep-it-running).

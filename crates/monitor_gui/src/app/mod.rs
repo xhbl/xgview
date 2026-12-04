@@ -8576,4 +8576,26 @@ mod tests {
             "only a startup window's own full screen request starts the wait"
         );
     }
+
+    #[test]
+    fn a_group_switch_keeps_windows_on_pages_the_new_group_has() {
+        // Switching to a group with fewer pages clamps the page a window is
+        // drawn on, but it must clamp the page it *wants* as well: pruning
+        // reads the wanted one, and would otherwise close the window and cut
+        // every group's saved row down to the short group's page count.
+        let screens = include_str!("screens.rs");
+        let body = &screens[..screens.find("#[cfg(test)]").unwrap_or(screens.len())];
+        let at = body.find("pub(super) fn restore_window_pages").unwrap();
+        let restore = &body[at..(at + 1200).min(body.len())];
+        assert!(
+            restore.contains("wanted_page = page.min(total.saturating_sub(1))"),
+            "a window entering a short group wants a page that group has"
+        );
+        let at = body.find("pub(super) fn prune_windows").unwrap();
+        let prune = &body[at..(at + 700).min(body.len())];
+        assert!(
+            prune.contains("wanted_page < pages"),
+            "pruning still closes windows whose page really is gone"
+        );
+    }
 }

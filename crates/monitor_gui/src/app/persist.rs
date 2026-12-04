@@ -92,8 +92,8 @@ impl XgViewApp {
         //
         // The landscape side owns the per-page grids, whether the mode is on or
         // not: they were restored into the planner when the group was loaded,
-        // and a layout press with the mode off drops them on purpose. Upright
-        // keeps none of them, so nothing is written back from there.
+        // and a layout press with the mode off leaves them alone on purpose.
+        // Upright keeps none of them, so nothing is written back from there.
         let portrait = self.orientation.is_portrait();
         let layouts = (!portrait).then(|| self.scheduler.layouts().to_vec());
         let group = self.config.group_mut();
