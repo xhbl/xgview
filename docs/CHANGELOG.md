@@ -3,6 +3,16 @@
 What each release changed, newest first. Releases before 1.2.98 are in the git
 history.
 
+## 2.4.42
+
+Changes since 2.3.69.
+
+- **Multiple windows with per-page layouts.** A page can keep its own grid, and switched-off pages follow the first one; additional windows show a page each. Their page, full-screen state and position are remembered per camera group. Windows, macOS and X11 restore a window to the display it was left on; native Wayland keeps the window state and lets the compositor place it.
+- **Camera tiles can be swapped by dragging.** Press and hold a tile, drag it onto another and release, in the same window or - where the platform supports it - into another window. Windows, macOS and X11 support cross-window swaps; native Wayland and Android swap within the one window. Swipes still turn pages, and Escape cancels a swap. The arrangement is saved with the group.
+- **Window state is kept separate from the configuration.** Layouts and camera order live in the main file, while window position and full-screen state go into a small sidecar that is written at most once every 800 ms and keeps a backup copy.
+- **Fixed:** the mouse cursor no longer stays in the grabbing shape after a cross-window swap on macOS, an in-window swap on Wayland no longer cancels as soon as it starts, and the swap gesture no longer leaves a stale drag behind when it is cancelled or a window closes.
+- **Fixed:** on Android a touch long press no longer opens the tile's right-click menu, and the swap hint now appears in the portrait status bar as well.
+
 ## 2.3.69
 
 Changes since 2.3.66.
