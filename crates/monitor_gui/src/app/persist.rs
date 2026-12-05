@@ -37,7 +37,16 @@ impl XgViewApp {
 
         let count = self.config.enabled_count();
         if self.scheduler.channel_count() != count {
+            let zoom_was = self.effective_zoom();
             self.scheduler.set_channel_count(count);
+            // Removing or disabling the magnified camera makes its slot go
+            // away, and `normalize` drops the zoom. Unlike `zoom_out` this path
+            // had no audio reconciliation: the speaker - and on Android the
+            // microphone - stayed open on a picture that was gone. A camera
+            // switch keeps the zoom, so only a Some-to-None drop lands here.
+            if zoom_was.is_some() && self.effective_zoom().is_none() {
+                self.apply_audio();
+            }
         }
         // The configuration owns the order: a camera deleted while another was
         // added keeps the channel count, so only the id-based copy can say

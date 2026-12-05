@@ -407,12 +407,19 @@ impl XgViewApp {
         // scheduler directly could not see a window's magnification at all.
         let was_zoomed = self.any_zoomed();
         self.take_zoom_from(None);
+        // The scheduler's claim has to be given up *before* the audio is
+        // reconciled. `take_zoom_from` only clears a secondary window's own
+        // zoom and the owner; the wall's zoom still lives in the scheduler, so
+        // `effective_zoom` would answer `Some` here and `apply_audio` would
+        // keep the speaker and the microphone open on a picture that is going
+        // back to the grid. Nothing re-applies audio on a later frame, so the
+        // two tracks stayed open until the app exited.
+        self.scheduler.zoom_out();
         if was_zoomed {
             self.needs_sync = true;
             self.mark_dirty();
             self.apply_audio();
         }
-        self.scheduler.zoom_out();
         self.settle_tile_bar();
     }
 
@@ -710,7 +717,7 @@ mod tests {
     fn a_parked_view_is_written_to_the_side_being_drawn() {
         let persist = include_str!("persist.rs");
         let at = persist.find("pub(super) fn sync(").unwrap();
-        let body = &persist[at..(at + 4200).min(persist.len())];
+        let body = &persist[at..persist[at..].find("\n    ///").map(|e| at + e).unwrap_or(persist.len())];
         assert!(
             body.contains("let portrait = self.orientation.is_portrait();"),
             "the side being drawn is read once, from the orientation"

@@ -8273,12 +8273,29 @@ mod tests {
         let paging = include_str!("paging.rs");
         let paging = &paging[..paging.find("#[cfg(test)]").unwrap_or(paging.len())];
         let at = paging.find("pub(super) fn zoom_out(").unwrap();
-        let body = &paging[at..(at + 1000).min(paging.len())];
+        let body = &paging[at..paging[at..].find("\n    ///").map(|end| at + end).unwrap_or(paging.len())];
         assert!(body.contains("let was_zoomed = self.any_zoomed()"));
         assert!(body.contains("self.take_zoom_from(None)"));
         assert!(
             !body.contains("if self.scheduler.zoom_out()"),
             "the scheduler alone cannot see a window's magnification"
+        );
+        let dropped = body.find("self.scheduler.zoom_out()").unwrap();
+        let audio = body.find("self.apply_audio()").unwrap();
+        assert!(
+            dropped < audio,
+            "the scheduler must give up the zoom before audio is reconciled, \
+             or the speaker and microphone stay open on the grid"
+        );
+        // A camera removal goes through sync instead of zoom_out: normalize
+        // drops a now-out-of-range zoom, and that path must reconcile audio too.
+        let persist = include_str!("persist.rs");
+        let at = persist.find("pub(super) fn sync(").unwrap();
+        let body = &persist[at..persist[at..].find("\n    ///").map(|e| at + e).unwrap_or(persist.len())];
+        assert!(
+            body.contains("zoom_was.is_some() && self.effective_zoom().is_none()")
+                && body.contains("self.apply_audio()"),
+            "a zoom dropped by normalize must reconcile audio as zoom_out does"
         );
         let at = paging.find("pub(super) fn zoom_to(").unwrap();
         let body = &paging[at..(at + 1200).min(paging.len())];
