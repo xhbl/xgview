@@ -2122,6 +2122,17 @@ impl XgViewApp {
         theme::install(egui_ctx);
         fonts::install_for(egui_ctx, &monitor_i18n::current_language());
 
+        // Restore the saved interface zoom before the first frame draws a
+        // viewport. `sync_zoom` in `frame` sets this too, but egui applies a
+        // `set_zoom_factor` only at the start of the next pass - too late for a
+        // secondary window created on the first one. egui-winit scales a
+        // viewport's position and size by the live zoom when it creates the
+        // native window, while a remembered geometry was sampled with that
+        // same zoom already divided out. Creating the window at the default
+        // zoom instead leaves every start one zoom step smaller and further
+        // up-left than the last. Setting it here makes the two ends agree.
+        egui_ctx.set_zoom_factor(config.ui_zoom);
+
         let autostart = autostart::status();
         if autostart.supported {
             // The registry is the source of truth for the start-on-boot state.
@@ -8745,6 +8756,44 @@ mod tests {
             body.contains("if window.arrives_inactive")
                 && body.contains("self.wall_to_front = Some(Instant::now())"),
             "only a startup window's own full screen request starts the wait"
+        );
+    }
+
+    #[test]
+    fn a_remembered_geometry_is_restored_at_the_zoom_it_was_sampled() {
+        // A secondary window's geometry is stored in egui points: egui-winit
+        // divided the platform's physical rectangle by `zoom * native` when it
+        // reported it, and multiplies by the live zoom again when it creates
+        // the window. Those two ends are symmetric only if the zoom is already
+        // the saved one when the first viewport is created. Setting it inside
+        // `sync_zoom` on the first frame is too late - egui applies a zoom
+        // change at the start of the *next* pass - so the window is born a
+        // whole zoom step too small, and every start shrinks it again.
+        let app = include_str!("mod.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
+        let ctor = app.find("pub fn new(").unwrap();
+        let frame = app.find("fn frame(").unwrap();
+        assert!(ctor < frame, "the constructor runs before the first frame");
+        let head = &app[ctor..frame];
+        assert!(
+            head.contains("egui_ctx.set_zoom_factor(config.ui_zoom)"),
+            "the saved zoom must reach egui before any viewport is drawn"
+        );
+        // The restore side hands the point straight back. Adding a zoom
+        // factor here would apply the saved zoom a second time and undo the
+        // symmetry that the constructor now guarantees.
+        let screens = include_str!("screens.rs");
+        let screens = &screens[..screens.find("#[cfg(test)]").unwrap_or(screens.len())];
+        let at = screens.find("fn window_builder(").unwrap();
+        let builder = &screens[at..(at + 2200).min(screens.len())];
+        assert!(
+            builder.contains("with_position(geometry.min)")
+                && builder.contains("with_inner_size(geometry.size().max(MIN_SIZE))"),
+            "a remembered geometry is passed back in egui points, unscaled"
+        );
+        assert!(
+            !builder.contains("zoom_factor"),
+            "no zoom conversion belongs in the viewport builder"
         );
     }
 
