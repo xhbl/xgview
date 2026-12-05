@@ -3,7 +3,7 @@
 What each release changed, newest first. Releases before 1.2.98 are in the git
 history.
 
-## 2.4.46
+## 2.4.49
 
 Changes since 2.3.69.
 
@@ -13,6 +13,8 @@ Changes since 2.3.69.
 - **Fixed:** the mouse cursor no longer stays in the grabbing shape after a cross-window swap on macOS, an in-window swap on Wayland no longer cancels as soon as it starts, and the swap gesture no longer leaves a stale drag behind when it is cancelled or a window closes.
 - **Fixed:** on Android a touch long press no longer opens the tile's right-click menu, and the swap hint now appears in the portrait status bar as well.
 - **Fixed:** a click that dismisses the settings panel no longer starts a tile swap on the wall underneath.
+- **Fixed:** leaving the magnified picture no longer leaves its camera's audio playing on the grid. Removing or disabling the magnified camera from the settings panel no longer leaves its audio open either.
+- **Fixed:** a secondary window no longer drifts up and left and shrinks on each start when the interface zoom is not 100%.
 
 ## 2.3.69
 
