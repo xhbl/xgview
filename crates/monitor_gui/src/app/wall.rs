@@ -1718,13 +1718,50 @@ impl XgViewApp {
             actions.drag_delta = 0.0;
             actions.drag_stopped = false;
         }
+        // A window stands on the page it was opened for: `turn_page` refuses
+        // to move it, so a sideways drag there can only pull the neighbouring
+        // page into view and bounce back when let go. Nothing is gained by
+        // showing that, and the bounce reads as a page turn that failed. Take
+        // the gesture before it reaches the slide at all.
+        //
+        // A magnified window is different: its drag steps through the cameras
+        // of its own page, which is a real answer and stays. The zoom is lent
+        // to the window being drawn, so this reads that window's state.
+        if self.window_view.is_some() && !self.scheduler.is_zoomed() {
+            self.slide.dragging = false;
+            self.slide.drag = 0.0;
+            actions.drag_started = false;
+            actions.drag_delta = 0.0;
+            actions.drag_stopped = false;
+        }
 
         if actions.drag_started {
             self.slide.dragging = true;
             self.slide.drag = 0.0;
         }
         if actions.drag_delta != 0.0 {
-            self.slide.drag = (self.slide.drag + actions.drag_delta).clamp(-area.width(), area.width());
+            // A page that has no neighbour in the direction of the pull has
+            // nothing to reveal: letting the drag accumulate only slides the
+            // current page off its own ground and shows the empty wall behind
+            // it. Hold that direction at rest instead. The other direction is
+            // still live - a pull that first went past the edge and then comes
+            // back has to be able to bring the neighbour in. The boundary is
+            // the same predicate the release uses to decide the turn, so a
+            // drag can never show a page the release would refuse to enter.
+            let kind = self.window_view.map(SurfaceKind::Window).unwrap_or(SurfaceKind::Wall);
+            // Limit by where the accumulated drag ends up, not by this frame's
+            // delta: a hand that pulled out and then eases back is still on the
+            // same side, and must be able to bring the drag home. Judging the
+            // delta alone would discard that reversal and strand the drag at
+            // its furthest point.
+            let next = (self.slide.drag + actions.drag_delta).clamp(-area.width(), area.width());
+            self.slide.drag = if next < 0.0 {
+                if self.can_advance_on(kind, true) { next } else { 0.0 }
+            } else if next > 0.0 {
+                if self.can_advance_on(kind, false) { next } else { 0.0 }
+            } else {
+                next
+            };
         }
         if actions.drag_stopped {
             self.slide.dragging = false;

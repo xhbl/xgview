@@ -8167,8 +8167,8 @@ mod tests {
     #[test]
     fn a_windows_page_and_layout_keys_mean_what_the_viewer_asked() {
         let paging = include_str!("paging.rs");
-        let at = paging.find("pub(super) fn step_zoom_on").unwrap();
-        let body = &paging[at..(at + 1200).min(paging.len())];
+        let at = paging.find("fn step_zoom_kind(").unwrap();
+        let body = &paging[at..at + paging[at..].find("\n    }\n").unwrap()];
         assert!(
             body.contains("info.end") && body.contains("info.start"),
             "a window's magnified step stops at the edges of its own page"
@@ -8176,6 +8176,16 @@ mod tests {
         assert!(
             !body.contains("zoom_step"),
             "and must not move the page with the channel"
+        );
+        let at = paging.find("pub(super) fn advance(").unwrap();
+        let body = &paging[at..at + paging[at..].find("\n    }\n").unwrap()];
+        assert!(
+            body.contains("self.window_view.map(SurfaceKind::Window)"),
+            "a magnified drag on a window is answered on that window's surface"
+        );
+        assert!(
+            body.contains("self.step_zoom_kind(kind, forward)"),
+            "so the pointer steps channels under the same bound as the keys"
         );
         let input = include_str!("input.rs");
         assert!(input.contains("fn keys_of_the_layout("));
@@ -8198,6 +8208,28 @@ mod tests {
         assert!(
             body.contains("self.fullscreen_toggle_window = surface.window_id();"),
             "F11 on a window leaves the request for the window's own key handler"
+        );
+        let wall = include_str!("wall.rs");
+        let wall = &wall[..wall.find("#[cfg(test)]").unwrap_or(wall.len())];
+        let gate = wall.find("if self.window_view.is_some() && !self.scheduler.is_zoomed()").unwrap();
+        let gate = &wall[gate..gate + wall[gate..].find("\n        }\n").unwrap()];
+        assert!(
+            gate.contains("actions.drag_delta = 0.0")
+                && gate.contains("actions.drag_started = false")
+                && gate.contains("actions.drag_stopped = false")
+                && gate.contains("self.slide.drag = 0.0"),
+            "a window's grid drag is cleared whole, so no half-gesture reaches the slide"
+        );
+        let at = wall.find("if actions.drag_delta != 0.0").unwrap();
+        let body = &wall[at..at + wall[at..].find("\n        }\n").unwrap()];
+        assert!(
+            body.contains("let next = (self.slide.drag + actions.drag_delta)"),
+            "the limit is judged by where the accumulated drag ends up"
+        );
+        assert!(
+            body.contains("if self.can_advance_on(kind, true) { next } else { 0.0 }")
+                && body.contains("if self.can_advance_on(kind, false) { next } else { 0.0 }"),
+            "each direction is held at rest when there is no page to reveal"
         );
     }
 

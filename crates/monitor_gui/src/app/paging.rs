@@ -207,11 +207,15 @@ impl XgViewApp {
         outcome
     }
 
-    /// Moves the wall one step the way a swipe or a page key asked for: the
-    /// page turn on the grid, the channel step while magnified.
+    /// Moves the view one step the way a swipe, a drag, a page key or a bar
+    /// button asked for: the page turn on a grid, the channel step while
+    /// magnified. A borrowed window is answered here too - the wall's keys,
+    /// the window's own keys and a pointer drag all come through this one
+    /// door, so they must all stop at the same edge.
     pub(super) fn advance(&mut self, forward: bool, keyboard: bool) -> bool {
         if self.scheduler.is_zoomed() {
-            self.step_zoom(forward)
+            let kind = self.window_view.map(SurfaceKind::Window).unwrap_or(SurfaceKind::Wall);
+            self.step_zoom_kind(kind, forward)
         } else {
             self.turn_page(forward, keyboard)
         }
@@ -319,7 +323,14 @@ impl XgViewApp {
     /// window owns one page of it and stops at the cameras that page shows,
     /// whichever key or gesture asked for the step.
     pub(super) fn step_zoom_on(&mut self, surface: Surface, forward: bool) -> bool {
-        if surface.is_wall() {
+        self.step_zoom_kind(surface.kind, forward)
+    }
+
+    /// The same step without a context, for a call made while a window is
+    /// borrowed and its surface is already known from `window_view`. A drag
+    /// on a magnified window arrives here from the wall's shared draw path.
+    fn step_zoom_kind(&mut self, kind: SurfaceKind, forward: bool) -> bool {
+        if kind == SurfaceKind::Wall {
             return self.step_zoom(forward);
         }
         self.step_zoom_with(forward, |app, forward| {
