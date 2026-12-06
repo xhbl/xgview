@@ -299,23 +299,6 @@ impl XgViewApp {
     /// there is more than one, how many channels are live, the page, and the
     /// name of the control the remote is on. The layout is left out - the
     /// toolbar's own numbered buttons already say which grid is up.
-    /// The one line a swap in flight adds to whichever status bar is showing.
-    /// The portrait and landscape bars build their own rows, so both have to
-    /// call this rather than one owning the hint; the wall and the Android
-    /// overlay each paint their own copy of the same bar.
-    fn paint_swap_hint(&self, ui: &mut egui::Ui) {
-        if self.swap_drag.is_some_and(|drag| drag.active) {
-            ui.separator();
-            // A phone has no Escape key to put in the hint.
-            let hint = if cfg!(target_os = "android") {
-                monitor_i18n::tr("swap-drag-hint-touch")
-            } else {
-                monitor_i18n::tr("swap-drag-hint")
-            };
-            ui.label(RichText::new(hint).small().color(theme::FOCUS));
-        }
-    }
-
     pub(super) fn portrait_status_bar(&mut self, ui: &mut egui::Ui) {
         self.paint_portrait_status_bar(ui);
     }
@@ -353,7 +336,6 @@ impl XgViewApp {
                 ui.separator();
                 ui.label(RichText::new(monitor_i18n::tr(name)).color(theme::FOCUS));
             }
-            self.paint_swap_hint(ui);
         });
     }
 
@@ -953,13 +935,6 @@ impl XgViewApp {
                     ui.separator();
                     ui.label(RichText::new(monitor_i18n::tr(name)).color(theme::FOCUS));
                 }
-                // A swap in flight is the one thing under way that has no
-                // shape on screen to name it. The status bar is painted by
-                // the wall and by every secondary window, so the hint reads
-                // on whichever surface the viewer is watching. Anchored here
-                // rather than floating over the toolbar, where it covered the
-                // controls and disappeared with the bars in full screen.
-                self.paint_swap_hint(ui);
             });
             // The group has an id of its own as well: the row on the left grows
             // and shrinks with what it has to say - the name of the focused

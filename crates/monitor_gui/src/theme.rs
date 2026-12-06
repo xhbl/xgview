@@ -39,6 +39,13 @@ pub const CANVAS_LIVE: Color32 = Color32::from_rgb(20, 26, 34);
 pub const FOCUS: Color32 = Color32::from_rgb(0, 229, 255);
 /// Focus ring width in points.
 pub const FOCUS_WIDTH: f32 = 2.0;
+/// Marks a camera swap in flight: the source and target cells and the picture
+/// that follows the pointer. The status bar's live-channel green rather than
+/// [`FOCUS`] so a gesture cannot be read as the remote's cursor moving to a
+/// cell - the two rings mean different things and can sit on different cells
+/// at once. Same width as the focus ring: the colour, not the weight, tells
+/// them apart.
+pub const SWAP_MARK: Color32 = Color32::from_rgb(74, 222, 128);
 /// Accent used by buttons and sub stream badges.
 pub const ACCENT: Color32 = Color32::from_rgb(80, 190, 255);
 /// The track a recording's timeline is drawn in: what a stretch with nothing

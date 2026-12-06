@@ -419,14 +419,6 @@ impl XgViewApp {
     }
 
     pub(super) fn chrome_visible(&mut self) -> bool {
-        // A swap in flight has to be spoken for somewhere, and its words live
-        // in the status bar. Holding still for the long press is what hides
-        // the bars in full screen, so without this the hint comes up exactly
-        // as the bar it is painted in goes away.
-        if self.swap_drag.is_some_and(|drag| drag.active) {
-            self.chrome.visible = true;
-            return true;
-        }
         // An open panel owns the bars: taking away the bar of a panel the
         // viewer just opened would strand it. The layout picker is a modal of
         // its own and counts the same way - it is opened from the toolbar, and
@@ -696,6 +688,12 @@ mod clean_view_mode_tests {
         assert!(
             wall.contains("self.ring_seen_on = self.window_view;"),
             "a tile click arms it on the wall that was painted"
+        );
+        let at = source.find("pub(super) fn chrome_visible").unwrap();
+        let visible = &source[at..(at + 600).min(source.len())];
+        assert!(
+            !visible.contains("swap_drag"),
+            "a swap must not lift the bars: that would arm the ring with them"
         );
     }
 

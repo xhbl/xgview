@@ -1886,12 +1886,6 @@ impl XgViewApp {
         if self.layout_picker.is_open_on(SurfaceKind::Window(window.id)) {
             return true;
         }
-        // The swap hint is painted in the status bar. A long press holds the
-        // pointer still long enough for full screen to fade the bars out, so
-        // keep them until the drag ends.
-        if self.swap_drag.is_some_and(|drag| drag.active) {
-            return true;
-        }
         let may_hide = Self::mode_may_hide(
             window.fullscreen,
             self.config.clean_view_fullscreen,
@@ -2013,6 +2007,10 @@ mod window_bar_tests {
         assert!(
             up.contains("return window.bars.is_none();"),
             "the first hidden frame still draws the bars once to measure them"
+        );
+        assert!(
+            !up.contains("swap_drag"),
+            "a swap must not hold the bars up: its hint travels with the thumbnail"
         );
         let toggle = source.find("fn toggle_window_fullscreen").unwrap();
         let toggle = &source[toggle..(toggle + 800).min(source.len())];

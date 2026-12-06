@@ -1191,22 +1191,65 @@ impl XgViewApp {
         painter.rect_stroke(
             border,
             egui::CornerRadius::same(7),
-            egui::Stroke::new(theme::FOCUS_WIDTH, theme::FOCUS),
+            egui::Stroke::new(theme::FOCUS_WIDTH, theme::SWAP_MARK),
             egui::StrokeKind::Inside,
         );
+        // The camera's name and the one line a swap adds: what to do with the
+        // picture in hand. It used to live in the status bar, which meant a
+        // long press had to hold the whole chrome up in full screen just to
+        // show one sentence - and that lifted the focus ring with it. Here the
+        // words travel with the gesture they describe and need no bar at all.
+        // A phone has no Escape key to name.
         let name = self
             .config
             .active_cameras()
             .get(drag.source)
             .map(|camera| camera.short_label(20))
             .unwrap_or_default();
-        painter.text(
-            border.center_bottom() + vec2(0.0, 5.0),
-            egui::Align2::CENTER_TOP,
-            name,
-            FontId::proportional(11.0),
-            theme::TEXT,
-        );
+        let hint = if cfg!(target_os = "android") {
+            monitor_i18n::tr("swap-drag-hint-touch")
+        } else {
+            monitor_i18n::tr("swap-drag-hint")
+        };
+        // Two lines under the thumbnail, or above it near an edge. The painter
+        // clips to the ui, so the room is measured against that rect - the
+        // screen's own rect can be larger when a panel took part of it. Both
+        // edges are checked: a pointer near the top has no room above either.
+        let name_font = FontId::proportional(11.0);
+        let name_galley = painter.layout_no_wrap(name, name_font, theme::TEXT);
+        // The hint sits in a padded strip, so its top edge is PAD above its
+        // text anchor. A fixed line step let that padding touch the name's
+        // lettering even when the two baselines were comfortably apart; step
+        // by the name's real height plus the padding and the wanted gap.
+        const GAP: f32 = 2.0;
+        const PAD: f32 = 3.0;
+        let line = name_galley.size().y + PAD + GAP;
+        let below = border.center_bottom() + vec2(0.0, 5.0);
+        let room_below = below.y + line * 2.0 <= ui.clip_rect().bottom();
+        let room_above = border.center_top().y - 5.0 - line * 2.0 >= ui.clip_rect().top();
+        // Both points are top anchors: the name sits first, the hint second in
+        // the normal case; flipped, the hint goes above and the name just under
+        // it, so the words still read top to bottom.
+        let (name_at, hint_at) = if room_below {
+            (below, below + vec2(0.0, line))
+        } else if room_above {
+            let above = border.center_top().y - 5.0;
+            (egui::pos2(border.center().x, above - line), egui::pos2(border.center().x, above - line * 2.0))
+        } else {
+            // A thumbnail taller than the space on both sides: keep the words
+            // under it and let the painter clip them rather than cover the
+            // picture they describe.
+            (below, below + vec2(0.0, line))
+        };
+        let hint_font = FontId::proportional(11.0);
+        // The desktop sentence is wider than the 132-point picture. Give it a
+        // dark strip sized to the words so it still reads where it overhangs a
+        // neighbouring tile, instead of mixing with the stream underneath.
+        let hint_galley = painter.layout_no_wrap(hint.to_string(), hint_font, theme::SWAP_MARK);
+        let strip = egui::Align2::CENTER_TOP.anchor_size(hint_at, hint_galley.size()).expand(PAD);
+        painter.rect_filled(strip, egui::CornerRadius::same(4), egui::Color32::from_black_alpha(200));
+        painter.galley(egui::Align2::CENTER_TOP.anchor_size(name_at, name_galley.size()).min, name_galley, theme::TEXT);
+        painter.galley(strip.min + vec2(PAD, PAD), hint_galley, theme::SWAP_MARK);
     }
 
     pub(super) fn draw_grid(&mut self, ui: &mut egui::Ui) {
@@ -1560,7 +1603,7 @@ impl XgViewApp {
                 painter.rect_stroke(
                     source,
                     egui::CornerRadius::same(4),
-                    egui::Stroke::new(theme::FOCUS_WIDTH * 2.0, theme::FOCUS),
+                    egui::Stroke::new(theme::FOCUS_WIDTH, theme::SWAP_MARK),
                     egui::StrokeKind::Inside,
                 );
             }
@@ -1579,7 +1622,7 @@ impl XgViewApp {
                     ui.painter().rect_stroke(
                         target.shrink(1.0),
                         egui::CornerRadius::same(4),
-                        egui::Stroke::new(theme::FOCUS_WIDTH * 2.0, theme::FOCUS),
+                        egui::Stroke::new(theme::FOCUS_WIDTH, theme::SWAP_MARK),
                         egui::StrokeKind::Inside,
                     );
                 }

@@ -8713,11 +8713,21 @@ mod tests {
             input[settle..].contains("const STILL_POINTS: f32 = 16.0"),
             "a finger's contact drift needs a wider tolerance than a mouse"
         );
-        // Both status bars paint the hint: the portrait one is a separate row
-        // and used to leave a phone swap with no on-screen feedback at all.
+        // The hint travels with the thumbnail, not with the status bar: a bar
+        // hint made a full-screen swap hold the whole chrome up, which lifted
+        // the focus ring with it. Both the phone and the desktop wording must
+        // still be painted, and the bars must not paint either any more.
+        let wall = include_str!("wall.rs");
+        let wall = &wall[..wall.find("#[cfg(test)]").unwrap_or(wall.len())];
+        let at = wall.find("fn paint_swap_thumbnail").unwrap();
+        let body = &wall[at..(at + 4200).min(wall.len())];
+        assert!(
+            body.contains("swap-drag-hint") && body.contains("swap-drag-hint-touch"),
+            "the thumbnail carries both wordings"
+        );
         let bars = include_str!("bars.rs");
         let bars = &bars[..bars.find("#[cfg(test)]").unwrap_or(bars.len())];
-        assert!(bars.matches("self.paint_swap_hint(ui);").count() >= 2);
+        assert!(!bars.contains("paint_swap_hint"), "no hint left in the bars");
     }
 
     #[test]
