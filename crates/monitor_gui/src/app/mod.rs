@@ -8662,9 +8662,13 @@ mod tests {
         let input = include_str!("input.rs");
         let input = &input[..input.find("#[cfg(test)]").unwrap_or(input.len())];
         let at = input.find("pub(super) fn cancel_swap_drag").unwrap();
-        let body = &input[at..(at + 400).min(input.len())];
+        let body = &input[at..(at + input[at..].find("/// Reads the pointer during a press").unwrap())];
         assert!(body.contains("swap_drag.take()"));
         assert!(body.contains("CursorIcon::Default") && body.contains("request_repaint"));
+        assert!(
+            body.contains("if !self.blackout_on"),
+            "a blanked screen keeps its pointer hidden when a drag is cancelled"
+        );
         // The Escape branch and the two early-outs in the drag tracker call
         // the shared teardown, not a bare assignment.
         assert!(input.matches("self.cancel_swap_drag(ctx);").count() >= 3);
@@ -8693,7 +8697,7 @@ mod tests {
         assert!(head.contains("self.show_settings"), "settings must block a swap");
         assert!(head.contains("self.layout_picker.is_open()"));
         assert!(head.contains("self.modal_is_up()"));
-        assert!(head.contains("if self.any_zoomed() || wall_covered"));
+        assert!(head.contains("if self.blackout_on || self.any_zoomed() || wall_covered"));
         // No desktop-only gate on the gesture itself; Android swaps inside one
         // window through the same local hit path as a Wayland mouse.
         let tracker = input.find("pub(super) fn track_swap_drag").unwrap();

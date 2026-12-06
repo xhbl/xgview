@@ -1518,7 +1518,20 @@ impl XgViewApp {
             self.picture_zoom = PictureZoom::FULL;
         }
 
-        let mut actions = self.paint_view(ui, picture_area, &cameras, &view, dx, true, 2);
+        // A blanked wall takes no presses. `interactive` is what gives each
+        // tile its click and drag sense; clearing the input events is not
+        // enough, because egui derives a click from its own pointer events.
+        // The same answer serves the wall and every secondary window - the
+        // blank is one state, and no screen behind it may answer a press.
+        let mut actions = self.paint_view(
+            ui,
+            picture_area,
+            &cameras,
+            &view,
+            dx,
+            !self.blackout_on,
+            2,
+        );
 
         let surface = match self.window_view {
             Some(id) => Surface::window(ui.ctx(), id),

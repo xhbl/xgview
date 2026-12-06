@@ -1160,6 +1160,20 @@ impl XgViewApp {
                 // test wants the rectangle even when the window is full screen.
                 window.inner = child.input(|input| input.viewport().inner_rect);
                 window.ppp = child.pixels_per_point();
+                // The blank is one state shared by every viewport, but
+                // `begin_frame` reads only the wall's context. A tap or a key
+                // aimed at this window has to reach the same state machine or
+                // it would never wake the wall. `notice_input` stamps the
+                // shared `interrupted_at`; the next `begin_frame` then lifts
+                // the blank on every window together. Read this window's input
+                // before consuming it, so the very press that wakes the wall
+                // is thrown away rather than also pressing a control hidden
+                // behind the black - the same rule the wall keeps.
+                if self.blackout_on {
+                    self.blackout.notice_input(child, self.time);
+                    child.input_mut(|input| input.events.clear());
+                    child.set_cursor_icon(egui::CursorIcon::None);
+                }
                 // A window's ring is a navigation layer of its own, every bit
                 // as much as the wall's: it starts its frame empty and closes
                 // it by publishing what was drawn as the layout the next
@@ -1372,7 +1386,13 @@ impl XgViewApp {
                 // used to leave every dialog with a ring that could not move.
                 // A modal owned by another surface is turned away inside
                 // `handle_keys_on`, and the wall-only panels too.
-                self.window_keys(child, &mut window);
+                // Except under the blank: the wall skips its own key pipeline
+                // while blank, and this window must too. Otherwise a viewer
+                // pressing keys to wake the wall would also turn the pages of
+                // a window they cannot see behind the black.
+                if !self.blackout_on {
+                    self.window_keys(child, &mut window);
+                }
                 // Read where the wall reads it: after keys and restored focus
                 // have had their say, before the widgets are drawn.
                 let focus_before = child.memory(|memory| memory.focused());
@@ -1501,6 +1521,16 @@ impl XgViewApp {
                     bands_hidden,
                     window.zoom.is_some(),
                 );
+                // The blank, last of all and over everything this window drew:
+                // its toolbar, status row, grid, toasts and pointer bands. A
+                // secondary viewport has its own context, so it needs its own
+                // painter - the wall's layer belongs to the wall's window only.
+                // Drawn rather than suspending the view, as on the wall: the
+                // blank is the screen going away, and the scheduler has already
+                // parked every channel that would have fed it.
+                if self.blackout_on {
+                    self.blackout.draw(child, self.time);
+                }
             });
             if closed {
                 self.relinquish_window_zoom(window.id);
@@ -2149,6 +2179,60 @@ mod window_bar_tests {
             builder.contains("if window.arrives_inactive")
                 && builder.contains("builder.with_active(false)"),
             "the no-activate request is made at creation, not by a later focus"
+        );
+    }
+
+    #[test]
+    fn a_blank_covers_every_window_and_any_window_can_lift_it() {
+        let source = include_str!("screens.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let at = source.find("ctx.show_viewport_immediate").unwrap();
+        let callback = &source[at..];
+
+        // The blank is one shared state, but `begin_frame` reads only the
+        // wall's context. Each viewport must feed its own input to the same
+        // state machine, then consume it so the waking tap is not also a
+        // press on a control hidden behind the black.
+        let wake = callback.find("self.blackout.notice_input(child, self.time)").unwrap();
+        let consume = callback.find("child.input_mut(|input| input.events.clear())").unwrap();
+        assert!(wake < consume, "read the waking input before consuming it");
+
+        // And keys behind the black stay silent, as they do on the wall.
+        assert!(
+            callback.contains("if !self.blackout_on") && callback.contains("self.window_keys(child"),
+            "a blank window does not run the key pipeline"
+        );
+
+        // The painter is last, over this window's own toolbar, grid, toasts
+        // and pointer bands - its own context, not the wall's layer.
+        let paint = callback.rfind("self.blackout.draw(child, self.time)").unwrap();
+        let bands = callback.find("XgViewApp::paint_bar_bands(").unwrap();
+        assert!(paint > bands, "the blank is painted over the pointer bands");
+        assert_eq!(
+            callback.matches("self.blackout.draw(child, self.time)").count(),
+            1,
+            "one painter, on this viewport's own layer"
+        );
+
+        // Clearing the event queue is not enough: egui derives a click from
+        // its own pointer events, so a tile behind the black would still answer
+        // the very tap that woke the wall. The drawing side drops `interactive`
+        // on the blanks, and the gesture tracker refuses to start a swap.
+        let wall = include_str!("wall.rs");
+        let wall = &wall[..wall.find("#[cfg(test)]").unwrap_or(wall.len())];
+        let active = wall.find("let mut actions = self.paint_view(").unwrap();
+        let active = &wall[active..(active + 320).min(wall.len())];
+        assert!(
+            active.contains("!self.blackout_on"),
+            "a blanked wall paints its tiles without click or drag sense"
+        );
+        let input = include_str!("input.rs");
+        let input = &input[..input.find("#[cfg(test)]").unwrap_or(input.len())];
+        let tracker = input.find("pub(super) fn track_swap_drag").unwrap();
+        let guard = &input[tracker..(tracker + 1600).min(input.len())];
+        assert!(
+            guard.contains("if self.blackout_on || self.any_zoomed() || wall_covered"),
+            "a blanked screen cannot start a swap under the black"
         );
     }
 }

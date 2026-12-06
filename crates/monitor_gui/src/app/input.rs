@@ -230,7 +230,12 @@ impl XgViewApp {
     /// state-bar hint goes away even on an otherwise idle viewer.
     pub(super) fn cancel_swap_drag(&mut self, ctx: &egui::Context) {
         if self.swap_drag.take().is_some() {
-            ctx.set_cursor_icon(egui::CursorIcon::Default);
+            // A blank hides the pointer entirely. Restoring the default here
+            // would put it back halfway through a blacked-out frame, after
+            // `update_blackout` (or a window's own blank branch) hid it.
+            if !self.blackout_on {
+                ctx.set_cursor_icon(egui::CursorIcon::Default);
+            }
             ctx.request_repaint();
         }
     }
@@ -262,7 +267,9 @@ impl XgViewApp {
             || self.layout_picker.is_open()
             || self.tile_bar.is_open()
             || self.modal_is_up();
-        if self.any_zoomed() || wall_covered {
+        // A blanked screen owns every press too: the tap that wakes the wall
+        // must not become the start of a swap under the black.
+        if self.blackout_on || self.any_zoomed() || wall_covered {
             self.cancel_swap_drag(ctx);
             return;
         }
