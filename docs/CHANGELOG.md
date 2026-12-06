@@ -3,6 +3,17 @@
 What each release changed, newest first. Releases before 1.2.98 are in the git
 history.
 
+## 2.4.56
+
+Changes since 2.4.51.
+
+- **Secondary windows can edit their own custom layouts.** The pencil on the Custom page opens the grid editor on the window that pressed it. Confirm and Delete write through that window's borrowed page, Back returns to its Custom page, focus is handed to and recovered from that window's controls, and closing the window takes its editor with it.
+- **Navigation scopes are declared once.** The wall and every secondary window build their navigation tables from the same declaration, so a panel added to one side cannot leave the other unable to walk it. A frame-end check names any registered scope without a definition; it caught a scope the combined-info dialog had never declared. Anchors for open panels are now resolved by the modal's owner instead of each dialog deciding for itself.
+- **Swaps read differently from the cursor.** The rings and thumbnail marking a swap use the live-channel green at the focus ring's width, so a swap no longer resembles the remote's cyan cursor standing on a cell. The hint sits on the thumbnail, clear of the camera name, and flips above the picture near an edge.
+- **Dragging no longer previews a turn the release refuses.** A sideways drag on a secondary window's grid is dropped when that window cannot change page, and a drag on a magnified window steps only through that page's cameras, as the keys do. At the first or last page the accumulated drag stays at rest instead of exposing the bare wall behind it.
+- **Fixed:** a long press in full screen no longer holds the toolbars up just to show the swap hint, bringing a hidden focus ring back with them.
+- **Fixed:** the keyboard in a secondary window's custom-grid editor is no longer discarded by the wall-only panel filter, and its focus hand-back no longer goes to the wall.
+
 ## 2.4.51
 
 Changes since 2.3.69.
