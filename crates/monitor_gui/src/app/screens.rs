@@ -446,21 +446,13 @@ impl WallWindow {
             zoom: None,
             fullscreen: false,
             slide: Slide::default(),
-            // A window walks the same three scopes the wall does - its own
-            // toolbar and status row around the page it shows. The wall's
-            // panels and dialogs are not here: a window has none of them. The
-            // layout picker it opens is walked with the same scopes the wall's
-            // is, and so are the camera form, the removal question and the
-            // custom-grid editor it can open from its own row. The editor used
-            // to be missing here: its focus landed on the hint but every arrow
-            // died in `nav.step`, which had no definition for the scope.
-            nav: {
-                let mut scopes = super::wall_scopes();
-                scopes.extend(super::pickers::layout_picker_scopes());
-                scopes.extend(super::dialog_scopes());
-                scopes.extend(super::layout_editor_scopes());
-                Nav::new(&scopes)
-            },
+            // The whole scope declaration is shared with the wall, not just
+            // the panels this window happens to open today. The custom-grid
+            // editor used to be assembled here piecemeal and was left out: its
+            // focus landed on the hint but every arrow died in `nav.step`,
+            // which had no definition for the scope. One table for both
+            // surfaces means there is no second list to forget to update.
+            nav: Nav::new(&super::surface_scopes()),
             owner: Owner::Grid,
             focus_at_end: None,
             focused_name: None,
@@ -1519,6 +1511,7 @@ impl XgViewApp {
                         // let go of the seat - the same order the wall's
                         // `end_frame` keeps, so a focus being released still
                         // has the arrow filter it was drawn with.
+                        self.nav.assert_scopes_defined();
                         self.nav.finish(child);
                         self.finish_bar_clock(surface);
                         // News from a press made here belongs here. The wall
@@ -2125,22 +2118,33 @@ mod window_bar_tests {
     fn a_window_walks_the_dialogs_it_paints() {
         let source = include_str!("screens.rs");
         let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
-        let nav = source.find("nav: {").unwrap();
-        let nav = &source[nav..(nav + 520).min(source.len())];
+        assert!(
+            source.contains("nav: Nav::new(&super::surface_scopes())"),
+            "a window builds its navigation table from the one shared list"
+        );
         let app = include_str!("mod.rs");
         let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
+        let body = app.find("pub(super) fn surface_scopes()").unwrap();
+        let body = &app[body..(body + 2400).min(app.len())];
+        // Every scope a surface can open must be in the shared list, not just
+        // the ones a window is likely to reach. The combined-info dialog was
+        // registered by its picker and declared nowhere at all; the frame-end
+        // check now names such a miss the moment the dialog opens.
         for (name, entry) in [
             ("dialog_scopes", "\"edit-body\""),
             ("layout_editor_scopes", "\"layout-editor-entry\""),
+            ("surface_scopes", "\"combined-info-picker\""),
         ] {
+            if name == "surface_scopes" {
+                assert!(
+                    body.contains(entry),
+                    "the list declares every scope a dialog registers"
+                );
+                continue;
+            }
             assert!(
-                nav.contains(&format!("scopes.extend(super::{name}())")),
-                "a window declares the {name} scopes it registers controls in"
-            );
-            assert_eq!(
-                app.matches(&format!("scopes.extend({name}())")).count(),
-                1,
-                "one {name} declaration serves both surfaces"
+                body.contains(&format!("scopes.extend({name}())")),
+                "the shared list carries the {name} scopes a surface can open"
             );
             let defs = app.find(&format!("fn {name}(")).unwrap();
             let defs = &app[defs..(defs + 1800).min(app.len())];
@@ -2149,6 +2153,11 @@ mod window_bar_tests {
                 "{name} declares the scope its first control registers in"
             );
         }
+        let wall = app.find("nav: Nav::new(&scopes)").unwrap();
+        assert!(
+            app[..wall].rfind("let scopes = surface_scopes();").is_some(),
+            "the wall builds from the same single declaration"
+        );
     }
 
     #[test]

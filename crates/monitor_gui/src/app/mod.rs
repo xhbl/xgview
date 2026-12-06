@@ -810,6 +810,16 @@ impl<T> Modal<T> {
         self.is_open() && self.owner() != kind
     }
 
+    /// The topmost panel's anchor, when that panel is up on `kind`.
+    ///
+    /// The outer `Option` is "this panel is the one showing here", the inner
+    /// one is "it has a control to return to". Collapsing them into a single
+    /// `Option` would make a panel with no anchor fall through to the one
+    /// behind it, which puts the ring where the viewer is not looking.
+    fn anchor_on(&self, kind: SurfaceKind) -> Option<Option<Id>> {
+        self.is_open_on(kind).then_some(self.anchor)
+    }
+
     /// Closes the window, and drops the control it had put the focus on.
     fn close(&mut self) {
         self.payload = None;
@@ -1118,8 +1128,9 @@ fn layout_hint(layout: GridLayout) -> &'static str {
 /// The picture is not a scope: the wall walks its tiles through the scheduler,
 /// and a window keeps its page through the same one. The two rows around it are
 /// scopes, so the arrow keys walk their controls in draw order the same way on
-/// every screen. A window has its own `Nav` with just these three; the wall
-/// starts with them and adds the scopes of its panels and dialogs on top.
+/// every screen. Both surfaces build their navigation table from
+/// [`surface_scopes`], which starts with these; a panel's scope is declared
+/// once there rather than assembled separately on each surface.
 /// The scopes of the dialogs either surface can open: the camera form and the
 /// removal question. They are declared beside the wall's other scopes but
 /// named apart, because a secondary window paints the same two dialogs and
@@ -1155,6 +1166,40 @@ pub(super) fn layout_editor_scopes() -> Vec<(&'static str, ScopeDef)> {
         ("layout-editor-grid-row-6", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-editor-grid-row-5")).exit(Dir::Down, Exit::Scope("layout-editor-actions"))),
         ("layout-editor-actions", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-editor-grid-row-6"))),
     ]
+}
+
+/// Every scope either surface can walk, declared in one place.
+///
+/// The wall and a secondary window each own a `Nav`, and a control registered
+/// in a scope its table does not define cannot be reached by an arrow: `owns`
+/// only asks whether the focus sits in the previous frame, while `step` also
+/// needs the scope's definition to find the next control. The custom-grid
+/// editor used to be declared on the wall alone, so a window could focus its
+/// first control and still answer no arrow key at all. Building both tables
+/// from this one list makes that omission impossible rather than merely
+/// unlikely. Definitions for a panel a surface never paints cost nothing:
+/// the table is only consulted when a control actually registers in a scope.
+pub(super) fn surface_scopes() -> Vec<(&'static str, ScopeDef)> {
+    let mut scopes = wall_scopes();
+    scopes.extend([
+        ("dialog-tabs", ScopeDef::new(Axis::Row).exit(Dir::Down, Exit::Scope("dialog-body"))),
+        ("dialog-body", ScopeDef::new(Axis::Column).scrolling().exit(Dir::Up, Exit::Scope("dialog-tabs"))),
+        ("settings-tabs", ScopeDef::new(Axis::Row).exit(Dir::Down, Exit::Scope("settings-body"))),
+        ("settings-body", ScopeDef::new(Axis::Column).scrolling().exit(Dir::Up, Exit::Scope("settings-tabs"))),
+        ("passphrase-body", ScopeDef::new(Axis::Column)),
+        ("juanz-row", ScopeDef::new(Axis::Row)),
+        ("aspect-picker", ScopeDef::new(Axis::Column)),
+        // The combined-info dialog walks a grid of toggles inside its own
+        // column. It was opening with no definition at all - the arrow keys
+        // died there too, unnoticed until the frame-end check named it.
+        ("combined-info-picker", ScopeDef::new(Axis::Column)),
+    ]);
+    scopes.extend(pickers::layout_picker_scopes());
+    scopes.extend(dialog_scopes());
+    scopes.extend(layout_editor_scopes());
+    scopes.extend(file_picker::scopes());
+    scopes.extend(download::scopes());
+    scopes
 }
 
 pub(super) fn wall_scopes() -> Vec<(&'static str, ScopeDef)> {
@@ -2274,33 +2319,10 @@ impl XgViewApp {
         let software_renderer = render_state.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
         let video = VideoRenderer::new(render_state);
 
-        let mut scopes: Vec<(&'static str, ScopeDef)> = wall_scopes();
-        scopes.extend([
-            ("dialog-tabs", ScopeDef::new(Axis::Row).exit(Dir::Down, Exit::Scope("dialog-body"))),
-            ("dialog-body", ScopeDef::new(Axis::Column).scrolling().exit(Dir::Up, Exit::Scope("dialog-tabs"))),
-            ("settings-tabs", ScopeDef::new(Axis::Row).exit(Dir::Down, Exit::Scope("settings-body"))),
-            ("settings-body", ScopeDef::new(Axis::Column).scrolling().exit(Dir::Up, Exit::Scope("settings-tabs"))),
-            ("passphrase-body", ScopeDef::new(Axis::Column)),
-            ("juanz-row", ScopeDef::new(Axis::Row)),
-            ("aspect-picker", ScopeDef::new(Axis::Column)),
-            // The magnified viewport's bar is declared in `wall_scopes`, shared
-            // with a window that magnifies too.
-            // The save panel: chosen lengths and the one button under them. Its
-            // scopes are declared with the panel that walks them; see
-            // `download::scopes`.
-        ]);
-        // The layout picker's rows: declared beside the picker, because a
-        // window opens the same picker and walks it with the same scopes.
-        scopes.extend(pickers::layout_picker_scopes());
-        // The camera form and the removal question can be opened here or in a
-        // window; both walk the one declaration. So can the custom-grid editor.
-        scopes.extend(dialog_scopes());
-        scopes.extend(layout_editor_scopes());
-        // The picker's own scopes are declared with the window that walks them;
-        // see `file_picker::scopes`. The save panel's, likewise, beside the
-        // panel: see `download::scopes`.
-        scopes.extend(file_picker::scopes());
-        scopes.extend(download::scopes());
+        // One declaration serves both surfaces. A scope added here is present
+        // in the wall's and every window's navigation table, so a panel cannot
+        // come up on a surface that is unable to walk it. See `surface_scopes`.
+        let scopes = surface_scopes();
 
         let mut app = Self {
             persisted: config.clone(),
@@ -4111,35 +4133,34 @@ impl XgViewApp {
     /// a lost ring back. A panel owned by another surface has no control in
     /// this context, so its anchor must not be borrowed here.
     fn panel_anchor_on(&self, kind: SurfaceKind) -> Option<Id> {
-        if self.passphrase.is_open() && self.passphrase.owner() == SurfaceKind::Wall {
-            self.passphrase.anchor
-        } else if self.remove_confirm.is_open_on(kind) {
-            self.remove_confirm.anchor
-        } else if self.system_confirm.is_open() && self.system_confirm.owner() == SurfaceKind::Wall {
-            self.system_confirm.anchor
-        } else if self.camera_edit.is_open_on(kind) {
-            self.camera_edit.anchor
-        } else if self.discovery.open && kind == SurfaceKind::Wall {
-            self.discovery.focus_anchor
-        } else if self.layout_editor.is_open_on(kind) {
-            self.layout_editor.anchor
-        } else if self.layout_picker.is_open_on(kind) {
-            self.layout_picker.anchor
-        } else if self.portrait_aspect_picker.is_open() && self.portrait_aspect_picker.owner() == SurfaceKind::Wall {
-            self.portrait_aspect_picker.anchor
-        } else if self.combined_info_picker.is_open() && self.combined_info_picker.owner() == SurfaceKind::Wall {
-            self.combined_info_picker.anchor
-        } else if self.download_panel.is_open() && self.download_panel.owner() == SurfaceKind::Wall {
-            // The save panel is opened from the recording's bar, and the bar is
-            // still on screen behind it - `tile_bar.is_open()` is true the whole
-            // time. The rule at the end of the frame that puts a stray focus
-            // back on the bar's seat does so only while this answers `None`, so
-            // leaving the panel out of here took the focus out of it on every
-            // frame: the arrows walked nothing, and Enter pressed the control
-            // the ring was on behind the window, which reopened the panel and
-            // threw away its anchor. See `Handoff`.
-            self.download_panel.anchor
-        } else if kind == SurfaceKind::Wall && self.reorder.is_some() {
+        // Every modal asks the same owner-aware question. The save panel is
+        // among them on purpose: it is opened from the recording's bar, which
+        // stays up behind it, and the end-of-frame rule that returns a stray
+        // focus to the bar's seat only does so while this answers `None`.
+        // Leaving the panel out took the focus out of it on every frame: the
+        // arrows walked nothing and Enter pressed the control behind the
+        // window, reopening it and throwing the anchor away. See `Handoff`.
+        // The first panel up on this surface owns the answer even when it has
+        // no anchor: falling through to one behind it would put the ring on a
+        // control the viewer cannot see. The outer `Option` says "this panel
+        // is showing here"; the inner one is the anchor it came from.
+        if let Some(anchor) = self.passphrase.anchor_on(kind)
+            .or_else(|| self.remove_confirm.anchor_on(kind))
+            .or_else(|| self.system_confirm.anchor_on(kind))
+            .or_else(|| self.camera_edit.anchor_on(kind))
+            .or_else(|| {
+                (self.discovery.open && kind == SurfaceKind::Wall)
+                    .then_some(self.discovery.focus_anchor)
+            })
+            .or_else(|| self.layout_editor.anchor_on(kind))
+            .or_else(|| self.layout_picker.anchor_on(kind))
+            .or_else(|| self.portrait_aspect_picker.anchor_on(kind))
+            .or_else(|| self.combined_info_picker.anchor_on(kind))
+            .or_else(|| self.download_panel.anchor_on(kind))
+        {
+            return anchor;
+        }
+        if kind == SurfaceKind::Wall && self.reorder.is_some() {
             self.reorder_anchor
         } else if kind == SurfaceKind::Wall && self.show_settings {
             self.settings_anchor
@@ -4341,6 +4362,7 @@ impl XgViewApp {
         // of whatever it has focused, and makes this frame's layout the one the
         // next frame's arrows read. After the field's own lock above, so that a
         // form field of a window on this layer is walked, not held.
+        self.nav.assert_scopes_defined();
         self.nav.finish(ctx);
 
         // The keyboard follows the focus: raised while a text field has it, and
@@ -8508,6 +8530,17 @@ mod tests {
         assert!(!app.contains("layout_picker_target"), "no second owner field");
         assert!(app.contains("fn open_on(&mut self, payload: T, owner: Option<u64>)"));
         assert!(app.contains("fn reopen(&mut self, payload: T)"));
+        assert!(app.contains("fn anchor_on(&self, kind: SurfaceKind) -> Option<Option<Id>>"));
+        let anchor = app.find("fn panel_anchor_on(").unwrap();
+        let anchor = &app[anchor..anchor + app[anchor..].find("\n    }\n").unwrap()];
+        assert!(
+            !anchor.contains(".owner() == SurfaceKind::Wall"),
+            "no modal's anchor re-decides its owner at the call site"
+        );
+        assert!(
+            anchor.contains("self.layout_editor.anchor_on(kind)"),
+            "the editor's anchor belongs to whichever surface opened it"
+        );
         let at = app.find("fn modal_lifecycle<T>(").unwrap();
         let body = &app[at..(at + 1600).min(app.len())];
         assert!(body.contains("let owner = slot(self).owner();"));

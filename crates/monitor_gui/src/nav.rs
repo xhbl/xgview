@@ -646,6 +646,24 @@ impl Nav {
         }
     }
 
+    /// A control registered in a scope with no definition can be focused
+    /// (`owns` only needs `prev`) but can never be walked out of: `step` looks
+    /// the scope up and returns nothing. That is a silent dead key, and it is
+    /// exactly how the custom-grid editor broke on a secondary window. Each
+    /// surface calls this at the end of its frame, naming the scope if one was
+    /// missed, rather than leaving a screen unresponsive with no clue.
+    pub fn assert_scopes_defined(&self) {
+        #[cfg(debug_assertions)]
+        for (id, slot) in &self.cur {
+            assert!(
+                self.defs.contains_key(slot.scope),
+                "nav scope {:?} on {:?} has no definition; add it to surface_scopes",
+                slot.scope,
+                id
+            );
+        }
+    }
+
     /// Ends a frame: keeps egui's own walk off the arrows of whatever this
     /// layer has focused, and makes this frame's layout the previous one.
     pub fn finish(&mut self, ctx: &Context) {
