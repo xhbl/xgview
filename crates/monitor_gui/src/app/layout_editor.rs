@@ -310,6 +310,10 @@ impl XgViewApp {
         let mut answer = Answer::STAY;
         let mut confirmed = false;
         let mut back = false;
+        // A window can open this editor too. Every focus hand-back below must
+        // go to the context that actually drew the control; asking for a wall
+        // id from a window leaves the ring on a widget this context never saw.
+        let owner = self.layout_editor.owner();
                 let mut finished: Option<EditorState> = None;
                 // egui gives up the focus the moment a control is drawn grey,
                 // so the greyed Split button cannot tell us afterwards that
@@ -548,7 +552,7 @@ impl XgViewApp {
                                     .unwrap_or(payload.selected);
                                 let restore_focus =
                                     Some(egui::Id::new(("layout-editor-cell", target)));
-                                app.set_restore_focus(restore_focus, SurfaceKind::Wall);
+                                app.set_restore_focus(restore_focus, owner);
                             }
                             break;
                         }
@@ -660,7 +664,7 @@ impl XgViewApp {
                                         "layout-editor-cell",
                                         payload.selected,
                                     )));
-                                    app.set_restore_focus(restore_focus, SurfaceKind::Wall);
+                                    app.set_restore_focus(restore_focus, owner);
                                     if ring_was_on_split {
                                         // The Enter that pressed Split must not
                                         // also set an anchor on the new cell.
@@ -679,7 +683,7 @@ impl XgViewApp {
                     let ok = app.nav.tracked(ui.button(labels[1].clone()));
                     if split_greyed_with_ring {
                         let restore_focus = Some(ok.id);
-                        app.set_restore_focus(restore_focus, SurfaceKind::Wall);
+                        app.set_restore_focus(restore_focus, owner);
                         app.swallow_confirm = 2;
                     }
                     if ok.clicked() && payload.valid() {
@@ -706,7 +710,7 @@ impl XgViewApp {
                         }
                     } else if focus_before == Some(delete.id) {
                         let restore_focus = Some(ok.id);
-                        app.set_restore_focus(restore_focus, SurfaceKind::Wall);
+                        app.set_restore_focus(restore_focus, owner);
                         app.swallow_confirm = 2;
                     }
                 });

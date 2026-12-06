@@ -450,12 +450,15 @@ impl WallWindow {
             // toolbar and status row around the page it shows. The wall's
             // panels and dialogs are not here: a window has none of them. The
             // layout picker it opens is walked with the same scopes the wall's
-            // is, and so are the camera form and the removal question it can
-            // open from its own row.
+            // is, and so are the camera form, the removal question and the
+            // custom-grid editor it can open from its own row. The editor used
+            // to be missing here: its focus landed on the hint but every arrow
+            // died in `nav.step`, which had no definition for the scope.
             nav: {
                 let mut scopes = super::wall_scopes();
                 scopes.extend(super::pickers::layout_picker_scopes());
                 scopes.extend(super::dialog_scopes());
+                scopes.extend(super::layout_editor_scopes());
                 Nav::new(&scopes)
             },
             owner: Owner::Grid,
@@ -720,6 +723,19 @@ impl XgViewApp {
             }
             let gone = self.windows.remove(index).id;
             self.relinquish_window_zoom(gone);
+            let kind = SurfaceKind::Window(gone);
+            if self.layout_picker.is_open_on(kind) {
+                self.layout_picker.close();
+            }
+            if self.layout_editor.is_open_on(kind) {
+                self.layout_editor.close();
+            }
+            if self.camera_edit.is_open_on(kind) {
+                self.camera_edit.close();
+            }
+            if self.remove_confirm.is_open_on(kind) {
+                self.remove_confirm.close();
+            }
             for row in &mut self.group_pages {
                 if index < row.len() {
                     row.remove(index);
@@ -753,6 +769,9 @@ impl XgViewApp {
             let kind = SurfaceKind::Window(id);
             if self.layout_picker.is_open_on(kind) {
                 self.layout_picker.close();
+            }
+            if self.layout_editor.is_open_on(kind) {
+                self.layout_editor.close();
             }
             if self.camera_edit.is_open_on(kind) {
                 self.camera_edit.close();
@@ -1454,6 +1473,14 @@ impl XgViewApp {
                         if self.layout_picker.is_open_on(SurfaceKind::Window(window.id)) {
                             self.draw_layout_picker(ui.ctx());
                         }
+                        // The custom-grid pencil works here too. The editor
+                        // carries this window as its owner, so it is painted
+                        // on this screen and its answer is applied while the
+                        // window's page is still lent to the scheduler.
+                        if self.layout_editor.is_open_on(SurfaceKind::Window(window.id)) {
+                            let (_, finished) = self.draw_layout_editor(ui.ctx());
+                            self.finish_layout_editor(finished, SurfaceKind::Window(window.id));
+                        }
                         self.draw_camera_modals_for(ui.ctx(), SurfaceKind::Window(window.id));
                         // A form opened from here takes the ring on its first
                         // control in this viewport, the same way the wall's
@@ -1547,6 +1574,9 @@ impl XgViewApp {
                 // its owner along with its payload.
                 if self.layout_picker.is_open_on(SurfaceKind::Window(window.id)) {
                     self.layout_picker.close();
+                }
+                if self.layout_editor.is_open_on(SurfaceKind::Window(window.id)) {
+                    self.layout_editor.close();
                 }
                 if self.camera_edit.is_open_on(SurfaceKind::Window(window.id)) {
                     self.camera_edit.close();
@@ -1883,7 +1913,9 @@ impl XgViewApp {
     /// the taking keeps the two frames in step, the way the wall's
     /// `chrome.visible` is read where it changes.
     pub(super) fn window_bars_are_up(&self, window: &WallWindow) -> bool {
-        if self.layout_picker.is_open_on(SurfaceKind::Window(window.id)) {
+        if self.layout_picker.is_open_on(SurfaceKind::Window(window.id))
+            || self.layout_editor.is_open_on(SurfaceKind::Window(window.id))
+        {
             return true;
         }
         let may_hide = Self::mode_may_hide(
@@ -2084,31 +2116,39 @@ mod window_bar_tests {
 
     /// A dialog painted in a window registers its controls in that window's
     /// navigation layer. A scope the layer has no definition for cannot be
-    /// walked, so the camera form and the removal question need the same
-    /// declaration the wall gives them - from one shared source.
+    /// walked, so every form a window paints needs the same declaration the
+    /// wall gives it - from one shared source. The custom-grid editor was
+    /// drawn in a window without its scopes being declared there: its focus
+    /// landed on the hint, but each arrow died in `nav.step` because it could
+    /// find no definition for `layout-editor-entry`.
     #[test]
     fn a_window_walks_the_dialogs_it_paints() {
         let source = include_str!("screens.rs");
         let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
         let nav = source.find("nav: {").unwrap();
-        let nav = &source[nav..(nav + 420).min(source.len())];
-        assert!(
-            nav.contains("scopes.extend(super::dialog_scopes())"),
-            "a window declares the dialog scopes it registers controls in"
-        );
+        let nav = &source[nav..(nav + 520).min(source.len())];
         let app = include_str!("mod.rs");
         let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
-        assert_eq!(
-            app.matches("scopes.extend(dialog_scopes())").count(),
-            1,
-            "one declaration serves both surfaces"
-        );
-        let defs = app.find("fn dialog_scopes(").unwrap();
-        let defs = &app[defs..(defs + 400).min(app.len())];
-        assert!(
-            defs.contains("\"edit-body\"") && defs.contains("\"confirm-body\""),
-            "the camera form and the removal question both have a scope"
-        );
+        for (name, entry) in [
+            ("dialog_scopes", "\"edit-body\""),
+            ("layout_editor_scopes", "\"layout-editor-entry\""),
+        ] {
+            assert!(
+                nav.contains(&format!("scopes.extend(super::{name}())")),
+                "a window declares the {name} scopes it registers controls in"
+            );
+            assert_eq!(
+                app.matches(&format!("scopes.extend({name}())")).count(),
+                1,
+                "one {name} declaration serves both surfaces"
+            );
+            let defs = app.find(&format!("fn {name}(")).unwrap();
+            let defs = &app[defs..(defs + 1800).min(app.len())];
+            assert!(
+                defs.contains(entry),
+                "{name} declares the scope its first control registers in"
+            );
+        }
     }
 
     #[test]
@@ -2143,7 +2183,7 @@ mod window_bar_tests {
         // The flag is off for a window opened in this session and on only for
         // one read back from the file - one owner, not a per-call-site choice.
         let fresh = source.find("fn new(id: u64, page: usize)").unwrap();
-        let fresh = &source[fresh..(fresh + 1600).min(source.len())];
+        let fresh = &source[fresh..(fresh + 2000).min(source.len())];
         assert!(
             fresh.contains("arrives_inactive: false"),
             "a window the viewer opens still arrives active"

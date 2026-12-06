@@ -2334,13 +2334,14 @@ impl XgViewApp {
             } else if self.tile_bar.is_open() && !self.tile_bar_pinned() {
                 self.tile_bar.hide();
                 self.leave_controls(ctx);
-            } else if self.layout_editor.is_open() {
-                // The editor hangs over the Custom page: Back leaves the
-                // editor and puts that page back, with the ring on the control
-                // that opened it.
+            } else if self.layout_editor.is_open_on(surface.kind) {
+                // The editor hangs over the Custom page: Back leaves it and
+                // puts that page back on the surface that opened it, with the
+                // ring on the control that asked for it.
+                let owner = self.layout_editor.owner();
                 let restore_focus = self.layout_editor.close_restoring();
-                self.set_restore_focus(restore_focus, SurfaceKind::Wall);
-                self.layout_picker.open(());
+                self.set_restore_focus(restore_focus, owner);
+                self.layout_picker.open_on((), owner.window_id());
                 self.layout_picker_tab = Some(PickerTab::Custom);
                 // Keep the control that first opened the picker: leaving the
                 // editor and then backing out of the picker still has to
@@ -2500,6 +2501,7 @@ impl XgViewApp {
             || (self.camera_edit.is_open() && mine(self.camera_edit.owner()))
             || (self.remove_confirm.is_open() && mine(self.remove_confirm.owner()))
             || (self.layout_picker.is_open() && mine(self.layout_picker.owner()))
+            || (self.layout_editor.is_open() && mine(self.layout_editor.owner()))
             || (self.system_confirm.is_open() && mine(SurfaceKind::Wall))
             || (self.download_panel.is_open() && mine(SurfaceKind::Wall));
         if !any || !self.dialog_back_pressed(ctx) {
@@ -2526,6 +2528,15 @@ impl XgViewApp {
             let owner = self.camera_edit.owner();
             let restore_focus = self.camera_edit.close_restoring();
             self.set_restore_focus(restore_focus, owner);
+        } else if self.layout_editor.is_open_on(kind) {
+            // The editor owns the surface it was opened from, so Back leaves
+            // it there and puts the Custom page back underneath on that same
+            // screen, with the ring on the control that opened it.
+            let owner = self.layout_editor.owner();
+            let restore_focus = self.layout_editor.close_restoring();
+            self.set_restore_focus(restore_focus, owner);
+            self.layout_picker.open_on((), owner.window_id());
+            self.layout_picker_tab = Some(PickerTab::Custom);
         } else if self.layout_picker.is_open_on(kind) {
             // The picker is owned by the surface that opened it, so the same
             // Back closes it on either screen and puts the ring back there.

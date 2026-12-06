@@ -337,15 +337,15 @@ impl XgViewApp {
                     }
                 }
 
-                // The custom-grid editor is a window of the wall's own. A
-                // window chooses among the grids that exist; the pencil there
-                // would open an editor on the screen the viewer is not using.
-                let edit_slot = edit_slot.filter(|_| app.window_view.is_none());
+                // The pencil edits on the screen it was pressed on. The
+                // editor carries the owner like the picker does, so a window
+                // can open one without putting it on a wall the viewer is not
+                // looking at.
                 if let Some((slot, from, slot_focus)) = edit_slot {
                     let existing = app.config.group().custom_layouts[slot];
                     let mut state = EditorState::open(slot, existing);
                     state.slot_focus = slot_focus;
-                    app.layout_editor.open(state);
+                    app.layout_editor.open_on(state, app.window_view);
                     app.layout_editor.from = from;
                     app.layout_picker_tab = None;
                     // The focus belongs to the editor now, not back to the

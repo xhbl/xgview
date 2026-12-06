@@ -1132,6 +1132,31 @@ pub(super) fn dialog_scopes() -> Vec<(&'static str, ScopeDef)> {
     ]
 }
 
+/// The custom-grid editor is one page: baseline rows, baseline columns, a
+/// preview grid with one scope per baseline row, then the confirm row.
+/// Left/Right walk the cells of a row; Up/Down cross to the same seat in the
+/// row above or below. The entry is an invisible focus target on the hint:
+/// opening the page shows no ring until a key moves it.
+///
+/// Declared beside the editor and shared with a secondary window, the way the
+/// picker's own scopes are: a window can open this editor too, and its
+/// navigation layer needs the same definitions to walk the page.
+pub(super) fn layout_editor_scopes() -> Vec<(&'static str, ScopeDef)> {
+    vec![
+        ("layout-editor-entry", ScopeDef::new(Axis::Row).exit(Dir::Down, Exit::Scope("layout-editor-rows")).exit(Dir::Right, Exit::Scope("layout-editor-rows"))),
+        ("layout-editor-rows", ScopeDef::new(Axis::Row).exit(Dir::Down, Exit::Scope("layout-editor-columns"))),
+        ("layout-editor-columns", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::Scope("layout-editor-rows")).exit(Dir::Down, Exit::Scope("layout-editor-grid-row-0"))),
+        ("layout-editor-grid-row-0", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::Scope("layout-editor-columns")).exit(Dir::Down, Exit::ScopeAt("layout-editor-grid-row-1"))),
+        ("layout-editor-grid-row-1", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-editor-grid-row-0")).exit(Dir::Down, Exit::ScopeAt("layout-editor-grid-row-2"))),
+        ("layout-editor-grid-row-2", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-editor-grid-row-1")).exit(Dir::Down, Exit::ScopeAt("layout-editor-grid-row-3"))),
+        ("layout-editor-grid-row-3", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-editor-grid-row-2")).exit(Dir::Down, Exit::ScopeAt("layout-editor-grid-row-4"))),
+        ("layout-editor-grid-row-4", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-editor-grid-row-3")).exit(Dir::Down, Exit::ScopeAt("layout-editor-grid-row-5"))),
+        ("layout-editor-grid-row-5", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-editor-grid-row-4")).exit(Dir::Down, Exit::ScopeAt("layout-editor-grid-row-6"))),
+        ("layout-editor-grid-row-6", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-editor-grid-row-5")).exit(Dir::Down, Exit::Scope("layout-editor-actions"))),
+        ("layout-editor-actions", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-editor-grid-row-6"))),
+    ]
+}
+
 pub(super) fn wall_scopes() -> Vec<(&'static str, ScopeDef)> {
     vec![
         ("wall", ScopeDef::new(Axis::Row)),
@@ -2255,23 +2280,6 @@ impl XgViewApp {
             ("dialog-body", ScopeDef::new(Axis::Column).scrolling().exit(Dir::Up, Exit::Scope("dialog-tabs"))),
             ("settings-tabs", ScopeDef::new(Axis::Row).exit(Dir::Down, Exit::Scope("settings-body"))),
             ("settings-body", ScopeDef::new(Axis::Column).scrolling().exit(Dir::Up, Exit::Scope("settings-tabs"))),
-            // The custom-grid editor is one page: baseline rows, baseline
-            // columns, a preview grid with one scope per baseline row, then
-            // the confirm row. Left/Right walk the cells of a row; Up/Down
-            // cross to the same seat in the row above or below. Back leaves
-            // through the modal. The entry is an invisible focus target on
-            // the hint: opening the page shows no ring until a key moves it.
-            ("layout-editor-entry", ScopeDef::new(Axis::Row).exit(Dir::Down, Exit::Scope("layout-editor-rows")).exit(Dir::Right, Exit::Scope("layout-editor-rows"))),
-            ("layout-editor-rows", ScopeDef::new(Axis::Row).exit(Dir::Down, Exit::Scope("layout-editor-columns"))),
-            ("layout-editor-columns", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::Scope("layout-editor-rows")).exit(Dir::Down, Exit::Scope("layout-editor-grid-row-0"))),
-            ("layout-editor-grid-row-0", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::Scope("layout-editor-columns")).exit(Dir::Down, Exit::ScopeAt("layout-editor-grid-row-1"))),
-            ("layout-editor-grid-row-1", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-editor-grid-row-0")).exit(Dir::Down, Exit::ScopeAt("layout-editor-grid-row-2"))),
-            ("layout-editor-grid-row-2", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-editor-grid-row-1")).exit(Dir::Down, Exit::ScopeAt("layout-editor-grid-row-3"))),
-            ("layout-editor-grid-row-3", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-editor-grid-row-2")).exit(Dir::Down, Exit::ScopeAt("layout-editor-grid-row-4"))),
-            ("layout-editor-grid-row-4", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-editor-grid-row-3")).exit(Dir::Down, Exit::ScopeAt("layout-editor-grid-row-5"))),
-            ("layout-editor-grid-row-5", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-editor-grid-row-4")).exit(Dir::Down, Exit::ScopeAt("layout-editor-grid-row-6"))),
-            ("layout-editor-grid-row-6", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-editor-grid-row-5")).exit(Dir::Down, Exit::Scope("layout-editor-actions"))),
-            ("layout-editor-actions", ScopeDef::new(Axis::Row).exit(Dir::Up, Exit::ScopeAt("layout-editor-grid-row-6"))),
             ("passphrase-body", ScopeDef::new(Axis::Column)),
             ("juanz-row", ScopeDef::new(Axis::Row)),
             ("aspect-picker", ScopeDef::new(Axis::Column)),
@@ -2285,8 +2293,9 @@ impl XgViewApp {
         // window opens the same picker and walks it with the same scopes.
         scopes.extend(pickers::layout_picker_scopes());
         // The camera form and the removal question can be opened here or in a
-        // window; both walk the one declaration.
+        // window; both walk the one declaration. So can the custom-grid editor.
         scopes.extend(dialog_scopes());
+        scopes.extend(layout_editor_scopes());
         // The picker's own scopes are declared with the window that walks them;
         // see `file_picker::scopes`. The save panel's, likewise, beside the
         // panel: see `download::scopes`.
@@ -3954,6 +3963,51 @@ impl XgViewApp {
         }
     }
 
+    /// Applies what the layout editor decided, on the surface that opened it.
+    ///
+    /// The editor sits above the picker on either surface: Confirm writes the
+    /// preview into its slot, Delete clears the slot, and a layout only
+    /// changes the wall when that slot was the layout on screen. Back drops
+    /// the preview. Either way the Custom page comes back underneath on the
+    /// same surface, so the ring always has a control to land on.
+    fn finish_layout_editor(&mut self, finished: Option<EditorState>, kind: SurfaceKind) {
+        if let Some(state) = finished {
+            let slot = state.slot.min(3);
+            if state.delete {
+                // Delete clears the slot and leaves the picker on its empty
+                // card. The ring goes to that card only when the editor was
+                // opened with one.
+                self.config.group_mut().custom_layouts[slot] = None;
+                self.mark_dirty();
+                if let Some(id) = state.slot_focus {
+                    self.set_restore_focus(Some(id), kind);
+                }
+            } else {
+                let grid = state.grid;
+                let active = matches!(
+                    self.scheduler.layout(),
+                    GridLayout::Custom(current) if Some(current) == self.config.group().custom_layouts[slot]
+                );
+                self.config.group_mut().custom_layouts[slot] = Some(grid);
+                if active {
+                    self.set_layout(GridLayout::Custom(grid));
+                }
+                self.mark_dirty();
+                // Confirm puts the ring on the slot just written.
+                if let Some(id) = state.slot_focus {
+                    self.set_restore_focus(Some(id), kind);
+                }
+            }
+        }
+        if !self.layout_editor.is_open() {
+            self.layout_picker.open_on((), kind.window_id());
+            self.layout_picker_tab = Some(PickerTab::Custom);
+            // The editor's origin and the picker's are different things: the
+            // first takes the ring now, the second must survive for the Back
+            // that later closes the picker.
+        }
+    }
+
     /// A focus hand-back remembers which surface the button belongs to.
     fn set_restore_focus(&mut self, id: Option<Id>, kind: SurfaceKind) {
         self.restore_focus = id;
@@ -3982,7 +4036,10 @@ impl XgViewApp {
     /// application keys whose own guards decide when one may close.
     const WALL_ONLY_PANELS: &'static [PanelKind] = &[
         PanelKind::FilePicker,
-        PanelKind::LayoutEditor,
+        // The editor carries an owner like the picker does: opening it from a
+        // window paints it in that window's context, and the key pipeline there
+        // has to reach its controls. A foreign editor is still turned away by
+        // `foreign_modal_is_up`, so the wall's keys cannot reach it either.
         PanelKind::PortraitPicker,
         PanelKind::CombinedInfo,
         PanelKind::Passphrase,
@@ -4039,12 +4096,13 @@ impl XgViewApp {
     }
 
     /// Whether a window a surface can paint is owned by another surface.
-    /// The three modals that can be opened from either place carry their owner
+    /// The modals that can be opened from either place carry their owner
     /// themselves; asking them here keeps the keyboard guard and the frame's
     /// paint decision on the same question. A window whose modal is up elsewhere
     /// must not answer keys into a form its context never drew.
     fn foreign_modal_is_up(&self, kind: SurfaceKind) -> bool {
         self.layout_picker.is_open_elsewhere(kind)
+            || self.layout_editor.is_open_elsewhere(kind)
             || self.camera_edit.is_open_elsewhere(kind)
             || self.remove_confirm.is_open_elsewhere(kind)
     }
@@ -4063,7 +4121,7 @@ impl XgViewApp {
             self.camera_edit.anchor
         } else if self.discovery.open && kind == SurfaceKind::Wall {
             self.discovery.focus_anchor
-        } else if self.layout_editor.is_open() && self.layout_editor.owner() == SurfaceKind::Wall {
+        } else if self.layout_editor.is_open_on(kind) {
             self.layout_editor.anchor
         } else if self.layout_picker.is_open_on(kind) {
             self.layout_picker.anchor
@@ -4117,6 +4175,7 @@ impl XgViewApp {
     fn hand_off_modals(&mut self, ctx: &egui::Context, kind: SurfaceKind) -> bool {
         let mut opened = false;
         opened |= self.layout_picker.hand_off_on(ctx, kind, false);
+        opened |= self.layout_editor.hand_off_on(ctx, kind, false);
         opened |= self.camera_edit.hand_off_on(ctx, kind, true);
         opened |= self.remove_confirm.hand_off_on(ctx, kind, false);
         opened
@@ -4136,7 +4195,10 @@ impl XgViewApp {
         // is still in flight for a frame or two, and would confirm the control
         // the window has just been given. See `swallow_confirm`.
         let mut opened = self.hand_off_modals(ctx, SurfaceKind::Wall);
-        opened |= self.layout_editor.hand_off(ctx, false);
+        // The editor is in that set now, with its owner. A second, owner-blind
+        // hand-off here used to spend the opening on the wall even when a
+        // window had drawn the editor: the ring went to an id this context
+        // never saw, and the window's keys had nothing to act on.
         opened |= self.system_confirm.hand_off(ctx, false);
         opened |= self.passphrase.hand_off(ctx, true);
         // The save panel is asked for by a control on the bar and drawn on the
@@ -5124,50 +5186,11 @@ impl XgViewApp {
         } else if !self.layout_picker.is_open() {
             self.layout_picker.close();
         }
-        // The editor sits above the picker: a confirm writes the preview into
-        // its slot, Delete clears the slot, and changes to the wall happen
-        // only when that slot was the layout on screen. Back drops the
-        // preview entirely. Either way the Custom page comes back underneath,
-        // so the ring always has a control to land on.
-        if self.layout_editor.is_open() {
+        // An editor opened in a window is painted there; only the wall's own
+        // is drawn on this frame, and its answer is applied to the wall.
+        if self.layout_editor.is_open_on(SurfaceKind::Wall) {
             let (_, finished) = self.draw_layout_editor(ctx);
-            if let Some(state) = finished {
-                let slot = state.slot.min(3);
-                if state.delete {
-                    // Delete clears the slot and leaves the picker on its
-                    // empty card. The ring goes to that card only when the
-                    // editor was opened with one.
-                    self.config.group_mut().custom_layouts[slot] = None;
-                    self.mark_dirty();
-                    if let Some(id) = state.slot_focus {
-                        let restore_focus = Some(id);
-                        self.set_restore_focus(restore_focus, SurfaceKind::Wall);
-                    }
-                } else {
-                    let grid = state.grid;
-                    let active = matches!(
-                        self.scheduler.layout(),
-                        GridLayout::Custom(current) if Some(current) == self.config.group().custom_layouts[slot]
-                    );
-                    self.config.group_mut().custom_layouts[slot] = Some(grid);
-                    if active {
-                        self.set_layout(GridLayout::Custom(grid));
-                    }
-                    self.mark_dirty();
-                    // Confirm puts the ring on the slot just written.
-                    if let Some(id) = state.slot_focus {
-                        let restore_focus = Some(id);
-                        self.set_restore_focus(restore_focus, SurfaceKind::Wall);
-                    }
-                }
-            }
-            if !self.layout_editor.is_open() {
-                self.layout_picker.open(());
-                self.layout_picker_tab = Some(PickerTab::Custom);
-                // The editor's origin and the picker's are different things:
-                // the first takes the ring now, the second must survive for
-                // the Back that later closes the picker.
-            }
+            self.finish_layout_editor(finished, SurfaceKind::Wall);
         }
         self.draw_portrait_aspect_picker(ctx);
         self.draw_combined_info_picker(ctx);
@@ -6768,7 +6791,7 @@ mod tests {
         );
         let leave = rest.find("// Nothing else is a layer").expect("the ring is the last answer");
         let head = &rest[..leave];
-        for panel in ["layout_editor.is_open()", "portrait_aspect_picker.is_open()", "show_settings"] {
+        for panel in ["layout_editor.is_open_on(surface.kind)", "portrait_aspect_picker.is_open()", "show_settings"] {
             assert!(head.contains(panel), "{panel} is a layer and Back must close it first");
         }
         assert!(
@@ -6790,9 +6813,27 @@ mod tests {
         );
         assert!(picker.contains("layout_editor.from = from"), "Cancel needs the control it came from");
         assert!(picker.contains("slot_focus"), "Confirm needs the slot the pencil edits");
+        assert!(
+            picker.contains("app.layout_editor.open_on(state, app.window_view)"),
+            "the pencil opens the editor on the surface it was pressed on"
+        );
+        assert!(
+            !picker.contains("edit_slot.filter(|_| app.window_view.is_none())"),
+            "a window's pencil must not be swallowed"
+        );
+        let screens = include_str!("screens.rs");
+        assert!(
+            screens.contains("if self.layout_editor.is_open_on(SurfaceKind::Window(window.id))")
+                && screens.contains("self.finish_layout_editor(finished, SurfaceKind::Window(window.id))"),
+            "the editor is painted and answered in the window that opened it"
+        );
         let app = include_str!("mod.rs");
         let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
         assert!(app.contains("state.slot_focus"), "Confirm puts the ring on that slot");
+        assert!(
+            app.contains("if self.layout_editor.is_open_on(SurfaceKind::Wall)"),
+            "the wall paints only its own editor"
+        );
         assert!(app.contains("PickerTab::Custom"), "both ways out return to the Custom page");
         let input = include_str!("input.rs");
         let cleared_origin = format!("{}layout_picker.from = None;", "self.");
@@ -8335,17 +8376,37 @@ mod tests {
         let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
         let at = app.find("const SCREEN_PANELS:").unwrap();
         let screen = &app[at..(at + 500).min(app.len())];
-        for name in ["LayoutPicker", "CameraEdit", "RemoveConfirm"] {
+        for name in ["LayoutPicker", "LayoutEditor", "CameraEdit", "RemoveConfirm"] {
             assert!(screen.contains(&format!("PanelKind::{name}")), "{name} hides the picture");
         }
         let at = app.find("const WALL_ONLY_PANELS:").unwrap();
-        let wall_only = &app[at..(at + 500).min(app.len())];
-        for name in ["LayoutPicker", "CameraEdit", "RemoveConfirm"] {
+        let end = at + app[at..].find("];").unwrap();
+        let wall_only = &app[at..end];
+        for name in ["LayoutPicker", "LayoutEditor", "CameraEdit", "RemoveConfirm"] {
+            let owned = format!("PanelKind::{name}");
             assert!(
-                !wall_only.contains(&format!("PanelKind::{name}")),
+                !wall_only.split("//").any(|line| line.contains(&owned)),
                 "{name} is no longer wall-only"
             );
         }
+        // A focus hand-back inside the editor names the surface that drew the
+        // control. Hard-coding the wall used to send a window's ring to an id
+        // its context never saw, which read as the keys doing nothing.
+        let editor = include_str!("layout_editor.rs");
+        let editor = &editor[..editor.find("#[cfg(test)]").unwrap_or(editor.len())];
+        assert!(
+            editor.contains("let owner = self.layout_editor.owner();"),
+            "the editor's focus answers come from its owner"
+        );
+        assert!(
+            !editor.contains("set_restore_focus(restore_focus, SurfaceKind::Wall)"),
+            "no focus hand-back is pinned to the wall"
+        );
+        assert_eq!(
+            app.matches("layout_editor.hand_off(").count(),
+            0,
+            "only the owner-aware entrance may take the editor's opening"
+        );
     }
 
     /// A dialog's Back is answered by the one pipeline on both surfaces. The
@@ -8515,7 +8576,7 @@ mod tests {
         );
         // The picker's Back is one owner-aware answer for both surfaces now.
         let back = input.find("fn back_out_of_modal(").unwrap();
-        let back = &input[back..(back + 2800).min(input.len())];
+        let back = &input[back..(back + 3600).min(input.len())];
         assert!(
             back.contains("self.layout_picker.is_open() && mine(self.layout_picker.owner())"),
             "the picker closes from either surface through the same gate"
