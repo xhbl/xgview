@@ -1474,6 +1474,15 @@ impl XgViewApp {
                             self.finish_layout_editor(finished, SurfaceKind::Window(window.id));
                         }
                         self.draw_camera_modals_for(ui.ctx(), SurfaceKind::Window(window.id));
+                        // The PIN prompt follows the surface that asked for a
+                        // protected action. Painted here when it belongs here,
+                        // left for the wall's frame when it does not.
+                        if self.access_pin.is_open_on(SurfaceKind::Window(window.id)) {
+                            self.access_pin_window(ui.ctx());
+                        }
+                        if self.pin_setup.is_open_on(SurfaceKind::Window(window.id)) {
+                            self.pin_setup_window(ui.ctx());
+                        }
                         // A form opened from here takes the ring on its first
                         // control in this viewport, the same way the wall's
                         // `end_frame` does for a form opened there.

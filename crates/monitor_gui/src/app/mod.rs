@@ -253,6 +253,9 @@ enum PanelKind {
     RemoveConfirm,
     SystemConfirm,
     DownloadPanel,
+    /// The PIN prompt, painted on the surface that asked for a protected
+    /// action. A secondary window can ask for one too, so this is not wall-only.
+    AccessPin,
 }
 
 /// The picture of one channel currently on the GPU, with the frame it came from.
@@ -1199,7 +1202,23 @@ pub(super) fn surface_scopes() -> Vec<(&'static str, ScopeDef)> {
     scopes.extend(layout_editor_scopes());
     scopes.extend(file_picker::scopes());
     scopes.extend(download::scopes());
+    scopes.extend(access_pin_scopes());
     scopes
+}
+
+/// Navigation scopes of the PIN pad. Declared once here and used by both the
+/// wall's and a secondary window's `Nav` through [`surface_scopes`]: an
+/// undeclared scope makes the remote's arrows die in the prompt with no error,
+/// the way the layout editor's did in 2.4.53. The frame-end
+/// `assert_scopes_defined()` is the backstop.
+pub(super) fn access_pin_scopes() -> Vec<(&'static str, ScopeDef)> {
+    vec![
+        ("pin-pad-row-0", ScopeDef::new(Axis::Row).wrap()),
+        ("pin-pad-row-1", ScopeDef::new(Axis::Row).wrap()),
+        ("pin-pad-row-2", ScopeDef::new(Axis::Row).wrap()),
+        ("pin-pad-actions", ScopeDef::new(Axis::Row)),
+        ("pin-set-body", ScopeDef::new(Axis::Column)),
+    ]
 }
 
 pub(super) fn wall_scopes() -> Vec<(&'static str, ScopeDef)> {
@@ -1991,6 +2010,18 @@ pub struct XgViewApp {
     /// Asked for in a window, so that a press on a button beside its neighbour
     /// cannot leave the program or restart the machine on its own.
     system_confirm: Modal<()>,
+    /// The PIN prompt, owned by the surface that asked for a protected action.
+    /// A window can ask for one just as the wall can, so it carries an owner.
+    access_pin: Modal<PinPrompt>,
+    /// The window that sets a new PIN, or changes one after a verification.
+    pin_setup: Modal<PinSetup>,
+    /// This run's authorization state. Not persisted: a restart asks again in
+    /// every mode but `Remembered`, whose answer lives in the configuration.
+    access: AccessState,
+    /// An intent whose PIN just checked out, waiting for the frame's replay:
+    /// the action is carried out after the prompt has closed and the focus has
+    /// been settled, never from inside the window's draw.
+    access_granted: Option<PendingIntent>,
     /// Whether the group-name field is to be given the focus as it is drawn:
     /// set when a group has just been added, so its name is typed over at once.
     focus_group_name: bool,
@@ -2041,6 +2072,8 @@ pub struct XgViewApp {
     time: f64,
 }
 
+mod access;
+use access::{AccessState, PendingIntent, PinPrompt, PinSetup};
 mod bars;
 mod cameras;
 mod chrome;
@@ -2488,6 +2521,10 @@ impl XgViewApp {
             camera_edit: Modal::default(),
             remove_confirm: Modal::default(),
             system_confirm: Modal::default(),
+            access_pin: Modal::default(),
+            pin_setup: Modal::default(),
+            access: AccessState::default(),
+            access_granted: None,
             focus_group_name: false,
             group_remove: None,
             reorder: None,
@@ -4051,6 +4088,7 @@ impl XgViewApp {
         PanelKind::RemoveConfirm,
         PanelKind::SystemConfirm,
         PanelKind::DownloadPanel,
+        PanelKind::AccessPin,
     ];
 
     /// Panels drawn on the wall: a secondary window must not answer keys into
@@ -4078,6 +4116,7 @@ impl XgViewApp {
         PanelKind::RemoveConfirm,
         PanelKind::SystemConfirm,
         PanelKind::Passphrase,
+        PanelKind::AccessPin,
     ];
 
     /// A dialog that consumes the layout digits and page keys: while one is
@@ -4093,6 +4132,8 @@ impl XgViewApp {
         PanelKind::CombinedInfo,
         PanelKind::CameraEdit,
         PanelKind::RemoveConfirm,
+        // While the PIN prompt is up, digits are the PIN, not a layout.
+        PanelKind::AccessPin,
     ];
 
     /// Whether a panel is up, answered against one list.
@@ -4110,6 +4151,7 @@ impl XgViewApp {
             PanelKind::RemoveConfirm => self.remove_confirm.is_open(),
             PanelKind::SystemConfirm => self.system_confirm.is_open(),
             PanelKind::DownloadPanel => self.download_panel.is_open(),
+            PanelKind::AccessPin => self.access_pin.is_open(),
         }
     }
 
@@ -4127,6 +4169,7 @@ impl XgViewApp {
             || self.layout_editor.is_open_elsewhere(kind)
             || self.camera_edit.is_open_elsewhere(kind)
             || self.remove_confirm.is_open_elsewhere(kind)
+            || self.access_pin.is_open_elsewhere(kind)
     }
 
     /// The anchor of a panel painted on `kind`, for the frame that has to put
@@ -4157,6 +4200,7 @@ impl XgViewApp {
             .or_else(|| self.portrait_aspect_picker.anchor_on(kind))
             .or_else(|| self.combined_info_picker.anchor_on(kind))
             .or_else(|| self.download_panel.anchor_on(kind))
+            .or_else(|| self.access_pin.anchor_on(kind))
         {
             return anchor;
         }
@@ -5194,6 +5238,12 @@ impl XgViewApp {
         }
 
         self.draw_camera_modals_for(ctx, SurfaceKind::Wall);
+        if self.access_pin.is_open_on(SurfaceKind::Wall) {
+            self.access_pin_window(ctx);
+        }
+        if self.pin_setup.is_open_on(SurfaceKind::Wall) {
+            self.pin_setup_window(ctx);
+        }
         self.system_confirm_window(ctx);
         if self.passphrase_window(ctx) {
             self.mark_dirty();

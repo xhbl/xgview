@@ -405,4 +405,190 @@ impl XgViewApp {
         )
         .changed
     }
+
+    /// The PIN prompt. Twelve keys in three rows of four: digits 1-9, a delete
+    /// key, 0, then confirm on the last row. A remote walks them with the arrow
+    /// keys; a keyboard types digits, Backspace, Enter and Escape through
+    /// `handle_keys_on`. The dots say how many digits are in, never how long
+    /// the PIN is.
+    pub(super) fn access_pin_window(&mut self, ctx: &egui::Context) {
+        let mut verify = false;
+        let mut cancelled = false;
+        self.modal_frame(
+            ctx,
+            "xgview-access-pin",
+            320.0,
+            |app| &mut app.access_pin,
+            |app, ui, prompt| {
+                dialogs::title_bar(ui, &monitor_i18n::tr("pin-verify-title"), false, "");
+                if let Some(intent) = app.access.pending.as_ref() {
+                    ui.label(RichText::new(intent_label(intent)).small().color(theme::TEXT_DIM));
+                }
+                ui.add_space(theme::space::S);
+
+                let dots = "•".repeat(prompt.entered.len().min(16));
+                ui.horizontal(|ui| {
+                    ui.add_space(Self::center_offset(ui, &[&dots]));
+                    ui.label(RichText::new(&dots).size(20.0));
+                });
+                if let Some(error) = &prompt.error {
+                    ui.label(RichText::new(error).color(theme::ERROR));
+                }
+
+                let rows: [[&str; 4]; 3] = [
+                    ["1", "2", "3", "⌫"],
+                    ["4", "5", "6", "0"],
+                    ["7", "8", "9", "✓"],
+                ];
+                for (row_index, row) in rows.iter().enumerate() {
+                    app.nav.open(access_row_scope(row_index));
+                    ui.horizontal(|ui| {
+                        ui.add_space(Self::center_offset(ui, row));
+                        for key in row.iter() {
+                            let button = app.nav.tracked(ui.button(*key));
+                            if row_index == 0 && *key == "1" {
+                                app.access_pin.anchor = Some(button.id);
+                            }
+                            if button.clicked() {
+                                match *key {
+                                    "⌫" => { prompt.entered.pop(); }
+                                    "✓" => { verify = true; }
+                                    digit => { prompt.entered.push_str(digit); }
+                                }
+                            }
+                        }
+                    });
+                    app.nav.close();
+                }
+
+                app.nav.open("pin-pad-actions");
+                ui.horizontal(|ui| {
+                    let cancel_label = monitor_i18n::tr("action-cancel");
+                    ui.add_space(Self::center_offset(ui, &[&cancel_label]));
+                    if app.nav.tracked(ui.button(cancel_label)).clicked() {
+                        cancelled = true;
+                    }
+                });
+                app.nav.close();
+
+                if cancelled {
+                    return Answer::CLOSE;
+                }
+                if verify {
+                    // A cooldown is a pause, not a ban: refuse guesses until
+                    // it ends, without closing the prompt or losing intent.
+                    if app.access.cooling_down(Instant::now()) {
+                        return Answer::STAY;
+                    }
+                    // Check against the stored record. A wrong guess keeps the
+                    // prompt up with its error; a good one authorizes the run
+                    // and hands the intent to the frame's replay.
+                    let record = app.config.access.pin.clone();
+                    let ok = record.as_ref().is_some_and(|r| {
+                        monitor_core::access::verify_pin(&prompt.entered, r)
+                    });
+                    if ok {
+                        app.access.authorize(Instant::now());
+                        app.access_granted = app.access.pending.take();
+                        return Answer::CLOSE_CHANGED;
+                    }
+                    app.access.failed(Instant::now());
+                    prompt.entered.clear();
+                    prompt.error = Some(if app.access.cooling_down(Instant::now()) {
+                        monitor_i18n::tr("pin-cooldown")
+                    } else {
+                        monitor_i18n::tr("pin-wrong")
+                    });
+                }
+                Answer::STAY
+            },
+        );
+    }
+
+    /// The window that writes a new PIN. Changing one is only reached after a
+    /// verification, so `kind` records whether a current PIN was needed.
+    pub(super) fn pin_setup_window(&mut self, ctx: &egui::Context) -> Answer {
+        self.modal_frame(
+            ctx,
+            "xgview-pin-setup",
+            320.0,
+            |app| &mut app.pin_setup,
+            |app, ui, setup| {
+                let mut confirm = false;
+                let mut leave = false;
+                app.nav.open("pin-set-body");
+                dialogs::title_bar(ui, &monitor_i18n::tr("pin-set-title"), false, "");
+                ui.label(RichText::new(monitor_i18n::tr("pin-set-hint")).small().color(theme::TEXT_DIM));
+                ui.add_space(theme::space::XS);
+
+                let first = dialogs::text_field(
+                    ui,
+                    &mut app.nav,
+                    &mut setup.first,
+                    &monitor_i18n::tr("pin-set-new"),
+                    true,
+                    false,
+                    |s| egui::TextEdit::singleline(s).password(true).desired_width(f32::INFINITY),
+                );
+                app.pin_setup.anchor = Some(first.id);
+                ui.add_space(theme::space::XS);
+                dialogs::text_field(
+                    ui,
+                    &mut app.nav,
+                    &mut setup.second,
+                    &monitor_i18n::tr("pin-set-again"),
+                    true,
+                    false,
+                    |s| egui::TextEdit::singleline(s).password(true).desired_width(f32::INFINITY),
+                );
+                if let Some(error) = &setup.error {
+                    ui.add_space(theme::space::XS);
+                    ui.label(RichText::new(error).color(theme::ERROR));
+                }
+                ui.add_space(theme::space::M);
+                ui.horizontal(|ui| {
+                    let cancel_label = monitor_i18n::tr("action-cancel");
+                    let ok_label = monitor_i18n::tr("action-confirm");
+                    ui.add_space(Self::center_offset(ui, &[&cancel_label, &ok_label]));
+                    if app.nav.tracked(ui.button(cancel_label)).clicked() {
+                        leave = true;
+                    }
+                    if app.nav.tracked(ui.button(ok_label)).clicked() {
+                        confirm = true;
+                    }
+                });
+                app.nav.close();
+                let _ = setup.kind;
+                if confirm {
+                    Answer::CLOSE_CHANGED
+                } else if leave {
+                    Answer::CLOSE
+                } else {
+                    Answer::STAY
+                }
+            },
+        )
+    }
+}
+
+fn access_row_scope(row: usize) -> &'static str {
+    match row {
+        0 => "pin-pad-row-0",
+        1 => "pin-pad-row-1",
+        _ => "pin-pad-row-2",
+    }
+}
+
+fn intent_label(intent: &PendingIntent) -> String {
+    let key = match intent {
+        PendingIntent::Settings(_) => "pin-why-settings",
+        PendingIntent::Devices => "pin-why-devices",
+        PendingIntent::LayoutPicker(_) => "pin-why-layout",
+        PendingIntent::ZoomChannel(_) | PendingIntent::ZoomHere => "pin-why-zoom",
+        PendingIntent::Playback | PendingIntent::TileBar(_) => "pin-why-recording",
+        PendingIntent::Swap => "pin-why-swap",
+        PendingIntent::DisableAccess => "pin-why-disable",
+        PendingIntent::ChangePin => "pin-why-change",
+    };
+    monitor_i18n::tr(key)
 }
