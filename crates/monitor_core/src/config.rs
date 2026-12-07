@@ -669,6 +669,69 @@ pub enum LayoutScope {
 /// without bound.
 pub const MAX_PAGES: usize = 64;
 
+/// How long an authorized session stays good.
+///
+/// `Session` is the default and the one a viewer expects: one verification
+/// lasts until the program is closed or the viewer locks it. `Timeout` locks
+/// itself after a stretch without a protected action - watching and paging do
+/// not count as protected, so a wall left alone relocks itself. `Remembered`
+/// carries the authorization across a restart and is deliberately the weakest
+/// of the three: anyone at the machine after it is unlocked gets in too.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "kebab-case")]
+pub enum SessionMode {
+    #[default]
+    Session,
+    Timeout,
+    Remembered,
+}
+
+/// A PIN as stored on disk: salt and hash, never the digits themselves.
+///
+/// The round count travels with the record so a PIN set by a build using a
+/// higher default stays checkable when the default is later changed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PinRecord {
+    pub salt: String,
+    pub hash: String,
+    pub rounds: u32,
+}
+
+impl Default for PinRecord {
+    fn default() -> Self {
+        Self {
+            salt: String::new(),
+            hash: String::new(),
+            rounds: crate::access::DEFAULT_ROUNDS,
+        }
+    }
+}
+
+/// The PIN gate, as much of it as survives a restart.
+///
+/// `pin: None` is both the switch being off and the state of every machine
+/// before this gate existed: `require_access` then returns immediately and
+/// nothing in the viewer changes. The settings checkbox reads the same field,
+/// so the switch and the PIN cannot disagree.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AccessConfig {
+    pub pin: Option<PinRecord>,
+    pub mode: SessionMode,
+    pub timeout_minutes: u32,
+}
+
+impl Default for AccessConfig {
+    fn default() -> Self {
+        Self {
+            pin: None,
+            mode: SessionMode::default(),
+            timeout_minutes: 15,
+        }
+    }
+}
+
 fn is_false(value: &bool) -> bool {
     !*value
 }
@@ -855,6 +918,10 @@ pub struct AppConfig {
     /// window and no window memory.
     #[serde(default, skip_serializing_if = "is_false")]
     pub multi_window: bool,
+    /// The PIN gate. `pin: None` leaves the viewer exactly as it was before
+    /// the gate existed; see [`AccessConfig`].
+    #[serde(default)]
+    pub access: AccessConfig,
     pub cameras: Vec<CameraSource>,
 }
 
@@ -897,6 +964,7 @@ impl Default for AppConfig {
             clean_view_osd: false,
             per_page_layouts: false,
             multi_window: false,
+            access: AccessConfig::default(),
             cameras: Vec::new(),
         }
     }
@@ -1544,6 +1612,12 @@ impl AppConfig {
         if self.version == 0 {
             self.version = CONFIG_VERSION;
         }
+        // The idle window is a number of minutes on a slider. A hand-edited
+        // file could ask for zero - an immediate relock - or for years; both
+        // are outside what the settings can show, so bring them back to the
+        // one range the slider offers. No PIN means the value is never read,
+        // but normalising it here keeps a later switch from inheriting nonsense.
+        self.access.timeout_minutes = self.access.timeout_minutes.clamp(1, 240);
         // A phone has no second window and no switch to ask for one, so a
         // configuration brought over from a desktop must not carry the window
         // flag into a platform with nowhere to put a second viewport. Per-page
@@ -1938,6 +2012,46 @@ fn keep_previous(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A configuration written before the PIN gate existed has no `access`
+    /// key. It must come back with the gate off - not with a PIN, and not with
+    /// a changed session - so an upgrade changes nothing for the viewer.
+    #[test]
+    fn access_defaults_to_off_for_old_configurations() {
+        let legacy = AppConfig::from_json(r#"{"version":1,"groups":[],"cameras":[]}"#).unwrap();
+        assert!(legacy.access.pin.is_none());
+        assert_eq!(legacy.access.mode, SessionMode::Session);
+        assert_eq!(legacy.access.timeout_minutes, 15);
+    }
+
+    #[test]
+    fn an_access_record_survives_a_save_and_load() {
+        let mut config = AppConfig::default();
+        config.access.pin = Some(crate::access::set_pin("4821").unwrap());
+        config.access.mode = SessionMode::Timeout;
+        config.access.timeout_minutes = 30;
+        let path = std::env::temp_dir().join(format!("xgview-access-{}.json", crate::model::new_id()));
+        config.save(&path).unwrap();
+        let restored = AppConfig::load(&path).unwrap();
+        let record = restored.access.pin.as_ref().expect("the PIN comes back");
+        assert!(crate::access::verify_pin("4821", record));
+        assert!(!crate::access::verify_pin("4822", record));
+        assert_eq!(restored.access.mode, SessionMode::Timeout);
+        assert_eq!(restored.access.timeout_minutes, 30);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(previous_path(&path));
+    }
+
+    #[test]
+    fn a_wild_timeout_is_brought_back_to_the_slider_range() {
+        let mut config = AppConfig::default();
+        config.access.timeout_minutes = 0;
+        config.normalize();
+        assert_eq!(config.access.timeout_minutes, 1);
+        config.access.timeout_minutes = u32::MAX;
+        config.normalize();
+        assert_eq!(config.access.timeout_minutes, 240);
+    }
 
     /// A configuration written before custom grids existed has no slots; it
     /// must come back with four empty ones and keep the preset it had.

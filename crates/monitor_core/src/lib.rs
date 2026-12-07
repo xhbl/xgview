@@ -34,9 +34,12 @@
 //!   that say which restarts are worth making.
 //! * [`sealed`]     – the configuration sealed with a passphrase for the trip to
 //!   another machine, against it in clear for the machine that owns it.
+//! * [`access`]     – the PIN that gates settings, zoom and recording, stored
+//!   as a salted hash rather than digits.
 //! * [`vitals`]     – memory, processor load and the operating system, for the
 //!   About page.
 
+pub mod access;
 pub mod audio;
 pub mod autostart;
 pub mod blackout;
