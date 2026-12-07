@@ -1801,7 +1801,7 @@ impl XgViewApp {
     /// A secondary window uses that to bring the wall forward: the panel is
     /// drawn there, and opening it on a window the viewer cannot see would be
     /// pointless.
-    pub(super) fn panel_keys(&mut self, settings: bool, devices: bool) -> bool {
+    pub(super) fn panel_keys(&mut self, settings: bool, devices: bool, surface: SurfaceKind) -> bool {
         let dialog_open = self.dialog_open_for_panels();
         let mut opened = false;
         // The layout picker is a modal of its own, and it owns the keys while
@@ -1811,7 +1811,9 @@ impl XgViewApp {
                 self.show_settings = false;
             } else {
                 let tab = self.settings_tab;
-                opened |= self.open_settings(tab, SurfaceKind::Wall);
+                // The prompt follows the key press; the panel itself still
+                // opens on the wall, which the caller then raises.
+                opened |= self.open_settings(tab, surface);
             }
         }
         if devices && !dialog_open && !self.layout_picker.is_open() && !self.portrait_aspect_picker.is_open() && !self.combined_info_picker.is_open() {
@@ -1820,7 +1822,7 @@ impl XgViewApp {
             } else {
                 // Opened from the keyboard, so there is no button to hand the
                 // focus back to when it closes.
-                opened |= self.open_discovery(SurfaceKind::Wall, None);
+                opened |= self.open_discovery(surface, None);
             }
         }
         opened
@@ -1843,7 +1845,7 @@ impl XgViewApp {
         // On the wall the panel is already on the screen in front; only a
         // secondary window needs the wall brought forward, and it asks for that
         // from its own key handler.
-        if self.panel_keys(keys.settings, keys.devices) {
+        if self.panel_keys(keys.settings, keys.devices, surface.kind) {
             surface.raise_wall(self);
         }
         // The layout picker is a modal of its own, like the settings and the

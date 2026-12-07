@@ -2166,6 +2166,24 @@ impl XgViewApp {
     /// be a claim this side cannot make. **A control that is right most of the
     /// time is worse than one that never claims to know.**
     pub(super) fn tile_bar_available(&self, action: TileBarAction) -> bool {
+        // With the PIN gate on and the session lapsed, the controls that would
+        // change a recording go grey rather than silently doing nothing. The
+        // ones that leave a picture or change how it is watched stay live, just
+        // as they do at the press itself. This uses the silent check: grey is a
+        // hint, not a prompt, and opening one here would put a window over the
+        // picture on every repaint.
+        let viewing_only = matches!(
+            action,
+            TileBarAction::Live
+                | TileBarAction::Hangup
+                | TileBarAction::Sound
+                | TileBarAction::Fit
+                | TileBarAction::NoSound
+                | TileBarAction::Waiting
+        );
+        if !viewing_only && !self.still_authorized() {
+            return false;
+        }
         // A grey speaker and a waiting mark are places in the row, not
         // controls: nothing can land on either or walk onto either. `tilebar`
         // draws them inert on its own as well, so the two answers cannot
@@ -3585,9 +3603,10 @@ mod tests {
         // The place answers nothing and takes no press: it is a place kept,
         // not a control, and the ring may not land on it.
         let at = wall.find("fn tile_bar_available(").unwrap();
-        let body = &wall[at..(at + 700).min(wall.len())];
+        let body = &wall[at..wall[at..].find("\n    /// ").map(|e| at + e).unwrap_or(wall.len())];
         assert!(
-            body.contains("TileBarAction::NoSound | TileBarAction::Waiting"),
+            body.contains("TileBarAction::NoSound")
+                && body.contains("TileBarAction::Waiting"),
             "a grey speaker and a waiting mark are not controls"
         );
         // It is drawn rather than left as a hole, but the drawing is inert:

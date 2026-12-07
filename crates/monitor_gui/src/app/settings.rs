@@ -862,6 +862,9 @@ impl XgViewApp {
             });
 
         ui.add_space(theme::space::L);
+        dirty |= self.settings_access_section(ui);
+
+        ui.add_space(theme::space::L);
         ui.label(RichText::new(monitor_i18n::tr("settings-actions")).strong());
         // Two actions that end the session. Exit leaves at once — a viewer that
         // pressed it has read the label. Reboot is behind a confirmation window:
@@ -897,6 +900,91 @@ impl XgViewApp {
             self.system_confirm.from = from;
         }
 
+        dirty
+    }
+
+    /// The access-control section on the System tab.
+    ///
+    /// The whole section turns on from one box on its title row. Everything
+    /// below that row is drawn only when a PIN exists: an off switch should
+    /// not show a viewer what they cannot yet use, and a disabled row left
+    /// visible would only be a promise of a setting they have not unlocked.
+    /// The box itself is the PIN's presence - there is no second flag to keep
+    /// in step with it.
+    fn settings_access_section(&mut self, ui: &mut egui::Ui) -> bool {
+        let mut dirty = false;
+        ui.label(RichText::new(monitor_i18n::tr("settings-access")).strong());
+        let enabled = self.config.access.pin.is_some();
+        let mut checked = enabled;
+        ui.horizontal(|ui| {
+            // Push the box to the right end of the title row, the way the
+            // other settings put a control after their label.
+            ui.add_space(ui.available_width() - 90.0);
+            // Labelled so the remote's ring names what it is standing on;
+            // the title to the left is text, not a widget it can reach.
+            let box_ = self.nav.tracked(
+                ui.checkbox(&mut checked, monitor_i18n::tr("settings-access-enable")),
+            );
+            if box_.clicked() {
+                if checked && !enabled {
+                    // Turning on asks for a new PIN at once. Nothing is
+                    // written until the window confirms, so cancelling it
+                    // leaves the box unchecked and the viewer untouched.
+                    self.pin_setup.open(PinSetup::new(PinSetupKind::Create));
+                } else if !checked && enabled {
+                    // Turning off needs the current PIN even though the
+                    // settings panel is already authorized: this is a
+                    // confirmation, not an entrance.
+                    self.require_pin_confirm(PendingIntent::DisableAccess);
+                }
+            }
+        });
+        ui.label(RichText::new(monitor_i18n::tr("settings-access-hint"))
+            .small().color(theme::TEXT_DIM));
+
+        if !enabled {
+            return dirty;
+        }
+
+        ui.add_space(theme::space::XS);
+        ui.horizontal(|ui| {
+            if self.nav.tracked(ui.button(monitor_i18n::tr("settings-change-pin"))).clicked() {
+                self.require_pin_confirm(PendingIntent::ChangePin);
+            }
+        });
+
+        ui.add_space(theme::space::XS);
+        let mut mode = self.config.access.mode;
+        for (candidate, label) in [
+            (monitor_core::config::SessionMode::Session, "settings-mode-session"),
+            (monitor_core::config::SessionMode::Timeout, "settings-mode-timeout"),
+            (monitor_core::config::SessionMode::Remembered, "settings-mode-remembered"),
+        ] {
+            let radio = self.nav.tracked(
+                ui.radio_value(&mut mode, candidate, monitor_i18n::tr(label)),
+            );
+            if radio.clicked() && mode == candidate {
+                self.config.access.mode = mode;
+                dirty = true;
+            }
+        }
+
+        if self.config.access.mode == monitor_core::config::SessionMode::Timeout {
+            let mut minutes = self.config.access.timeout_minutes;
+            let slider = self.nav.tracked(
+                ui.add(egui::Slider::new(&mut minutes, 1..=240)
+                    .text(monitor_i18n::tr("settings-timeout"))),
+            );
+            if slider.changed() {
+                self.config.access.timeout_minutes = minutes;
+                dirty = true;
+            }
+        }
+
+        ui.add_space(theme::space::XS);
+        if self.nav.tracked(ui.button(monitor_i18n::tr("settings-lock-now"))).clicked() {
+            self.lock_access();
+        }
         dirty
     }
 

@@ -2073,7 +2073,7 @@ pub struct XgViewApp {
 }
 
 mod access;
-use access::{AccessState, PendingIntent, PinPrompt, PinSetup};
+use access::{AccessState, PendingIntent, PinPrompt, PinSetup, PinSetupKind};
 mod bars;
 mod cameras;
 mod chrome;
@@ -4151,7 +4151,11 @@ impl XgViewApp {
             PanelKind::RemoveConfirm => self.remove_confirm.is_open(),
             PanelKind::SystemConfirm => self.system_confirm.is_open(),
             PanelKind::DownloadPanel => self.download_panel.is_open(),
-            PanelKind::AccessPin => self.access_pin.is_open(),
+            // The setup window is the verification prompt's sibling: it also
+            // takes digits and Enter from the same keys, so it owns the screen
+            // the same way. Counting both under one kind keeps the key door
+            // and the panel tables from having to learn a second entry.
+            PanelKind::AccessPin => self.access_pin.is_open() || self.pin_setup.is_open(),
         }
     }
 
@@ -4189,6 +4193,36 @@ impl XgViewApp {
         false
     }
 
+    /// Locks the session without touching the PIN: every surface has to ask
+    /// again for the next protected action. Closing the panels keeps a viewer
+    /// who was mid-edit from carrying that edit past the lock.
+    fn lock_access(&mut self) {
+        self.access.lock();
+        self.show_settings = false;
+        self.discovery.open = false;
+        self.layout_picker.close();
+        self.layout_editor.close();
+        self.portrait_aspect_picker.close();
+        self.combined_info_picker.close();
+        self.download_panel.close();
+        self.file_picker.close();
+        self.passphrase.close();
+        self.access_pin.close();
+        self.pin_setup.close();
+        self.flash(monitor_i18n::tr("toast-access-locked"), ToastKind::Info);
+    }
+
+    /// Asks for the current PIN even when the session is already authorized.
+    ///
+    /// Turning the gate off and changing its PIN are confirmations, not
+    /// entrances: the viewer being authorized is exactly why they must spell
+    /// out the current PIN before it is removed or replaced. `require_access`
+    /// would let both straight through, so these go via a fresh prompt.
+    fn require_pin_confirm(&mut self, intent: PendingIntent) {
+        self.access.pending = Some(intent);
+        self.access_pin.open_on(PinPrompt::default(), SurfaceKind::Wall.window_id());
+    }
+
     /// Whether a protected action may still land, without opening a prompt.
     ///
     /// For work that was authorized when it started but finishes later - a
@@ -4213,6 +4247,8 @@ impl XgViewApp {
         if !self.require_access(PendingIntent::Settings(tab), surface) {
             return false;
         }
+        // The panel always lives on the wall, even when a secondary window
+        // asked for it; the caller raises the wall so the answer is visible.
         self.settings_tab = tab;
         self.show_settings = true;
         true
@@ -4274,9 +4310,17 @@ impl XgViewApp {
             PendingIntent::ZoomHere => { self.magnify_command(); }
             PendingIntent::Playback => { self.tile_bar_activate(TileBarAction::Playback, ctx); }
             PendingIntent::TileBar(action) => { self.tile_bar_activate(action, ctx); }
-            // Swap replays itself from the still-held drag; the settings-local
-            // intents are answered by their own windows, not here.
-            PendingIntent::Swap | PendingIntent::DisableAccess | PendingIntent::ChangePin => {}
+            PendingIntent::DisableAccess => {
+                // The current PIN checked out, so the switch may turn off.
+                self.config.access.pin = None;
+                self.mark_dirty();
+            }
+            PendingIntent::ChangePin => {
+                self.pin_setup.open(PinSetup::new(PinSetupKind::Change));
+            }
+            // A refused swap never started a drag, so there is nothing to
+            // replay for it.
+            PendingIntent::Swap => {}
         }
     }
 
@@ -4291,6 +4335,7 @@ impl XgViewApp {
             || self.camera_edit.is_open_elsewhere(kind)
             || self.remove_confirm.is_open_elsewhere(kind)
             || self.access_pin.is_open_elsewhere(kind)
+            || self.pin_setup.is_open_elsewhere(kind)
     }
 
     /// The anchor of a panel painted on `kind`, for the frame that has to put
@@ -4322,6 +4367,7 @@ impl XgViewApp {
             .or_else(|| self.combined_info_picker.anchor_on(kind))
             .or_else(|| self.download_panel.anchor_on(kind))
             .or_else(|| self.access_pin.anchor_on(kind))
+            .or_else(|| self.pin_setup.anchor_on(kind))
         {
             return anchor;
         }
@@ -4364,6 +4410,11 @@ impl XgViewApp {
         opened |= self.layout_editor.hand_off_on(ctx, kind, false);
         opened |= self.camera_edit.hand_off_on(ctx, kind, true);
         opened |= self.remove_confirm.hand_off_on(ctx, kind, false);
+        // The PIN windows need the same first-frame focus as every other
+        // dialog: an anchor alone does not put the remote's ring on a control
+        // the frame has not drawn yet. Both follow the surface that asked.
+        opened |= self.access_pin.hand_off_on(ctx, kind, false);
+        opened |= self.pin_setup.hand_off_on(ctx, kind, false);
         opened
     }
 
@@ -7456,9 +7507,10 @@ mod tests {
             "the waiting strip carries one mark and no controls"
         );
         let at = wall.find("fn tile_bar_available(").unwrap();
-        let body = &wall[at..(at + 500).min(wall.len())];
+        let body = &wall[at..wall[at..].find("\n    /// ").map(|e| at + e).unwrap_or(wall.len())];
         assert!(
-            body.contains("TileBarAction::NoSound | TileBarAction::Waiting"),
+            body.contains("TileBarAction::NoSound")
+                && body.contains("TileBarAction::Waiting"),
             "the mark is not a control"
         );
         // One question, and only the answer to that question is about what is

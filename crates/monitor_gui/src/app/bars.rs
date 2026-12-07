@@ -25,6 +25,7 @@ struct PortraitEndPaint {
     fullscreen: Response,
     back: Option<Response>,
     aspect: Option<Response>,
+    lock: Option<Response>,
 }
 
 /// The landscape bar's name, separator and standard layout buttons, as
@@ -65,6 +66,9 @@ struct ToolbarEndPaint {
     fullscreen: Response,
     settings: Response,
     devices: Response,
+    /// The lock button, drawn only while the PIN gate is on: a viewer who has
+    /// not set a PIN has nothing to lock.
+    lock: Option<Response>,
 }
 
 /// The orientation button, as painted. Its name travels with the response so
@@ -200,7 +204,13 @@ impl XgViewApp {
             fullscreen,
             back: None,
             aspect: None,
+            lock: None,
         };
+        if self.config.access.pin.is_some() {
+            let lock = icons::button(ui, Icon::Close, false, &monitor_i18n::tr("toolbar-lock-tip"));
+            paint.items.push((lock.id, lock.rect));
+            paint.lock = Some(lock);
+        }
         if self.scheduler.is_zoomed() {
             let back = icons::button(
                 ui,
@@ -235,6 +245,7 @@ impl XgViewApp {
             fullscreen,
             back,
             aspect,
+            lock,
         } = paint;
         items.extend(drawn);
         self.name(
@@ -262,6 +273,12 @@ impl XgViewApp {
                     self.portrait_aspect_picker.from =
                         (!aspect.clicked_by(egui::PointerButton::Primary)).then_some(aspect.id);
                 }
+            }
+        }
+        if let Some(lock) = lock {
+            self.name(&lock, "toolbar-lock");
+            if lock.clicked() {
+                self.lock_access();
             }
         }
     }
@@ -793,16 +810,18 @@ impl XgViewApp {
         );
         let settings = icons::button(ui, Icon::Gear, self.show_settings, &monitor_i18n::tr("toolbar-settings-tip"));
         let devices = icons::button(ui, Icon::Plus, self.discovery.open, &monitor_i18n::tr("toolbar-add-devices-tip"));
-        ToolbarEndPaint {
-            items: vec![
-                (fullscreen.id, fullscreen.rect),
-                (settings.id, settings.rect),
-                (devices.id, devices.rect),
-            ],
-            fullscreen,
-            settings,
-            devices,
+        let lock = self.config.access.pin.is_some().then(|| {
+            icons::button(ui, Icon::Close, false, &monitor_i18n::tr("toolbar-lock-tip"))
+        });
+        let mut items = vec![
+            (fullscreen.id, fullscreen.rect),
+            (settings.id, settings.rect),
+            (devices.id, devices.rect),
+        ];
+        if let Some(lock) = &lock {
+            items.push((lock.id, lock.rect));
         }
+        ToolbarEndPaint { items, fullscreen, settings, devices, lock }
     }
 
     /// Register the last landscape controls and consume their clicks.
@@ -817,6 +836,7 @@ impl XgViewApp {
             fullscreen,
             settings,
             devices,
+            lock,
         } = paint;
         items.extend(drawn);
         self.name(
@@ -846,6 +866,12 @@ impl XgViewApp {
                 // program, so it must not appear to move it here either.
                 let from = (!devices.clicked_by(egui::PointerButton::Primary)).then_some(devices.id);
                 self.open_discovery(SurfaceKind::Wall, from);
+            }
+        }
+        if let Some(lock) = lock {
+            self.name(&lock, "toolbar-lock");
+            if lock.clicked() {
+                self.lock_access();
             }
         }
     }

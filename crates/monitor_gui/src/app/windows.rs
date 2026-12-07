@@ -514,6 +514,37 @@ impl XgViewApp {
         );
     }
 
+    /// Writes the PIN just entered in the setup window.
+    ///
+    /// Returns whether the window should close: a well-formed pair of copies
+    /// is stored as a fresh salted hash and the session is authorized, since
+    /// the viewer has just proved they know the new PIN. A bad pair stays up
+    /// with an error and nothing is written.
+    pub(super) fn commit_pin_setup(&mut self) -> bool {
+        let (first, second) = self.pin_setup.payload.as_ref()
+            .map(|p| (p.first.clone(), p.second.clone()))
+            .unwrap_or_default();
+        if monitor_core::access::valid_pin(&first).is_err() {
+            if let Some(setup) = self.pin_setup.payload.as_mut() {
+                setup.error = Some(monitor_i18n::tr("pin-set-error-short"));
+            }
+            return false;
+        }
+        if first != second {
+            if let Some(setup) = self.pin_setup.payload.as_mut() {
+                setup.error = Some(monitor_i18n::tr("pin-set-error-mismatch"));
+            }
+            return false;
+        }
+        let Ok(record) = monitor_core::access::set_pin(&first) else {
+            return false;
+        };
+        self.config.access.pin = Some(record);
+        self.access.authorize(Instant::now());
+        self.mark_dirty();
+        true
+    }
+
     /// The window that writes a new PIN. Changing one is only reached after a
     /// verification, so `kind` records whether a current PIN was needed.
     pub(super) fn pin_setup_window(&mut self, ctx: &egui::Context) -> Answer {
@@ -567,10 +598,10 @@ impl XgViewApp {
                     }
                 });
                 app.nav.close();
-                let _ = setup.kind;
-                if confirm {
-                    Answer::CLOSE_CHANGED
-                } else if leave {
+                if confirm && app.commit_pin_setup() {
+                    return Answer::CLOSE_CHANGED;
+                }
+                if leave {
                     Answer::CLOSE
                 } else {
                     Answer::STAY

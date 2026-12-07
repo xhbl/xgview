@@ -1856,6 +1856,22 @@ impl XgViewApp {
                                         self.toggle_window_fullscreen(ui.ctx(), window);
                                     }
                                     items.push((fullscreen.id, fullscreen.rect));
+                                    // The same lock as the wall's bar, next to
+                                    // full screen. Only drawn while a PIN is
+                                    // set; locking works on every surface.
+                                    if self.config.access.pin.is_some() {
+                                        let lock = icons::button(
+                                            ui,
+                                            Icon::Close,
+                                            false,
+                                            &monitor_i18n::tr("toolbar-lock-tip"),
+                                        );
+                                        self.name(&lock, "toolbar-lock");
+                                        items.push((lock.id, lock.rect));
+                                        if lock.clicked() {
+                                            self.lock_access();
+                                        }
+                                    }
                                 });
                                 self.name(&more, "toolbar-layout-more");
                                 items.push((more.id, more.rect));
