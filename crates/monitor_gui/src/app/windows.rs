@@ -406,6 +406,38 @@ impl XgViewApp {
         .changed
     }
 
+    /// Checks what has been typed against the stored PIN.
+    ///
+    /// Both the keypad's confirm key and the keyboard's Enter come here, so a
+    /// wrong guess has the same result whichever way it was entered. Returns
+    /// whether the prompt should close: a good PIN authorizes the run and hands
+    /// the original intent to the frame's replay; a wrong one stays up with an
+    /// error, and a cooldown refuses even a correct guess until it ends.
+    pub(super) fn try_verify_pin(&mut self) -> bool {
+        if self.access.cooling_down(Instant::now()) {
+            return false;
+        }
+        let entered = self.access_pin.payload.as_ref()
+            .map(|p| p.entered.clone()).unwrap_or_default();
+        let record = self.config.access.pin.clone();
+        let ok = record.as_ref().is_some_and(|r| monitor_core::access::verify_pin(&entered, r));
+        if ok {
+            self.access.authorize(Instant::now());
+            self.access_granted = self.access.pending.take();
+            return true;
+        }
+        self.access.failed(Instant::now());
+        if let Some(prompt) = self.access_pin.payload.as_mut() {
+            prompt.entered.clear();
+            prompt.error = Some(if self.access.cooling_down(Instant::now()) {
+                monitor_i18n::tr("pin-cooldown")
+            } else {
+                monitor_i18n::tr("pin-wrong")
+            });
+        }
+        false
+    }
+
     /// The PIN prompt. Twelve keys in three rows of four: digits 1-9, a delete
     /// key, 0, then confirm on the last row. A remote walks them with the arrow
     /// keys; a keyboard types digits, Backspace, Enter and Escape through
@@ -474,31 +506,8 @@ impl XgViewApp {
                 if cancelled {
                     return Answer::CLOSE;
                 }
-                if verify {
-                    // A cooldown is a pause, not a ban: refuse guesses until
-                    // it ends, without closing the prompt or losing intent.
-                    if app.access.cooling_down(Instant::now()) {
-                        return Answer::STAY;
-                    }
-                    // Check against the stored record. A wrong guess keeps the
-                    // prompt up with its error; a good one authorizes the run
-                    // and hands the intent to the frame's replay.
-                    let record = app.config.access.pin.clone();
-                    let ok = record.as_ref().is_some_and(|r| {
-                        monitor_core::access::verify_pin(&prompt.entered, r)
-                    });
-                    if ok {
-                        app.access.authorize(Instant::now());
-                        app.access_granted = app.access.pending.take();
-                        return Answer::CLOSE_CHANGED;
-                    }
-                    app.access.failed(Instant::now());
-                    prompt.entered.clear();
-                    prompt.error = Some(if app.access.cooling_down(Instant::now()) {
-                        monitor_i18n::tr("pin-cooldown")
-                    } else {
-                        monitor_i18n::tr("pin-wrong")
-                    });
+                if verify && app.try_verify_pin() {
+                    return Answer::CLOSE_CHANGED;
                 }
                 Answer::STAY
             },
@@ -583,7 +592,7 @@ fn intent_label(intent: &PendingIntent) -> String {
     let key = match intent {
         PendingIntent::Settings(_) => "pin-why-settings",
         PendingIntent::Devices => "pin-why-devices",
-        PendingIntent::LayoutPicker(_) => "pin-why-layout",
+        PendingIntent::LayoutPicker(_) | PendingIntent::SetLayout(_) => "pin-why-layout",
         PendingIntent::ZoomChannel(_) | PendingIntent::ZoomHere => "pin-why-zoom",
         PendingIntent::Playback | PendingIntent::TileBar(_) => "pin-why-recording",
         PendingIntent::Swap => "pin-why-swap",

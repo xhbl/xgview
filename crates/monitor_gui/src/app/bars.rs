@@ -256,11 +256,12 @@ impl XgViewApp {
             if aspect.clicked() {
                 if self.portrait_aspect_picker.is_open() {
                     self.portrait_aspect_picker.close();
-                } else {
-                    self.portrait_aspect_picker.open(());
+                } else if self.open_picker(SurfaceKind::Wall, true) {
+                    // It writes a per-camera fit, so opening it needs the gate;
+                    // only a successful open is worth pointing the ring at.
+                    self.portrait_aspect_picker.from =
+                        (!aspect.clicked_by(egui::PointerButton::Primary)).then_some(aspect.id);
                 }
-                self.portrait_aspect_picker.from =
-                    (!aspect.clicked_by(egui::PointerButton::Primary)).then_some(aspect.id);
             }
         }
     }
@@ -828,17 +829,24 @@ impl XgViewApp {
         }
         self.name(&settings, "toolbar-settings");
         if settings.clicked() {
-            self.show_settings = !self.show_settings;
+            if self.show_settings {
+                self.show_settings = false;
+            } else {
+                let tab = self.settings_tab;
+                self.open_settings(tab, SurfaceKind::Wall);
+            }
         }
         self.name(&devices, "toolbar-add-devices");
         if devices.clicked() {
-            self.discovery.open = !self.discovery.open;
-            // Only for a press that came from the keyboard or a remote:
-            // a pointer does not move the focus anywhere else in this
-            // program, so it must not appear to move it here either.
-            self.discovery.from = (self.discovery.open
-                && !devices.clicked_by(egui::PointerButton::Primary))
-            .then_some(devices.id);
+            if self.discovery.open {
+                self.discovery.open = false;
+            } else {
+                // Only for a press that came from the keyboard or a remote:
+                // a pointer does not move the focus anywhere else in this
+                // program, so it must not appear to move it here either.
+                let from = (!devices.clicked_by(egui::PointerButton::Primary)).then_some(devices.id);
+                self.open_discovery(SurfaceKind::Wall, from);
+            }
         }
     }
 
@@ -862,8 +870,7 @@ impl XgViewApp {
         self.name(&link, "about-author-name");
         self.status_author = Some(link.id);
         if link.clicked() {
-            self.show_settings = true;
-            self.settings_tab = SettingsTab::About;
+            self.open_settings(SettingsTab::About, SurfaceKind::Wall);
         }
         self.nav.close();
     }

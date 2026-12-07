@@ -19,6 +19,12 @@ const ZOOM_PARK_GRACE: Duration = Duration::from_secs(10);
 
 impl XgViewApp {
     pub(super) fn set_layout(&mut self, layout: GridLayout) {
+        // Every route to a layout - digits, toolbar, picker, settings - lands
+        // here, so one check covers them all. Replayed actions arrive with the
+        // session already authorized and pass straight through.
+        if !self.require_access(PendingIntent::SetLayout(layout), SurfaceKind::Wall) {
+            return;
+        }
         // The scope follows the per-page switch: with it on a press belongs to
         // the page on screen, with it off every page follows the same grid.
         let scope = if self.config.per_page_layouts(false) {
@@ -461,6 +467,8 @@ impl XgViewApp {
     }
 
     pub(super) fn zoom_to(&mut self, index: usize) {
+        // Leaving magnification is free; entering it is a protected action.
+        // The toggle below decides which this is, so the guard sits after it.
         // A double press toggles, the way Enter does: the magnified viewport
         // goes back to the grid, and any other one is magnified in its place.
         // On Android a window has no surface to magnify into, so the double
@@ -473,6 +481,12 @@ impl XgViewApp {
         if self.scheduler.zoom() == Some(index) {
             self.zoom_out();
         } else {
+            // Entering the magnified view is protected; leaving it above is
+            // not. The owner follows the surface whose tile was pressed.
+            let surface = self.window_view.map(SurfaceKind::Window).unwrap_or(SurfaceKind::Wall);
+            if !self.require_access(PendingIntent::ZoomChannel(index), surface) {
+                return;
+            }
             // Another camera's picture is a different camera's recordings.
             // Stop this one first: `take_zoom_from` only ends playback when
             // ownership changes, and switching channels on the same surface

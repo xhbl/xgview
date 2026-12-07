@@ -829,6 +829,12 @@ impl XgViewApp {
     /// recording on it belong to the screen that took them, so a press with a
     /// window in front says where to do it rather than doing it there.
     pub(super) fn magnify_command(&mut self) {
+        // Entering magnification is protected. The owner follows whichever
+        // surface pressed Enter, so a window's prompt stays in that window.
+        let surface = self.window_view.map(SurfaceKind::Window).unwrap_or(SurfaceKind::Wall);
+        if !self.require_access(PendingIntent::ZoomHere, surface) {
+            return;
+        }
         // On the desktop a window can hold the one magnification itself: the
         // picture is drawn in this viewport by the same grid the wall uses.
         // Android has no per-window surface, so there the key still points the

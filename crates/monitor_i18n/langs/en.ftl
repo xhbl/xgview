@@ -756,3 +756,4 @@ pin-set-title = Set PIN
 pin-set-hint = Digits only, at least four. To recover a forgotten PIN, remove the access.pin entry from the configuration file.
 pin-set-new = New PIN
 pin-set-again = Repeat PIN
+pin-expired = Session expired; the change was not applied

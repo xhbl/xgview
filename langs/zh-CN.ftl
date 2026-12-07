@@ -700,3 +700,4 @@ pin-set-title = 设置 PIN
 pin-set-hint = 纯数字，至少 4 位。忘记 PIN 时需手工删除配置文件中的 access.pin 段恢复。
 pin-set-new = 新 PIN
 pin-set-again = 再输一次
+pin-expired = 会话已过期，更改未生效

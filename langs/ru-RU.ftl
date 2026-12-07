@@ -698,3 +698,4 @@ pin-set-title = Установить PIN
 pin-set-hint = Только цифры, не менее четырёх. Если PIN забыт, удалите раздел access.pin из файла настроек.
 pin-set-new = Новый PIN
 pin-set-again = Повторите PIN
+pin-expired = Сессия истекла; изменение не применено

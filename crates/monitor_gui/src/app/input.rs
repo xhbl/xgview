@@ -338,6 +338,12 @@ impl XgViewApp {
                 actions.click_pos = None;
                 actions.double_click_pos = None;
                 if let Some((_, target)) = drag.target {
+                    // The session can expire between the first press and this
+                    // release. Check again before writing the order. A refused
+                    // check here opens the prompt but leaves the wall as it was.
+                    if !self.require_access(PendingIntent::Swap, drag.surface) {
+                        return;
+                    }
                     if self.scheduler.swap_channels(drag.source, target) {
                         // Both the wall and the settings list read this one
                         // order. Writing ids now also lets a later camera
@@ -373,6 +379,12 @@ impl XgViewApp {
         let Some(source) = view.cells.get(cell).copied().flatten() else {
             return;
         };
+        // Moving a camera changes the order every surface reads, so a drag
+        // cannot even start until the gate has passed. A refused start leaves
+        // no drag behind for the release to commit.
+        if !self.require_access(PendingIntent::Swap, surface.kind) {
+            return;
+        }
         self.swap_drag = Some(SwapDrag {
             surface: surface.kind,
             source,
@@ -1795,15 +1807,21 @@ impl XgViewApp {
         // The layout picker is a modal of its own, and it owns the keys while
         // it is up: opening a panel behind it would stack two of them.
         if settings && !dialog_open && !self.layout_picker.is_open() && !self.portrait_aspect_picker.is_open() && !self.combined_info_picker.is_open() && !self.is_portrait() {
-            self.show_settings = !self.show_settings;
-            opened |= self.show_settings;
+            if self.show_settings {
+                self.show_settings = false;
+            } else {
+                let tab = self.settings_tab;
+                opened |= self.open_settings(tab, SurfaceKind::Wall);
+            }
         }
         if devices && !dialog_open && !self.layout_picker.is_open() && !self.portrait_aspect_picker.is_open() && !self.combined_info_picker.is_open() {
-            self.discovery.open = !self.discovery.open;
-            // Opened from the keyboard, so there is no button to hand the focus
-            // back to when it closes.
-            self.discovery.from = None;
-            opened |= self.discovery.open;
+            if self.discovery.open {
+                self.discovery.open = false;
+            } else {
+                // Opened from the keyboard, so there is no button to hand the
+                // focus back to when it closes.
+                opened |= self.open_discovery(SurfaceKind::Wall, None);
+            }
         }
         opened
     }
@@ -2554,6 +2572,51 @@ impl XgViewApp {
 
     pub(super) fn handle_keys_on(&mut self, surface: Surface) {
         let ctx = surface.ctx;
+        // The PIN prompt owns the keypad while it is up, on whichever surface
+        // asked for it. Digits build the PIN, Backspace removes one, Enter
+        // verifies and Escape cancels; every other key is spent here so a
+        // digit cannot also change a layout and an Escape cannot close a
+        // panel behind the prompt. This runs before the wall-only guard:
+        // a prompt owned by a window must be answered in that window's own
+        // context, where its widgets were drawn.
+        if self.access_pin.is_open_on(surface.kind) {
+            let digits = [
+                Key::Num0, Key::Num1, Key::Num2, Key::Num3, Key::Num4,
+                Key::Num5, Key::Num6, Key::Num7, Key::Num8, Key::Num9,
+            ];
+            let mut digit: Option<&str> = None;
+            let mut delete = false;
+            let mut confirm = false;
+            let mut cancel = false;
+            ctx.input_mut(|input| {
+                for (index, key) in digits.iter().enumerate() {
+                    if input.consume_key(egui::Modifiers::NONE, *key) {
+                        digit = Some(match index { 0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4", 5 => "5", 6 => "6", 7 => "7", 8 => "8", _ => "9" });
+                    }
+                }
+                delete = input.consume_key(egui::Modifiers::NONE, Key::Backspace);
+                confirm = input.consume_key(egui::Modifiers::NONE, Key::Enter);
+                cancel = input.consume_key(egui::Modifiers::NONE, Key::Escape);
+                // Spend the panel hotkeys too: F1 must not open settings
+                // behind the prompt, nor a layout digit be read a second time.
+                for key in [Key::F1, Key::F2, Key::F11, Key::Space] {
+                    input.consume_key(egui::Modifiers::NONE, key);
+                }
+            });
+            if let Some(prompt) = self.access_pin.payload.as_mut() {
+                if let Some(d) = digit { prompt.entered.push_str(d); }
+                if delete { prompt.entered.pop(); }
+                prompt.error = None;
+            }
+            if confirm {
+                self.try_verify_pin();
+            }
+            if cancel {
+                self.access.pending = None;
+                self.access_pin.close();
+            }
+            return;
+        }
         // A panel drawn on the wall has no copy in a secondary window. Its keys
         // are answered in the wall's context; letting a window step into one of
         // these branches would move the focus of a widget this context never

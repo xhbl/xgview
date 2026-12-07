@@ -4159,6 +4159,127 @@ impl XgViewApp {
         panels.iter().copied().any(|panel| self.panel_is(panel))
     }
 
+    /// The single decision behind every protected entrance.
+    ///
+    /// No PIN - or an already authorized session - passes straight through, so
+    /// a viewer who never enabled the gate pays nothing and sees no change.
+    /// Otherwise the intent is remembered, the prompt is opened on the surface
+    /// that asked, and `false` is returned: the caller must stop and leave the
+    /// action for the replay after the PIN checks out.
+    fn require_access(&mut self, intent: PendingIntent, surface: SurfaceKind) -> bool {
+        if self.config.access.pin.is_none() {
+            return true;
+        }
+        let mode = self.config.access.mode;
+        let timeout = Duration::from_secs(u64::from(self.config.access.timeout_minutes) * 60);
+        let now = Instant::now();
+        if self.access.authorized(mode, timeout, now) {
+            self.access.touched(now);
+            return true;
+        }
+        // Re-entry while the prompt is already up: keep the first intent, so
+        // a second press behind the window cannot replace what it was for.
+        if !self.access_pin.is_open() {
+            self.access.pending = Some(intent);
+            self.access_pin.open_on(PinPrompt::default(), surface.window_id());
+            if let Some(prompt) = self.access_pin.payload.as_mut() {
+                prompt.cooldown_secs = None;
+            }
+        }
+        false
+    }
+
+    /// Whether a protected action may still land, without opening a prompt.
+    ///
+    /// For work that was authorized when it started but finishes later - a
+    /// file import whose PBKDF2 runs in the background - a prompt now would be
+    /// too late: the viewer already gave the intent. A result arriving after
+    /// the session has ended is dropped instead, with one toast, never applied.
+    fn still_authorized(&self) -> bool {
+        if self.config.access.pin.is_none() {
+            return true;
+        }
+        let timeout = Duration::from_secs(u64::from(self.config.access.timeout_minutes) * 60);
+        self.access.authorized(self.config.access.mode, timeout, Instant::now())
+    }
+
+    /// Opens the settings panel on a tab, through the gate.
+    ///
+    /// Every route here - F1, the gear, the author link, a tab click - lands on
+    /// this one helper, so there is exactly one place to check the PIN. About
+    /// is no exception: it carries export and import buttons, and an import
+    /// replaces the whole configuration.
+    fn open_settings(&mut self, tab: SettingsTab, surface: SurfaceKind) -> bool {
+        if !self.require_access(PendingIntent::Settings(tab), surface) {
+            return false;
+        }
+        self.settings_tab = tab;
+        self.show_settings = true;
+        true
+    }
+
+    /// Opens the device window, through the gate. F2, the toolbar plus, and
+    /// the Cameras tab's add buttons all come through here.
+    fn open_discovery(&mut self, surface: SurfaceKind, from: Option<Id>) -> bool {
+        if !self.require_access(PendingIntent::Devices, surface) {
+            return false;
+        }
+        self.discovery.open = true;
+        self.discovery.from = from;
+        true
+    }
+
+    /// Opens the layout or portrait-aspect picker, through the gate.
+    ///
+    /// Both write configuration - a grid or a camera's fit - so a toolbar
+    /// button is no more free than a trip through settings. `owner` is the
+    /// window id when the button was on a secondary bar, `None` for the wall.
+    fn open_picker(&mut self, surface: SurfaceKind, portrait: bool) -> bool {
+        let owner = surface.window_id();
+        let intent = PendingIntent::LayoutPicker(owner);
+        if !self.require_access(intent, surface) {
+            return false;
+        }
+        if portrait {
+            self.portrait_aspect_picker.open_on((), owner);
+        } else {
+            self.layout_picker.open_on((), owner);
+            self.layout_picker_tab = None;
+        }
+        true
+    }
+
+    /// Carries out an intent whose PIN just checked out.
+    ///
+    /// The prompt closes before this runs, so the action is never taken while
+    /// a window still owns the keyboard, and the focus can go back to the
+    /// control that asked. Each arm calls the same helper the entrance does;
+    /// there is no second copy of what opening a panel means.
+    fn replay_granted(&mut self, ctx: &egui::Context) {
+        let Some(intent) = self.access_granted.take() else {
+            return;
+        };
+        match intent {
+            PendingIntent::Settings(tab) => { self.open_settings(tab, SurfaceKind::Wall); }
+            PendingIntent::Devices => { self.open_discovery(SurfaceKind::Wall, None); }
+            PendingIntent::LayoutPicker(owner) => {
+                self.open_picker(owner.map(SurfaceKind::Window).unwrap_or(SurfaceKind::Wall), false);
+            }
+            PendingIntent::SetLayout(layout) => {
+                // `set_layout` re-checks the gate; the session is authorized
+                // now, so it passes straight through.
+                self.set_layout(layout);
+            }
+            PendingIntent::ZoomChannel(index) => { self.zoom_to(index); }
+            PendingIntent::ZoomHere => { self.magnify_command(); }
+            PendingIntent::Playback => { self.tile_bar_activate(TileBarAction::Playback, ctx); }
+            PendingIntent::TileBar(action) => { self.tile_bar_activate(action, ctx); }
+            // Swap replays itself from the still-held drag; the settings-local
+            // intents are answered by their own windows, not here.
+            PendingIntent::Swap | PendingIntent::DisableAccess | PendingIntent::ChangePin => {}
+        }
+    }
+
     /// Whether a window a surface can paint is owned by another surface.
     /// The modals that can be opened from either place carry their owner
     /// themselves; asking them here keeps the keyboard guard and the frame's
@@ -4247,6 +4368,10 @@ impl XgViewApp {
     }
 
     fn end_frame(&mut self, ctx: &egui::Context, start: FrameStart, focus_before: Option<Id>) {
+        // A PIN that checked out during this frame carries its intent here:
+        // the prompt is already closed, so the action is taken with no window
+        // owning the keyboard and the focus can settle first.
+        self.replay_granted(ctx);
         // A panel that appears takes the remote's focus, once: without it the
         // arrows would go on walking the wall behind it, which is the one thing
         // a viewer cannot see happening. See `Handoff`.
@@ -8454,7 +8579,12 @@ mod tests {
             "a zoom dropped by normalize must reconcile audio as zoom_out does"
         );
         let at = paging.find("pub(super) fn zoom_to(").unwrap();
-        let body = &paging[at..(at + 1200).min(paging.len())];
+        // The gate was added at the head of this function and pushed the
+        // playback hand-off past the old 1200-byte window. Bound the assertion
+        // by the next function instead, so adding a comment can never move the
+        // line it is checking out of view.
+        let body = &paging[at..paging[at..].find("\n    pub(super) fn set_fullscreen")
+            .map(|e| at + e).unwrap_or(paging.len())];
         assert!(
             body.contains("self.leave_playback()"),
             "switching channels on one surface still ends its recording"
@@ -8754,7 +8884,11 @@ mod tests {
         let input = include_str!("input.rs");
         let input = &input[..input.find("#[cfg(test)]").unwrap_or(input.len())];
         let at = input.find("pub(super) fn handle_keys_on(").unwrap();
-        let body = &input[at..(at + 700).min(input.len())];
+        // The PIN prompt's key door was added at the head of this function.
+        // Bound by the next function rather than a byte count, so the remote
+        // guard stays checked however long the door above it grows.
+        let body = &input[at..input[at..].find("\n    pub(super) fn ")
+            .map(|e| at + e).unwrap_or(input.len())];
         assert!(
             body.contains("self.foreign_modal_is_up(surface.kind)"),
             "a window with its own form still answers its own keys"
@@ -9007,5 +9141,51 @@ mod tests {
             prune.contains("wanted_page < pages"),
             "pruning still closes windows whose page really is gone"
         );
+    }
+
+    /// Every entrance that can change the wall must pass the gate.
+    ///
+    /// The check is on source, not on a running app: a future entrance that
+    /// forgets `require_access` would otherwise pass every test and quietly
+    /// stay free. Each function is bounded by the next one so an edit at its
+    /// head cannot push the call out of a fixed byte window.
+    #[test]
+    fn every_protected_entrance_passes_the_pin_gate() {
+        let gates = [
+            ("mod.rs", "fn open_settings("),
+            ("mod.rs", "fn open_discovery("),
+            ("mod.rs", "fn open_picker("),
+            ("paging.rs", "fn set_layout("),
+            ("paging.rs", "fn zoom_to("),
+            ("screens.rs", "fn magnify_command("),
+            ("wall.rs", "fn tile_bar_activate("),
+            ("input.rs", "fn track_swap_drag("),
+            ("persist.rs", "fn poll_sealing("),
+        ];
+        let files: [(&str, &str); 5] = [
+            ("mod.rs", include_str!("mod.rs")),
+            ("paging.rs", include_str!("paging.rs")),
+            ("screens.rs", include_str!("screens.rs")),
+            ("wall.rs", include_str!("wall.rs")),
+            ("input.rs", include_str!("input.rs")),
+        ];
+        let persist = include_str!("persist.rs");
+        for (file, marker) in gates {
+            let source = if file == "persist.rs" { persist } else {
+                files.iter().find(|(name, _)| *name == file).map(|(_, text)| *text).unwrap()
+            };
+            let at = source.find(marker).unwrap_or_else(|| panic!("{marker} is missing"));
+            let rest = &source[at..];
+            let end = rest.find("\n    pub(super) fn ").or_else(|| rest.find("\n    fn "))
+                .unwrap_or(rest.len());
+            let body = &rest[..end];
+            // poll_sealing uses the non-prompting `still_authorized` for its
+            // late result; every other entrance uses `require_access`.
+            let expected = if file == "persist.rs" { "still_authorized" } else { "require_access" };
+            assert!(
+                body.contains(expected),
+                "{marker} in {file} must pass the gate"
+            );
+        }
     }
 }

@@ -61,11 +61,12 @@ impl XgViewApp {
         if mine {
             self.layout_picker.close();
         } else {
-            // `open` replaces the payload, so a picker held by the other bar
-            // is taken over without an intervening close. The target says
+            // A picker writes a layout, so opening it goes through the gate.
+            // `open` replaces the payload: a picker held by the other bar is
+            // taken over without an intervening close, and the target says
             // which bar paints it from the next frame on.
-            self.layout_picker.open_on((), owner);
-            self.layout_picker_tab = None;
+            let surface = owner.map(SurfaceKind::Window).unwrap_or(SurfaceKind::Wall);
+            self.open_picker(surface, false);
         }
         // Only for a press that came from the keyboard or a remote: a pointer
         // does not move the focus anywhere else in this program, so it must

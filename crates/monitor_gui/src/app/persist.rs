@@ -792,6 +792,14 @@ impl XgViewApp {
         match sealing {
             Sealing::Open { result, origin } => match result.try_recv() {
                 Ok(Ok(config)) => {
+                    // The dialog was opened under an authorized session; the
+                    // stretch finished after it. Do not write a configuration
+                    // the viewer is no longer allowed to change.
+                    if !self.still_authorized() {
+                        self.flash(monitor_i18n::tr("pin-expired"), ToastKind::Info);
+                        self.passphrase.close();
+                        return;
+                    }
                     let count = self.apply_import_config(config);
                     self.say_imported(count, &origin);
                     self.passphrase.close();
@@ -814,11 +822,17 @@ impl XgViewApp {
                 }
             },
             Sealing::Export { result, target } => match result.try_recv() {
-                Ok(Ok(written)) => match target {
-                    ExportTarget::File(path) => self.write_export_to(&path, &written),
-                    #[cfg(target_os = "android")]
-                    ExportTarget::Download(name) => self.write_download_export(name, &written),
-                },
+                Ok(Ok(written)) => {
+                    if !self.still_authorized() {
+                        self.flash(monitor_i18n::tr("pin-expired"), ToastKind::Info);
+                        return;
+                    }
+                    match target {
+                        ExportTarget::File(path) => self.write_export_to(&path, &written),
+                        #[cfg(target_os = "android")]
+                        ExportTarget::Download(name) => self.write_download_export(name, &written),
+                    }
+                }
                 Ok(Err(error)) => self.flash(
                     monitor_i18n::tr_args("toast-export-failed", &[("error", error.into())]),
                     ToastKind::Error,

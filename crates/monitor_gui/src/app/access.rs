@@ -15,6 +15,7 @@
 use std::time::{Duration, Instant};
 
 use monitor_core::config::SessionMode;
+use monitor_core::layout::GridLayout;
 
 use super::{SettingsTab, TileBarAction};
 
@@ -69,6 +70,7 @@ pub(super) enum PendingIntent {
     Settings(SettingsTab),
     Devices,
     LayoutPicker(Option<u64>),
+    SetLayout(GridLayout),
     ZoomChannel(usize),
     ZoomHere,
     Playback,

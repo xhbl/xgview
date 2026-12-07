@@ -2583,6 +2583,26 @@ impl XgViewApp {
     /// has to know where the focus stood when it was asked for.
     pub(super) fn tile_bar_activate(&mut self, action: TileBarAction, ctx: &egui::Context) {
         tracing::debug!(target: "xgview::app", ?action, "tile bar control pressed");
+        // Controls that only leave a picture or change how it is watched stay
+        // free. Everything else here writes configuration, moves a recording
+        // or saves one, so it goes through the gate. This one point covers the
+        // bar's buttons, its Enter press and every media key: all of them are
+        // converted into a `TileBarAction` before they reach here.
+        let free = matches!(
+            action,
+            TileBarAction::Live
+                | TileBarAction::Hangup
+                | TileBarAction::Sound
+                | TileBarAction::Fit
+                | TileBarAction::NoSound
+                | TileBarAction::Waiting
+        );
+        if !free {
+            let surface = self.window_view.map(SurfaceKind::Window).unwrap_or(SurfaceKind::Wall);
+            if !self.require_access(PendingIntent::TileBar(action), surface) {
+                return;
+            }
+        }
         match action {
             TileBarAction::Hangup => {
                 // A call is up, and its one control is the way out.
