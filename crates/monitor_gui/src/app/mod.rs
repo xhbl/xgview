@@ -1546,6 +1546,14 @@ pub struct XgViewApp {
     /// Whether the wall was blank on the last frame, so that going into and out
     /// of it is acted on once rather than on every frame of it.
     blackout_on: bool,
+    /// Whether this run is still behind the start-up PIN. The wall, the bars
+    /// and the secondary windows are not drawn until the PIN checks out; only
+    /// the verification keypad is. It is set once in `new` from the settings
+    /// and never written back to the configuration.
+    startup_locked: bool,
+    /// Whether the secondary windows were held back by the start-up lock and
+    /// must be restored once it clears.
+    startup_windows_pending: bool,
     /// Whether the persisted interface zoom has been handed to egui yet.
     ///
     /// egui starts every process at 1.0 and knows nothing of our configuration.
@@ -1642,6 +1650,15 @@ pub struct XgViewApp {
     /// the same frame is a no-op, and asking when the wall still has the focus
     /// is one too - so a short fixed wait covers both without a second rule.
     wall_to_front: Option<Instant>,
+    /// A start-up lock kept the secondary windows from being created until
+    /// the PIN passed. They are made on a later frame than the wall, and a
+    /// window created later sits above one created earlier in Windows, so the
+    /// wall ends up covered even though it still holds the keyboard focus.
+    /// `Focus` cannot fix that: egui ignores it for a window that already has
+    /// focus. The time is when the windows were restored; once they have been
+    /// made and settled, a level pulse lifts the wall back above them.
+    #[cfg(windows)]
+    wall_raise_after: Option<Instant>,
     /// F11 arrived in a secondary window. The window is taken out of
     /// `self.windows` while it paints, so its own key handler applies the toggle
     /// to the window it still holds once the shared key pipeline returns.
@@ -2475,6 +2492,8 @@ impl XgViewApp {
             discovery,
             blackout: crate::blackout::BlackoutState::new(),
             blackout_on: false,
+            startup_locked: false,
+            startup_windows_pending: false,
             zoom_restored: false,
             accept_zoom: false,
             slide: Slide::default(),
@@ -2491,6 +2510,8 @@ impl XgViewApp {
             come_forward: false,
             activate_wall_pending: false,
             wall_to_front: None,
+            #[cfg(windows)]
+            wall_raise_after: None,
             fullscreen_toggle_window: None,
             focus_ops: HashMap::new(),
             restore_focus_view: None,
@@ -2599,10 +2620,25 @@ impl XgViewApp {
             time: 0.0,
         };
         app.sync();
-        // The windows the last run left behind, if the mode is on. Read after
-        // the scheduler exists: a window's page is clamped against the pages
-        // this group has.
-        app.restore_windows();
+        // A start-up lock is decided here, after the configuration, the theme
+        // and the language are all in place but before anything is drawn. The
+        // scheduler is suspended so no stream is pulled while the viewer is
+        // still behind the keypad, and the windows are held back so none of
+        // them flashes onto the blank wall. Everything is undone by the
+        // `StartupUnlock` replay once the PIN checks out.
+        if app.config.access.lock_at_startup && app.config.access.pin.is_some() {
+            app.startup_locked = true;
+            app.startup_windows_pending = app.config.multi_window;
+            app.scheduler.set_suspended(true);
+            app.needs_sync = true;
+            app.access.pending = Some(PendingIntent::StartupUnlock);
+            app.access_pin.open_on(PinPrompt::default(), SurfaceKind::Wall.window_id());
+        } else {
+            // The windows the last run left behind, if the mode is on. Read
+            // after the scheduler exists: a window's page is clamped against
+            // the pages this group has.
+            app.restore_windows();
+        }
         let message = match (app.from_autostart, app.supervised) {
             (true, true) => monitor_i18n::tr_args(
                 "toast-started-autostart-supervised",
@@ -3197,6 +3233,12 @@ impl XgViewApp {
     /// Settles whether the wall is blank on this frame, and keeps the rest of
     /// the program out of the way while it is.
     fn update_blackout(&mut self, ctx: &egui::Context) {
+        // The start-up keypad owns the streams and the input for as long as it
+        // is up. Letting the blank run here would undo the parking done in
+        // `new`, and its `events.clear` would swallow the PIN's digits.
+        if self.startup_locked {
+            return;
+        }
         let mut on = self.blackout.evaluate(&self.config.blackout, self.time);
         if on && self.blackout.notice_input(ctx, self.time) {
             // Input asks for the wall back, and how long it stays back is the
@@ -3231,6 +3273,38 @@ impl XgViewApp {
             // seen, and the pointer should not be there to aim with either.
             ctx.input_mut(|input| input.events.clear());
             ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+    }
+
+    /// Keeps the start-up keypad the only thing the input can reach.
+    ///
+    /// A pointer press behind the keypad would land on a control that is not
+    /// drawn, so pointer events are dropped. The digits stay: they are how the
+    /// keypad is answered. Back and Esc are the one way out before the PIN has
+    /// been given, and they go through `arm_exit` - the same two-press question
+    /// the wall asks on Android, so a stray press cannot close the program.
+    fn startup_lock_input(&mut self, ctx: &egui::Context) {
+        let back = ctx.input_mut(|input| {
+            let mut pressed = false;
+            input.events.retain(|event| match event {
+                egui::Event::PointerButton { .. }
+                | egui::Event::PointerMoved(_)
+                | egui::Event::MouseWheel { .. } => false,
+                egui::Event::Key { key: Key::Escape | Key::BrowserBack, pressed: true, .. } => {
+                    pressed = true;
+                    false
+                }
+                _ => true,
+            });
+            pressed
+        });
+        // The cursor stays visible: the keypad is a pointer target, and the
+        // viewer needs to see where a click will land. Only the keys that can
+        // act behind the keypad are taken; Back/Esc go to the exit timer and
+        // everything else - digits, arrows, Backspace, Enter - is left for
+        // `handle_keys_on` to spend on the prompt.
+        if back {
+            self.arm_exit(ctx);
         }
     }
 
@@ -3605,7 +3679,9 @@ impl XgViewApp {
         if self.file_job.is_some() {
             self.draw_file_picker(ctx);
         }
-        self.draw_chrome(ctx);
+        if !self.startup_locked {
+            self.draw_chrome(ctx);
+        }
         self.draw_wall(ctx);
         // A display that was still answering when the wall started has a few
         // seconds to turn up, and a window that had to be placed without it is
@@ -3766,6 +3842,12 @@ impl XgViewApp {
         // While the wall is blank the keys belong to it: `update_blackout` has
         // already emptied the queue, and skipping this stops a held modifier
         // from being read as a shortcut.
+        //
+        // The start-up keypad is different: it is still an open PIN prompt,
+        // and `handle_keys_on` begins by owning every key while one is up -
+        // digits, arrows, Backspace, Enter. `startup_lock_input` has already
+        // taken the pointer events and the Back/Esc pair, so letting this run
+        // hands the rest to the keypad and nothing reaches the wall behind it.
         if !self.blackout_on {
             self.handle_keys_on(Surface::wall(ctx));
         }
@@ -3849,6 +3931,14 @@ impl XgViewApp {
         // click must not both wake the wall and press whatever is behind the
         // black.
         self.update_blackout(ctx);
+
+        // Behind the start-up keypad nothing else may act: a pointer press
+        // must not reach a control that is not drawn, and the only keys that
+        // get out are a pair of Back/Esc presses to leave the program. The
+        // digits themselves stay in the queue for the keypad to read.
+        if self.startup_locked {
+            self.startup_lock_input(ctx);
+        }
 
         // The magnified viewport's bar belongs to one picture, and to a wall on
         // which nothing else is open: anything that takes that away - the way
@@ -4262,16 +4352,20 @@ impl XgViewApp {
     /// the keypad is drawn. Both the entrance gate and the fresh verification
     /// for a confirmation come through here, so neither can forget the focus to
     /// return, re-entry protection, or a previous run's cooldown.
+    /// No answer: this is a one-way "open the question" command. It used to
+    /// return whether a prompt had opened, and that bool was briefly mistaken
+    /// for a gate's "may the action go ahead" - the two mean opposite things.
+    /// Returning nothing makes that mix-up impossible at the type level.
     fn begin_pin_prompt(
         &mut self,
         intent: PendingIntent,
         surface: SurfaceKind,
         from: Option<Id>,
-    ) -> bool {
+    ) {
         // A press landing behind an open prompt must not replace what the
         // first one asked for: the viewer is answering that question now.
         if self.access_pin.is_open() {
-            return false;
+            return;
         }
         self.access.pending = Some(intent);
         self.access_pin.open_on(PinPrompt::default(), surface.window_id());
@@ -4279,7 +4373,6 @@ impl XgViewApp {
         if let Some(prompt) = self.access_pin.payload.as_mut() {
             prompt.cooldown_secs = None;
         }
-        true
     }
 
     /// The single decision behind every protected entrance.
@@ -4299,7 +4392,13 @@ impl XgViewApp {
             self.access.touched(now);
             return true;
         }
-        self.begin_pin_prompt(intent, surface, None)
+        // Opening the prompt STOPS the action until the PIN checks out and
+        // the intent is replayed, so a gated press always answers false.
+        // Re-entry is false too: the first intent still owns the prompt.
+        // `begin_pin_prompt` returns nothing; its former bool was once
+        // mistaken for this gate's answer and let actions through.
+        self.begin_pin_prompt(intent, surface, None);
+        false
     }
 
     /// Locks the session without touching the PIN: every surface has to ask
@@ -4489,6 +4588,30 @@ impl XgViewApp {
             PendingIntent::ZoomHere(_) => { self.magnify_command(); }
             PendingIntent::Playback => { self.tile_bar_activate(TileBarAction::Playback, ctx); }
             PendingIntent::TileBar(action, _) => { self.tile_bar_activate(action, ctx); }
+            PendingIntent::StartupUnlock => {
+                // The PIN has passed and `authorize` has opened the gate; the
+                // rest of this arm only takes the wall out of the lock screen.
+                // Streams were parked at start-up and resume through the same
+                // scheduler state a blank uses, so the grid comes back with the
+                // pages and cameras it would have had without the lock.
+                self.startup_locked = false;
+                if self.scheduler.set_suspended(false) {
+                    self.needs_sync = true;
+                }
+                if self.startup_windows_pending {
+                    self.startup_windows_pending = false;
+                    self.restore_windows();
+                    // The windows are only given a viewport on the next
+                    // `draw_windows`. Once they are up, lift the wall above
+                    // them: a later-created window covers an earlier one on
+                    // Windows even without taking the focus, and `Focus` is a
+                    // no-op for the wall while it still owns the keyboard.
+                    #[cfg(windows)]
+                    {
+                        self.wall_raise_after = Some(Instant::now());
+                    }
+                }
+            }
             PendingIntent::Unlock => {
                 // The passing PIN itself authorized the run - that is what
                 // unlocking means here - so there is no follow-up action. The
@@ -5225,6 +5348,24 @@ impl XgViewApp {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
             }
         }
+        // Windows kept the secondary windows back until the PIN passed, so
+        // they were created after the wall and sit on top of it. Focus cannot
+        // lift the wall - egui skips it for a window that already has focus -
+        // so change the level instead: TOPMOST raises the wall above them,
+        // then the configured level drops it back into the normal band, which
+        // still leaves it above the windows created earlier in this frame.
+        // Other platforms order windows by focus or by the compositor, where
+        // the later-created window does not cover the wall this way.
+        #[cfg(windows)]
+        if let Some(since) = self.wall_raise_after {
+            if since.elapsed() >= Duration::from_millis(250) {
+                self.wall_raise_after = None;
+                ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                    egui::WindowLevel::AlwaysOnTop,
+                ));
+                self.apply_window_level(ctx);
+            }
+        }
 
         // A suspension with a clock on it ends by itself, on the first frame
         // after the moment it named. The other kind is ended by the code that
@@ -5580,7 +5721,19 @@ impl XgViewApp {
             }))
             .show(ctx, |ui| {
                 let area = ui.available_rect_before_wrap();
-                self.draw_grid(ui);
+                if self.startup_locked {
+                    // Nothing of the wall is drawn behind the start-up keypad:
+                    // no grid, no pictures, no bars. A plain fill rather than
+                    // the blank's clock, because there is nothing to say here
+                    // except the question the keypad is asking.
+                    ui.painter().rect_filled(
+                        area,
+                        egui::CornerRadius::ZERO,
+                        egui::Color32::BLACK,
+                    );
+                } else {
+                    self.draw_grid(ui);
+                }
                 // The floating page arrows sit at the very edges the magnified
                 // viewport's bar is docked to, and are drawn after the wall - so
                 // they would lie on top of it. The bar is the surface in use
@@ -9575,7 +9728,12 @@ mod tests {
         let end = rest.find("\n    fn ").unwrap_or(rest.len());
         let begin = &rest[..end];
         assert!(
-            begin.contains("if self.access_pin.is_open()") && begin.contains("return false"),
+            begin.contains("fn begin_pin_prompt(")
+                && !begin.split('{').next().unwrap().contains("-> bool"),
+            "the opener returns nothing, so its answer can never be mistaken for a gate"
+        );
+        assert!(
+            begin.contains("if self.access_pin.is_open()") && begin.contains("return;"),
             "a press behind an open prompt must not replace its intent"
         );
         assert!(
@@ -9591,11 +9749,104 @@ mod tests {
             gate.contains("self.begin_pin_prompt(intent, surface, None)"),
             "the entrance gate opens through the one place"
         );
+        assert!(
+            gate.contains("self.begin_pin_prompt(intent, surface, None);\n        false"),
+            "a gated press always stops the action: opening the question is not \
+             permission to go ahead"
+        );
+        assert!(
+            !gate.contains("return self.begin_pin_prompt"),
+            "never pass the opener's answer through: it used to invert the gate \
+             and let every protected action run behind its own PIN prompt"
+        );
         let rest = &source[source.find("fn require_pin_confirm(").unwrap()..];
         let confirm = &rest[..rest.find("\n    fn ").unwrap_or(rest.len())];
         assert!(
             confirm.contains("self.begin_pin_prompt(intent, SurfaceKind::Wall, from)"),
             "a confirmation opens through the same place, on the wall, with its focus"
+        );
+    }
+
+    #[test]
+    fn the_startup_lock_hides_the_wall_and_lets_the_pin_through() {
+        let source = include_str!("mod.rs");
+        // The lock must park the streams and keep the keypad the only thing
+        // reachable; the blank's own input clearing must not eat the digits.
+        assert!(
+            source.contains("if self.startup_locked {\n            return;\n        }"),
+            "the blank must leave the keypad's input alone while the lock is up"
+        );
+        assert!(
+            source.contains("if self.startup_locked {\n            self.startup_lock_input(ctx);\n        }"),
+            "the lock filters input before any widget can read it"
+        );
+        assert!(
+            source.contains("if !self.blackout_on {\n            self.handle_keys_on(Surface::wall(ctx));\n        }"),
+            "the keypad's own keys still reach its prompt, which owns them"
+        );
+        assert!(
+            source.contains("if !self.startup_locked {\n            self.draw_chrome(ctx);\n        }"),
+            "no toolbar may be drawn behind the lock"
+        );
+        let body = &source[source.find("fn startup_lock_input(").unwrap()..];
+        let body = &body[..body.find("\n    fn ").unwrap_or(body.len())];
+        assert!(
+            body.contains("Event::PointerButton { .. }") && body.contains("Event::PointerMoved(_)"),
+            "a pointer press must not reach a control that is not drawn"
+        );
+        assert!(
+            !body.contains("set_cursor_icon"),
+            "the cursor stays visible so the keypad can be clicked"
+        );
+        assert!(
+            body.contains("key: Key::Escape | Key::BrowserBack")
+                && body.contains("self.arm_exit(ctx)"),
+            "two Back/Esc presses still quit before the PIN is given"
+        );
+        let windows = include_str!("windows.rs");
+        assert!(
+            windows.contains("!app.startup_locked"),
+            "the keypad's cross is hidden while the lock is up"
+        );
+        let screens = include_str!("screens.rs");
+        // The windows are held back while the keypad is up, so `self.windows`
+        // is empty. Both writers must stand down for those frames: an empty
+        // snapshot written over the remembered windows would leave nothing for
+        // `restore_windows` to bring back after the PIN, and the viewer would
+        // come into an app with no second window and no way to get it back.
+        assert!(
+            screens.contains("if !self.config.multi_window || self.startup_locked {\n            return;\n        }"),
+            "neither the coalesced nor the forced window write may run during the lock"
+        );
+        assert_eq!(
+            screens.matches("if !self.config.multi_window || self.startup_locked {").count(),
+            2,
+            "both persist_windows and flush_windows must hold their pens"
+        );
+    }
+
+    #[test]
+    fn restored_windows_are_lifted_below_the_wall_again() {
+        let app = include_str!("mod.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
+        // The replay arms the rise when windows come back from the lock.
+        let replay = app.find("PendingIntent::StartupUnlock =>").unwrap();
+        let next = app.find("PendingIntent::Unlock =>").unwrap();
+        let replay = &app[replay..next];
+        assert!(
+            replay.contains("self.restore_windows()")
+                && replay.contains("wall_raise_after = Some(Instant::now())"),
+            "restoring the windows after the PIN arms the wall's rise"
+        );
+        // The rise is a level pulse: TOPMOST lifts, then the configured level
+        // drops back into the normal band above the windows. `Focus` alone is
+        // a no-op while the wall still owns the keyboard.
+        let pulse = app.find("#[cfg(windows)]\n        if let Some(since) = self.wall_raise_after").unwrap();
+        let pulse = &app[pulse..(pulse + 600).min(app.len())];
+        assert!(
+            pulse.contains("egui::WindowLevel::AlwaysOnTop")
+                && pulse.contains("self.apply_window_level(ctx)"),
+            "a level pulse, not Focus, lifts the focused wall above later windows"
         );
     }
 }

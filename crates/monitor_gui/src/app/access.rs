@@ -84,6 +84,8 @@ pub(super) enum PendingIntent {
     Swap,
     /// The toolbar's lock button while the gate is shut: verify to open it.
     Unlock,
+    /// The start-up keypad: only the PIN panel is drawn until this checks out.
+    StartupUnlock,
     /// The settings switch being turned off: verify before clearing the PIN.
     DisableAccess,
     /// The PIN being changed: verify the current one before asking for a new.

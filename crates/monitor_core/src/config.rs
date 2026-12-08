@@ -725,6 +725,11 @@ pub struct AccessConfig {
     /// means the verification lasts for the whole run - the old `session`
     /// choice. A read of an older file folds its mode into this number.
     pub timeout_minutes: u32,
+    /// Ask for the PIN before the wall is drawn at start-up. With this on the
+    /// viewer meets only the verification keypad until the PIN checks out;
+    /// after that the gate behaves exactly as it does during a run. A machine
+    /// without a PIN never reads it, and an older file defaults to off.
+    pub lock_at_startup: bool,
     /// Only read from a configuration written before the three modes were
     /// merged. Never written back: after `normalize` it is always `None`.
     #[serde(rename = "mode", skip_serializing)]
@@ -1629,6 +1634,12 @@ impl AppConfig {
         // PIN means the value is never read, but normalising it here keeps a
         // later switch from inheriting nonsense.
         self.access.timeout_minutes = self.access.timeout_minutes.clamp(0, 240);
+        // A start-up lock with no PIN would put the viewer behind a keypad
+        // that can never be answered. The setting is meaningless until a PIN
+        // exists, so a file asking for it is brought back to the safe state.
+        if self.access.pin.is_none() {
+            self.access.lock_at_startup = false;
+        }
         // A phone has no second window and no switch to ask for one, so a
         // configuration brought over from a desktop must not carry the window
         // flag into a platform with nowhere to put a second viewport. Per-page
@@ -2032,6 +2043,25 @@ mod tests {
         let legacy = AppConfig::from_json(r#"{"version":1,"groups":[],"cameras":[]}"#).unwrap();
         assert!(legacy.access.pin.is_none());
         assert_eq!(legacy.access.timeout_minutes, 0);
+        assert!(!legacy.access.lock_at_startup);
+    }
+
+    /// A start-up lock is never read without a PIN: a file grown by hand, or
+    /// one left behind after the PIN was removed, must not trap the viewer
+    /// behind a keypad that has no answer.
+    #[test]
+    fn a_startup_lock_without_a_pin_is_cleared() {
+        let legacy = AppConfig::from_json(
+            r#"{"version":1,"groups":[],"cameras":[],"access":{"lock_at_startup":true}}"#,
+        )
+        .unwrap();
+        assert!(!legacy.access.lock_at_startup);
+
+        let mut config = AppConfig::default();
+        config.access.pin = Some(crate::access::set_pin("4821").unwrap());
+        config.access.lock_at_startup = true;
+        config.normalize();
+        assert!(config.access.lock_at_startup, "with a PIN the lock is kept");
     }
 
     /// The three old modes fold into one number on load: a session that never

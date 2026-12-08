@@ -1058,7 +1058,7 @@ impl XgViewApp {
     /// every frame, and a write per frame would be a file churned in the
     /// thousands while the viewer slides a window across the desk.
     pub(super) fn persist_windows(&mut self) {
-        if !self.config.multi_window {
+        if !self.config.multi_window || self.startup_locked {
             return;
         }
         let snapshot = self.window_snapshot();
@@ -1076,7 +1076,7 @@ impl XgViewApp {
     /// Writes the window memory now, for the moments a wait cannot be taken:
     /// the wall is being closed, the group is changing, the mode is going off.
     pub(super) fn flush_windows(&mut self) {
-        if !self.config.multi_window {
+        if !self.config.multi_window || self.startup_locked {
             return;
         }
         let snapshot = self.window_snapshot();

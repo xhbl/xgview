@@ -2585,9 +2585,10 @@ impl XgViewApp {
         let ctx = surface.ctx;
         // The PIN prompt owns the keypad while it is up, on whichever surface
         // asked for it. Digits build the PIN, Backspace removes one, Enter
-        // verifies and Escape cancels; every other key is spent here so a
-        // digit cannot also change a layout and an Escape cannot close a
-        // panel behind the prompt. This runs before the wall-only guard:
+        // verifies and Back (Escape or the remote's BrowserBack) cancels;
+        // every other key is spent here so a digit cannot also change a layout
+        // and a Back cannot close a panel behind the prompt. This runs before
+        // the wall-only guard:
         // a prompt owned by a window must be answered in that window's own
         // context, where its widgets were drawn.
         if self.access_pin.is_open_on(surface.kind) {
@@ -2607,7 +2608,15 @@ impl XgViewApp {
                     }
                 }
                 delete = input.consume_key(none, Key::Backspace);
-                cancel = input.consume_key(none, Key::Escape);
+                // Escape and the remote's Back both cancel, the same two keys
+                // every other dialog closes on through `dialog_back_pressed`.
+                // A keypad reachable by remote needs the same way out: without
+                // BrowserBack here the remote has no key that dismisses the
+                // prompt, and the press fell through with nothing answering.
+                // Backspace is deliberately not one of them - here it deletes
+                // a digit. During the start-up lock `startup_lock_input` takes
+                // both keys first, so this only answers the ordinary prompt.
+                cancel = consume_any(input, &BACK_KEYS);
                 // The arrows walk the pad's ring, the same declaration the
                 // other dialogs use: four row scopes, each a row. Taking them
                 // here stops the wall behind the modal from stepping too.
@@ -3236,6 +3245,24 @@ mod tests {
         assert!(
             tail[..hide].contains("!self.tile_bar_pinned()"),
             "a pinned strip is left where it is"
+        );
+    }
+
+    #[test]
+    fn the_remote_back_dismisses_the_pin_pad_like_every_other_dialog() {
+        let source = include_str!("input.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let at = source.find("if self.access_pin.is_open_on(surface.kind)").unwrap();
+        let pad = &source[at..(at + 2400).min(source.len())];
+        let cancel = pad.find("                cancel = ").unwrap();
+        let line = &pad[cancel..pad[cancel..].find(';').unwrap() + cancel];
+        assert!(
+            line.contains("consume_any(input, &BACK_KEYS)"),
+            "the remote's Back closes the PIN pad on the same keys other dialogs use"
+        );
+        assert!(
+            !line.contains("Backspace"),
+            "Backspace still deletes a digit rather than dismissing the pad"
         );
     }
 }

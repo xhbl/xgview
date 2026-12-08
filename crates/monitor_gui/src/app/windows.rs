@@ -499,10 +499,14 @@ impl XgViewApp {
             width,
             |app| &mut app.access_pin,
             |app, ui, prompt| {
+                // Behind the start-up lock there is nothing to go back to, so
+                // the cross is not drawn at all: the only ways out are a right
+                // PIN or two Back/Esc presses, and offering a third that does
+                // nothing would only invite a press that seems ignored.
                 let bar = dialogs::title_bar(
                     ui,
                     &monitor_i18n::tr("pin-verify-title"),
-                    true,
+                    !app.startup_locked,
                     &monitor_i18n::tr("dialog-close"),
                 );
                 // The X is a pointer/touch target only, not a ring member:
@@ -821,6 +825,7 @@ fn intent_label(intent: &PendingIntent) -> String {
         PendingIntent::Playback | PendingIntent::TileBar(..) => "pin-why-recording",
         PendingIntent::ContextMenu => "pin-why-camera-menu",
         PendingIntent::Unlock => "pin-why-unlock",
+        PendingIntent::StartupUnlock => "pin-why-startup",
         PendingIntent::Swap => "pin-why-swap",
         PendingIntent::DisableAccess => "pin-why-disable",
         PendingIntent::ChangePin => "pin-why-change",

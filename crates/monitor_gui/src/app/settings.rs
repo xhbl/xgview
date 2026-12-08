@@ -978,6 +978,25 @@ impl XgViewApp {
         );
 
         ui.add_space(theme::space::XS);
+        // Both directions are free. The setting only decides what the *next*
+        // run asks for; it grants no access now and hides nothing in this run,
+        // so a second PIN question here would be one too many.
+        let mut locked = self.config.access.lock_at_startup;
+        let lock = self.nav.tracked(ui.checkbox(
+            &mut locked,
+            monitor_i18n::tr("settings-lock-at-startup"),
+        ));
+        if lock.clicked() && locked != self.config.access.lock_at_startup {
+            self.config.access.lock_at_startup = locked;
+            dirty = true;
+        }
+        ui.label(
+            RichText::new(monitor_i18n::tr("settings-lock-at-startup-hint"))
+                .small()
+                .color(theme::TEXT_DIM),
+        );
+
+        ui.add_space(theme::space::XS);
         // Both actions end the section on one row. Changing the PIN is a
         // confirmation of the current one; locking needs none and takes
         // effect at once, closing the panels with it.
