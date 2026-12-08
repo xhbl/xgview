@@ -913,32 +913,34 @@ impl XgViewApp {
     /// in step with it.
     fn settings_access_section(&mut self, ui: &mut egui::Ui) -> bool {
         let mut dirty = false;
-        ui.label(RichText::new(monitor_i18n::tr("settings-access")).strong());
         let enabled = self.config.access.pin.is_some();
         let mut checked = enabled;
-        ui.horizontal(|ui| {
-            // Push the box to the right end of the title row, the way the
-            // other settings put a control after their label.
-            ui.add_space(ui.available_width() - 90.0);
-            // Labelled so the remote's ring names what it is standing on;
-            // the title to the left is text, not a widget it can reach.
-            let box_ = self.nav.tracked(
-                ui.checkbox(&mut checked, monitor_i18n::tr("settings-access-enable")),
-            );
-            if box_.clicked() {
-                if checked && !enabled {
-                    // Turning on asks for a new PIN at once. Nothing is
-                    // written until the window confirms, so cancelling it
-                    // leaves the box unchecked and the viewer untouched.
-                    self.pin_setup.open(PinSetup::new(PinSetupKind::Create));
-                } else if !checked && enabled {
-                    // Turning off needs the current PIN even though the
-                    // settings panel is already authorized: this is a
-                    // confirmation, not an entrance.
-                    self.require_pin_confirm(PendingIntent::DisableAccess);
-                }
+        // The box *is* the title, not a control beside one: on the other
+        // settings a row is a label plus its value, but here the label and
+        // the switch are the same decision. Folding them into one widget
+        // also lets the remote's ring name it and click its text as well as
+        // the square, where a separate label was only decoration.
+        let title = RichText::new(monitor_i18n::tr("settings-access")).strong();
+        let box_ = self.nav.tracked(ui.checkbox(&mut checked, title));
+        if box_.clicked() {
+            // Only a press that came from the ring gives the focus back. A
+            // pointer press moves no focus anywhere else in this program,
+            // so nothing is owed on the way out.
+            let from = (!box_.clicked_by(egui::PointerButton::Primary))
+                .then_some(box_.id);
+            if checked && !enabled {
+                // Turning on asks for a new PIN at once. Nothing is written
+                // until the window confirms, so cancelling it leaves the box
+                // unchecked and the viewer untouched.
+                self.pin_setup.open(PinSetup::new(PinSetupKind::Create));
+                self.pin_setup.from = from;
+            } else if !checked && enabled {
+                // Turning off needs the current PIN even though the settings
+                // panel is already authorized: this is a confirmation, not
+                // an entrance.
+                self.require_pin_confirm(PendingIntent::DisableAccess, from);
             }
-        });
+        }
         ui.label(RichText::new(monitor_i18n::tr("settings-access-hint"))
             .small().color(theme::TEXT_DIM));
 
@@ -948,8 +950,11 @@ impl XgViewApp {
 
         ui.add_space(theme::space::XS);
         ui.horizontal(|ui| {
-            if self.nav.tracked(ui.button(monitor_i18n::tr("settings-change-pin"))).clicked() {
-                self.require_pin_confirm(PendingIntent::ChangePin);
+            let change = self.nav.tracked(ui.button(monitor_i18n::tr("settings-change-pin")));
+            if change.clicked() {
+                let from = (!change.clicked_by(egui::PointerButton::Primary))
+                    .then_some(change.id);
+                self.require_pin_confirm(PendingIntent::ChangePin, from);
             }
         });
 

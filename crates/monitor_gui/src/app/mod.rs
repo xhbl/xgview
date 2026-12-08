@@ -1213,10 +1213,29 @@ pub(super) fn surface_scopes() -> Vec<(&'static str, ScopeDef)> {
 /// `assert_scopes_defined()` is the backstop.
 pub(super) fn access_pin_scopes() -> Vec<(&'static str, ScopeDef)> {
     vec![
-        ("pin-pad-row-0", ScopeDef::new(Axis::Row).wrap()),
-        ("pin-pad-row-1", ScopeDef::new(Axis::Row).wrap()),
-        ("pin-pad-row-2", ScopeDef::new(Axis::Row).wrap()),
-        ("pin-pad-actions", ScopeDef::new(Axis::Row)),
+        // The ring starts on an invisible target over the read-out, so no key
+        // is lit until an arrow is pressed; the first Down/Right steps onto
+        // the pad. The title bar's X is a pointer target only, not a ring
+        // member, the way the layout editor's close button is left out.
+        ("pin-pad-entry", ScopeDef::new(Axis::Row)
+            .exit(Dir::Down, Exit::Scope("pin-pad-row-0"))
+            .exit(Dir::Right, Exit::Scope("pin-pad-row-0"))
+            .exit(Dir::Up, Exit::Scope("pin-pad-row-0"))
+            .exit(Dir::Left, Exit::Scope("pin-pad-row-0"))),
+        // Four rows of three keys. Left/Right wrap inside a row; Up/Down use
+        // `ScopeAt` to land on the same seat in the next row rather than
+        // snapping to its first key, matching the layout editor's grid.
+        ("pin-pad-row-0", ScopeDef::new(Axis::Row).wrap()
+            .exit(Dir::Up, Exit::Scope("pin-pad-entry"))
+            .exit(Dir::Down, Exit::ScopeAt("pin-pad-row-1"))),
+        ("pin-pad-row-1", ScopeDef::new(Axis::Row).wrap()
+            .exit(Dir::Up, Exit::ScopeAt("pin-pad-row-0"))
+            .exit(Dir::Down, Exit::ScopeAt("pin-pad-row-2"))),
+        ("pin-pad-row-2", ScopeDef::new(Axis::Row).wrap()
+            .exit(Dir::Up, Exit::ScopeAt("pin-pad-row-1"))
+            .exit(Dir::Down, Exit::ScopeAt("pin-pad-row-3"))),
+        ("pin-pad-row-3", ScopeDef::new(Axis::Row).wrap()
+            .exit(Dir::Up, Exit::ScopeAt("pin-pad-row-2"))),
         ("pin-set-body", ScopeDef::new(Axis::Column)),
     ]
 }
@@ -4218,9 +4237,10 @@ impl XgViewApp {
     /// entrances: the viewer being authorized is exactly why they must spell
     /// out the current PIN before it is removed or replaced. `require_access`
     /// would let both straight through, so these go via a fresh prompt.
-    fn require_pin_confirm(&mut self, intent: PendingIntent) {
+    fn require_pin_confirm(&mut self, intent: PendingIntent, from: Option<Id>) {
         self.access.pending = Some(intent);
         self.access_pin.open_on(PinPrompt::default(), SurfaceKind::Wall.window_id());
+        self.access_pin.from = from;
     }
 
     /// Whether a protected action may still land, without opening a prompt.
@@ -4316,7 +4336,13 @@ impl XgViewApp {
                 self.mark_dirty();
             }
             PendingIntent::ChangePin => {
+                // The verification prompt has just given the focus back to
+                // the button that asked for it. Carry that same control on
+                // to the setup window so closing the latter leaves the ring
+                // where the viewer started, as the other dialogs do.
+                let from = self.restore_focus;
                 self.pin_setup.open(PinSetup::new(PinSetupKind::Change));
+                self.pin_setup.from = from;
             }
             // A refused swap never started a drag, so there is nothing to
             // replay for it.

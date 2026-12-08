@@ -5,11 +5,14 @@
 //! past it. What the file holds is therefore a stretched, salted hash rather
 //! than the PIN itself, so a glance at the configuration does not give it away.
 //!
-//! The stretch is PBKDF2-HMAC-SHA256, the same one [`crate::sealed`] uses for a
-//! configuration travelling to another machine. The rounds travel with the
-//! hash so a value written by a later build stays checkable if the default is
-//! ever raised; the count is capped before any derivation is run, because it
-//! is the one part of the input the authentication does not cover.
+//! The stretch is PBKDF2-HMAC-SHA256. Because this gate only stops a stray
+//! hand on a remote - anybody who owns the machine can edit the file or
+//! rebuild the program - its work factor is deliberately light: a couple of
+//! thousand rounds keeps the digits out of plain sight without making a
+//! television hesitate on every keypad press. Rounds travel with the record,
+//! so a PIN written by an older, heavier build still checks out; the count is
+//! capped before any derivation runs, because it is the one part of the input
+//! the authentication does not cover.
 
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
@@ -20,8 +23,11 @@ use crate::config::PinRecord;
 
 /// Shortest PIN this gate accepts. Digits only, as long as the viewer likes.
 pub const PIN_MIN_LEN: usize = 4;
-/// Default number of PBKDF2 iterations, shared with [`crate::sealed`].
-pub const DEFAULT_ROUNDS: u32 = 200_000;
+/// PBKDF2 iterations for a new PIN. Light on purpose: this is a gate against
+/// a stray hand, not a security boundary, and 2,000 rounds keeps a keypad
+/// press instant even on the slowest box we run on. Records keep their own
+/// count, so ones written with a higher value still verify unchanged.
+pub const DEFAULT_ROUNDS: u32 = 2_000;
 /// Most iterations a stored hash may ask for before it is refused.
 pub const MAX_ROUNDS: u32 = 1_000_000;
 /// Bytes of salt mixed into every derivation.
@@ -86,6 +92,7 @@ pub fn set_pin(pin: &str) -> Result<PinRecord, PinError> {
         salt: BASE64.encode(salt),
         hash: BASE64.encode(hash),
         rounds: DEFAULT_ROUNDS,
+        len: pin.len(),
     })
 }
 

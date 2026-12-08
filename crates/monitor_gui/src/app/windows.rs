@@ -413,100 +413,253 @@ impl XgViewApp {
     /// whether the prompt should close: a good PIN authorizes the run and hands
     /// the original intent to the frame's replay; a wrong one stays up with an
     /// error, and a cooldown refuses even a correct guess until it ends.
-    pub(super) fn try_verify_pin(&mut self) -> bool {
+    pub(super) fn try_verify_pin(&mut self, entered: &str) -> bool {
         if self.access.cooling_down(Instant::now()) {
             return false;
         }
-        let entered = self.access_pin.payload.as_ref()
-            .map(|p| p.entered.clone()).unwrap_or_default();
         let record = self.config.access.pin.clone();
-        let ok = record.as_ref().is_some_and(|r| monitor_core::access::verify_pin(&entered, r));
+        let ok = record.as_ref().is_some_and(|r| monitor_core::access::verify_pin(entered, r));
         if ok {
             self.access.authorize(Instant::now());
             self.access_granted = self.access.pending.take();
             return true;
         }
         self.access.failed(Instant::now());
-        if let Some(prompt) = self.access_pin.payload.as_mut() {
-            prompt.entered.clear();
-            prompt.error = Some(if self.access.cooling_down(Instant::now()) {
-                monitor_i18n::tr("pin-cooldown")
-            } else {
-                monitor_i18n::tr("pin-wrong")
-            });
-        }
         false
     }
 
-    /// The PIN prompt. Twelve keys in three rows of four: digits 1-9, a delete
-    /// key, 0, then confirm on the last row. A remote walks them with the arrow
-    /// keys; a keyboard types digits, Backspace, Enter and Escape through
-    /// `handle_keys_on`. The dots say how many digits are in, never how long
-    /// the PIN is.
+    /// How many digits a complete PIN has. The record remembers the length
+    /// it was set with; one written before that field existed falls back to
+    /// the minimum, so an old configuration still opens.
+    pub(super) fn pin_ready(&self) -> usize {
+        self.config.access.pin.as_ref()
+            .map(|record| {
+                if record.len == 0 { monitor_core::access::PIN_MIN_LEN } else { record.len }
+            })
+            .unwrap_or(monitor_core::access::PIN_MIN_LEN)
+    }
+
+    /// Checks a sequence as soon as it is as long as the stored PIN. Returns
+    /// whether it passed; on a miss the failure is counted here and the
+    /// caller, which holds the live prompt, writes the message and clears it.
+    pub(super) fn auto_check_pin(&mut self, entered: &str) -> bool {
+        if entered.len() < self.pin_ready() {
+            return false;
+        }
+        if self.try_verify_pin(entered) {
+            return true;
+        }
+        self.access.failed(Instant::now());
+        false
+    }
+
+    /// The line a rejected guess earns. Kept separate from the verification
+    /// so both the keypad buttons and the keyboard can write it to the copy
+    /// of the prompt they hold: while a modal is being drawn its payload has
+    /// been taken out of the modal, and any error written there is lost.
+    pub(super) fn pin_failure(&self) -> String {
+        if self.access.cooling_down(Instant::now()) {
+            monitor_i18n::tr("pin-cooldown")
+        } else {
+            monitor_i18n::tr("pin-wrong")
+        }
+    }
+
+    /// The PIN prompt. Twelve keys in four rows of three: digits 1-9, then
+    /// clear / 0 / backspace on the last row; the PIN checks itself once it is
+    /// as long as the stored record. The ring starts on an invisible target
+    /// over the read-out, so no key is lit until an arrow is pressed, then Up
+    /// and Down walk the same seat in each row. A keyboard types digits,
+    /// Backspace, Enter and Escape through `handle_keys_on`. The dots say how
+    /// many digits are in, never how long the PIN is.
     pub(super) fn access_pin_window(&mut self, ctx: &egui::Context) {
         let mut verify = false;
         let mut cancelled = false;
+        // Sized for the tightest screen this runs on: a 720x1520 phone laid
+        // sideways gives egui about 360 points of height. Four 40-point keys
+        // plus three 8-point gaps leave room for the title, the intent line,
+        // the read-out and an error row without pushing Confirm off the edge.
+        // One static geometry everywhere: a taller window just gets more air.
+        let gap = 8.0_f32;
+        let key_h = 40.0_f32;
+        let key_w = 70.0_f32;
+        let pad_w = key_w * 3.0 + gap * 2.0;
+        let font_size = 18.0_f32;
+        let dot_h = 32.0_f32;
+        let width = pad_w + 34.0;
         self.modal_frame(
             ctx,
             "xgview-access-pin",
-            320.0,
+            width,
             |app| &mut app.access_pin,
             |app, ui, prompt| {
-                dialogs::title_bar(ui, &monitor_i18n::tr("pin-verify-title"), false, "");
+                let bar = dialogs::title_bar(
+                    ui,
+                    &monitor_i18n::tr("pin-verify-title"),
+                    true,
+                    &monitor_i18n::tr("dialog-close"),
+                );
+                // The X is a pointer/touch target only, not a ring member:
+                // the way out on the remote is Escape/Back, and the layout
+                // editor leaves its close button out of the ring too.
+                if bar.close.is_some_and(|button| button.clicked()) {
+                    cancelled = true;
+                }
                 if let Some(intent) = app.access.pending.as_ref() {
                     ui.label(RichText::new(intent_label(intent)).small().color(theme::TEXT_DIM));
                 }
                 ui.add_space(theme::space::S);
 
-                let dots = "•".repeat(prompt.entered.len().min(16));
-                ui.horizontal(|ui| {
-                    ui.add_space(Self::center_offset(ui, &[&dots]));
-                    ui.label(RichText::new(&dots).size(20.0));
-                });
-                if let Some(error) = &prompt.error {
-                    ui.label(RichText::new(error).color(theme::ERROR));
-                }
+                // One fixed geometry, centred as a block. `columns` spread
+                // the keys to the edges of a wide dialog, which left the
+                // outer columns stranded; here every key is the same size
+                // and the gap between them is the same on every row.
+                let key = egui::vec2(key_w, key_h);
+                let c_num = egui::Color32::from_rgb(44, 48, 58);
+                let c_func = egui::Color32::from_rgb(34, 37, 46);
+                let c_text = egui::Color32::from_rgb(235, 238, 245);
+                let max_len = 32usize;
+                let pad = ((ui.available_width() - pad_w) / 2.0).max(0.0);
 
-                let rows: [[&str; 4]; 3] = [
-                    ["1", "2", "3", "⌫"],
-                    ["4", "5", "6", "0"],
-                    ["7", "8", "9", "✓"],
-                ];
-                for (row_index, row) in rows.iter().enumerate() {
-                    app.nav.open(access_row_scope(row_index));
-                    ui.horizontal(|ui| {
-                        ui.add_space(Self::center_offset(ui, row));
-                        for key in row.iter() {
-                            let button = app.nav.tracked(ui.button(*key));
-                            if row_index == 0 && *key == "1" {
-                                app.access_pin.anchor = Some(button.id);
-                            }
-                            if button.clicked() {
-                                match *key {
-                                    "⌫" => { prompt.entered.pop(); }
-                                    "✓" => { verify = true; }
-                                    digit => { prompt.entered.push_str(digit); }
-                                }
+                // The read-out is painted rather than laid out as a label:
+                // it stays centred whatever the language pack says, and the
+                // dots never shift the keys below it.
+                let hint = monitor_i18n::tr("pin-at-least");
+                ui.horizontal(|ui| {
+                    ui.add_space(pad);
+                    ui.vertical(|ui| {
+                        let (rect, _) = ui.allocate_exact_size(
+                            egui::vec2(pad_w, dot_h), egui::Sense::hover());
+                        // The ring rests on an invisible target over the
+                        // read-out, so no key is lit on opening: the same
+                        // trick the layout editor's hint uses. The first
+                        // arrow steps down onto the pad; hand-off puts the
+                        // focus here, not on the "1" key.
+                        let entry_focus = ui.interact(
+                            rect,
+                            ui.id().with("pin-pad-entry-focus"),
+                            egui::Sense::focusable_noninteractive(),
+                        );
+                        app.nav.open("pin-pad-entry");
+                        app.nav.item(&entry_focus);
+                        app.nav.close();
+                        app.access_pin.anchor = Some(entry_focus.id);
+                        let painter = ui.painter_at(rect);
+                        // The error is painted into this always-present slot,
+                        // never laid out as its own label. A label that came
+                        // and went ahead of the keypad changed the widget
+                        // tree, shifted every key's generated id, and egui
+                        // dropped the focused key on the frame the error
+                        // appeared or cleared - the "focus refreshes" the
+                        // viewer saw after a wrong PIN and on the next digit.
+                        if let Some(error) = &prompt.error {
+                            painter.text(
+                                rect.center(), egui::Align2::CENTER_CENTER, error,
+                                egui::FontId::proportional((font_size * 0.66).clamp(10.0, 13.0)),
+                                theme::ERROR,
+                            );
+                        } else if prompt.entered.is_empty() {
+                            painter.text(
+                                rect.center(), egui::Align2::CENTER_CENTER, &hint,
+                                egui::FontId::proportional((font_size * 0.72).clamp(11.0, 14.0)),
+                                egui::Color32::from_gray(110),
+                            );
+                        } else {
+                            // A fixed step, not `pad_w / max_len`: with a
+                            // 32-digit ceiling that divided to under 8px,
+                            // less than the dot's own width, so the dots ran
+                            // together. The row is centred on what is there.
+                            let n = prompt.entered.len().min(max_len);
+                            let step = (key_w * 0.55).clamp(18.0, 30.0);
+                            let radius = (key_h * 0.17).clamp(4.5, 7.0);
+                            let start = rect.center().x - step * (n as f32 - 1.0) / 2.0;
+                            for i in 0..n {
+                                painter.circle_filled(
+                                    egui::pos2(start + step * i as f32, rect.center().y),
+                                    radius, c_text,
+                                );
                             }
                         }
                     });
-                    app.nav.close();
-                }
-
-                app.nav.open("pin-pad-actions");
-                ui.horizontal(|ui| {
-                    let cancel_label = monitor_i18n::tr("action-cancel");
-                    ui.add_space(Self::center_offset(ui, &[&cancel_label]));
-                    if app.nav.tracked(ui.button(cancel_label)).clicked() {
-                        cancelled = true;
-                    }
                 });
-                app.nav.close();
+                ui.add_space(6.0);
+
+                let rows: [[&str; 3]; 4] = [
+                    ["1", "2", "3"],
+                    ["4", "5", "6"],
+                    ["7", "8", "9"],
+                    ["C", "0", "←"],
+                ];
+                ui.horizontal(|ui| {
+                    ui.add_space(pad);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
+                        // A focused key grows outside its frame and cancels
+                        // that growth in layout. With a fixed key size the
+                        // cancellation is ours, or the first key jumps out.
+                        ui.visuals_mut().widgets.hovered.expansion = 0.0;
+                        ui.visuals_mut().widgets.active.expansion = 0.0;
+                        for (row_index, row) in rows.iter().enumerate() {
+                            app.nav.open(access_row_scope(row_index));
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing = egui::vec2(gap, gap);
+                                for label in row.iter() {
+                                    let base = if *label == "C" || *label == "←" {
+                                        c_func
+                                    } else {
+                                        c_num
+                                    };
+                                    // Tint the three states rather than pin a
+                                    // single fill: an incoming hover, a touch
+                                    // and a remote's focus each lighten the
+                                    // key, the way the bar buttons do.
+                                    let widgets = &mut ui.visuals_mut().widgets;
+                                    widgets.inactive.weak_bg_fill = base;
+                                    widgets.hovered.weak_bg_fill = base.gamma_multiply(1.35);
+                                    widgets.active.weak_bg_fill = base.gamma_multiply(1.8);
+                                    widgets.inactive.bg_stroke = egui::Stroke::NONE;
+                                    widgets.hovered.bg_stroke = egui::Stroke::NONE;
+                                    widgets.active.bg_stroke = egui::Stroke::NONE;
+                                    let button = app.nav.tracked(ui.add_sized(
+                                        key, pin_key(label, c_text, font_size),
+                                    ));
+                                    if button.clicked() {
+                                        match *label {
+                                            "C" => { prompt.entered.clear(); prompt.error = None; }
+                                            "←" => { prompt.entered.pop(); prompt.error = None; }
+                                            digit => {
+                                                if prompt.entered.len() < max_len {
+                                                    prompt.entered.push_str(digit);
+                                                }
+                                                prompt.error = None;
+                                                // The last digit is the submit:
+                                                // the sequence checks itself
+                                                // once it is as long as the PIN.
+                                                if app.auto_check_pin(&prompt.entered) {
+                                                    verify = true;
+                                                } else if prompt.entered.len() >= app.pin_ready() {
+                                                    prompt.error = Some(app.pin_failure());
+                                                    prompt.entered.clear();
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                            });
+                            app.nav.close();
+                        }
+                    });
+                });
+                // The last row is otherwise flush with the modal's frame.
+                ui.add_space(theme::space::M);
 
                 if cancelled {
                     return Answer::CLOSE;
                 }
-                if verify && app.try_verify_pin() {
+                if verify {
+                    // The last digit already passed `try_verify_pin` in the
+                    // key's callback; checking again would fail on the
+                    // cleared field and leave a good PIN stuck here.
                     return Answer::CLOSE_CHANGED;
                 }
                 Answer::STAY
@@ -520,25 +673,33 @@ impl XgViewApp {
     /// is stored as a fresh salted hash and the session is authorized, since
     /// the viewer has just proved they know the new PIN. A bad pair stays up
     /// with an error and nothing is written.
-    pub(super) fn commit_pin_setup(&mut self) -> bool {
-        let (first, second) = self.pin_setup.payload.as_ref()
-            .map(|p| (p.first.clone(), p.second.clone()))
-            .unwrap_or_default();
-        if monitor_core::access::valid_pin(&first).is_err() {
-            if let Some(setup) = self.pin_setup.payload.as_mut() {
+    pub(super) fn commit_pin_setup(&mut self, setup: &mut PinSetup) -> bool {
+        // `modal_lifecycle` takes the payload out of the modal before it draws
+        // the body, so the modal itself has nothing to read at this point.
+        // The body hands us the live copy instead: validating the modal's
+        // (empty) slot was why Confirm never answered and no error appeared.
+        let first = setup.first.clone();
+        let second = setup.second.clone();
+        match monitor_core::access::valid_pin(&first) {
+            Ok(()) => {}
+            Err(monitor_core::access::PinError::TooShort) => {
                 setup.error = Some(monitor_i18n::tr("pin-set-error-short"));
+                return false;
             }
-            return false;
+            Err(monitor_core::access::PinError::NotDigits) => {
+                setup.error = Some(monitor_i18n::tr("pin-set-error-digits"));
+                return false;
+            }
+            Err(_) => return false,
         }
         if first != second {
-            if let Some(setup) = self.pin_setup.payload.as_mut() {
-                setup.error = Some(monitor_i18n::tr("pin-set-error-mismatch"));
-            }
+            setup.error = Some(monitor_i18n::tr("pin-set-error-mismatch"));
             return false;
         }
         let Ok(record) = monitor_core::access::set_pin(&first) else {
             return false;
         };
+        setup.error = None;
         self.config.access.pin = Some(record);
         self.access.authorize(Instant::now());
         self.mark_dirty();
@@ -561,6 +722,15 @@ impl XgViewApp {
                 ui.label(RichText::new(monitor_i18n::tr("pin-set-hint")).small().color(theme::TEXT_DIM));
                 ui.add_space(theme::space::XS);
 
+                // The input filter in `handle_keys_on` keeps letters out of
+                // the fields; this catches anything an IME inserts by a path
+                // that does not go through `Event::Text` as well.
+                setup.first.retain(|c| c.is_ascii_digit());
+                setup.second.retain(|c| c.is_ascii_digit());
+                // An error describes the pair that was tried. Once either
+                // box changes it is stale, so drop it instead of leaving a
+                // wrong-PIN warning over a PIN that may now be right.
+                let typed = (setup.first.clone(), setup.second.clone());
                 let first = dialogs::text_field(
                     ui,
                     &mut app.nav,
@@ -581,6 +751,11 @@ impl XgViewApp {
                     false,
                     |s| egui::TextEdit::singleline(s).password(true).desired_width(f32::INFINITY),
                 );
+                if (setup.first.as_str(), setup.second.as_str())
+                    != (typed.0.as_str(), typed.1.as_str())
+                {
+                    setup.error = None;
+                }
                 if let Some(error) = &setup.error {
                     ui.add_space(theme::space::XS);
                     ui.label(RichText::new(error).color(theme::ERROR));
@@ -598,7 +773,7 @@ impl XgViewApp {
                     }
                 });
                 app.nav.close();
-                if confirm && app.commit_pin_setup() {
+                if confirm && app.commit_pin_setup(setup) {
                     return Answer::CLOSE_CHANGED;
                 }
                 if leave {
@@ -611,11 +786,23 @@ impl XgViewApp {
     }
 }
 
+/// One key of the PIN pad: its own colours and a soft frame, shared by the
+/// digits and the two function keys so the whole grid reads as one control.
+fn pin_key(label: &str, fg: egui::Color32, font_size: f32) -> egui::Button<'static> {
+    // No fixed fill or stroke: the caller tints the widget's three visual
+    // states, so a hover, a press and the focus ring show the way every other
+    // button in the program does. Painting one colour over all of them made
+    // the pad look dead under a finger or a remote.
+    egui::Button::new(egui::RichText::new(label.to_owned()).size(font_size).color(fg))
+        .corner_radius((font_size * 0.5).clamp(6.0, 12.0))
+}
+
 fn access_row_scope(row: usize) -> &'static str {
     match row {
         0 => "pin-pad-row-0",
         1 => "pin-pad-row-1",
-        _ => "pin-pad-row-2",
+        2 => "pin-pad-row-2",
+        _ => "pin-pad-row-3",
     }
 }
 

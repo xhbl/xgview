@@ -2588,36 +2588,102 @@ impl XgViewApp {
             ];
             let mut digit: Option<&str> = None;
             let mut delete = false;
-            let mut confirm = false;
             let mut cancel = false;
+            let mut dir = None;
             ctx.input_mut(|input| {
+                let none = egui::Modifiers::NONE;
                 for (index, key) in digits.iter().enumerate() {
-                    if input.consume_key(egui::Modifiers::NONE, *key) {
+                    if input.consume_key(none, *key) {
                         digit = Some(match index { 0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4", 5 => "5", 6 => "6", 7 => "7", 8 => "8", _ => "9" });
                     }
                 }
-                delete = input.consume_key(egui::Modifiers::NONE, Key::Backspace);
-                confirm = input.consume_key(egui::Modifiers::NONE, Key::Enter);
-                cancel = input.consume_key(egui::Modifiers::NONE, Key::Escape);
-                // Spend the panel hotkeys too: F1 must not open settings
-                // behind the prompt, nor a layout digit be read a second time.
-                for key in [Key::F1, Key::F2, Key::F11, Key::Space] {
-                    input.consume_key(egui::Modifiers::NONE, key);
+                delete = input.consume_key(none, Key::Backspace);
+                cancel = input.consume_key(none, Key::Escape);
+                // The arrows walk the pad's ring, the same declaration the
+                // other dialogs use: four row scopes, each a row. Taking them
+                // here stops the wall behind the modal from stepping too.
+                if input.consume_key(none, Key::ArrowLeft) { dir = Some(Dir::Left); }
+                if input.consume_key(none, Key::ArrowRight) { dir = Some(Dir::Right); }
+                if input.consume_key(none, Key::ArrowUp) { dir = Some(Dir::Up); }
+                if input.consume_key(none, Key::ArrowDown) { dir = Some(Dir::Down); }
+                // F1 must not open settings behind the prompt. Enter and Space
+                // are deliberately left in the queue: egui turns either into
+                // a click on the focused key, which is what makes a remote's
+                // confirm press the button the ring is standing on.
+                for key in [Key::F1, Key::F2, Key::F11] {
+                    input.consume_key(none, key);
                 }
             });
-            if let Some(prompt) = self.access_pin.payload.as_mut() {
-                if let Some(d) = digit { prompt.entered.push_str(d); }
-                if delete { prompt.entered.pop(); }
-                prompt.error = None;
+            if let (Some(direction), Some(focused)) =
+                (dir, ctx.memory(|memory| memory.focused()))
+            {
+                if let Some(target) = self.nav.step(focused, direction) {
+                    ctx.memory_mut(|memory| memory.request_focus(target));
+                }
             }
-            if confirm {
-                self.try_verify_pin();
+            if let Some(prompt) = self.access_pin.payload.as_mut() {
+                // Only a real edit clears the last error. Clearing it on
+                // every frame removed the answer to a wrong PIN before the
+                // window had a chance to draw it, so Confirm looked dead.
+                if digit.is_some() || delete {
+                    if let Some(d) = digit { prompt.entered.push_str(d); }
+                    if delete { prompt.entered.pop(); }
+                    prompt.error = None;
+                }
+            }
+            // The keypad has no Confirm: once the sequence is as long as the
+            // stored PIN it checks itself, whether typed on the number row
+            // or pressed on the keypad. Enter still submits early.
+            let entered = self.access_pin.payload.as_ref()
+                .map(|p| p.entered.clone()).unwrap_or_default();
+            let submitted = digit.is_some() && self.auto_check_pin(&entered);
+            if submitted {
+                let restore_focus = self.access_pin.close_restoring();
+                self.set_restore_focus(restore_focus, surface.kind);
+            } else if digit.is_some() && entered.len() >= self.pin_ready() {
+                let error = self.pin_failure();
+                if let Some(prompt) = self.access_pin.payload.as_mut() {
+                    prompt.entered.clear();
+                    prompt.error = Some(error);
+                }
             }
             if cancel {
                 self.access.pending = None;
-                self.access_pin.close();
+                let restore_focus = self.access_pin.close_restoring();
+                self.set_restore_focus(restore_focus, surface.kind);
             }
             return;
+        }
+        // The PIN setup owns its two fields the same way. Back closes this
+        // dialog, never the settings panel behind it: the passphrase window
+        // has this hand-back, and without one the press walks on and closes
+        // the panel the dialog was opened from.
+        if self.pin_setup.is_open_on(surface.kind) {
+            // A PIN is digits only. Drop every text event that is not one
+            // before the fields see it - egui 0.32 has no character filter,
+            // and cleaning the string afterwards leaves the caret sitting on
+            // a character that is no longer there.
+            ctx.input_mut(|input| {
+                input.events.retain(|event| match event {
+                    egui::Event::Text(text) => text.chars().all(|c| c.is_ascii_digit()),
+                    _ => true,
+                });
+            });
+            // A panel hotkey must not open a second panel under this one.
+            // Arrows, Enter and Space still belong to the navigation ring,
+            // and Backspace to the field being typed into.
+            ctx.input_mut(|input| {
+                for key in [Key::F1, Key::F2, Key::F11] {
+                    input.consume_key(egui::Modifiers::NONE, key);
+                }
+            });
+            if self.dialog_back_pressed(ctx) {
+                let restore_focus = self.pin_setup.close_restoring();
+                self.set_restore_focus(restore_focus, surface.kind);
+            }
+            // Do not return: the ring still has to walk the two fields and
+            // the two buttons. The Back press is already out of the queue,
+            // so the settings panel cannot answer the same press again.
         }
         // A panel drawn on the wall has no copy in a secondary window. Its keys
         // are answered in the wall's context; letting a window step into one of

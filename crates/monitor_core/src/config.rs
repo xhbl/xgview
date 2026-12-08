@@ -696,6 +696,10 @@ pub struct PinRecord {
     pub salt: String,
     pub hash: String,
     pub rounds: u32,
+    /// How many digits the PIN had. A pad that submits as soon as enough
+    /// digits are in needs to know how many is enough; a record written by an
+    /// older build has zero and falls back to the minimum length.
+    pub len: usize,
 }
 
 impl Default for PinRecord {
@@ -704,6 +708,7 @@ impl Default for PinRecord {
             salt: String::new(),
             hash: String::new(),
             rounds: crate::access::DEFAULT_ROUNDS,
+            len: 0,
         }
     }
 }
