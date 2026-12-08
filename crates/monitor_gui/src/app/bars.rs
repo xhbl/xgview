@@ -25,7 +25,6 @@ struct PortraitEndPaint {
     fullscreen: Response,
     back: Option<Response>,
     aspect: Option<Response>,
-    lock: Option<Response>,
 }
 
 /// The landscape bar's name, separator and standard layout buttons, as
@@ -204,12 +203,11 @@ impl XgViewApp {
             fullscreen,
             back: None,
             aspect: None,
-            lock: None,
         };
-        if let Some(lock) = self.paint_lock_button(ui) {
-            paint.items.push((lock.id, lock.rect));
-            paint.lock = Some(lock);
-        }
+        // The padlock stays on the landscape bar and the secondary window's
+        // bar. The upright bar is already the narrowest layout it has, and
+        // the gate is reached from the landscape bar or Settings instead.
+
         if self.scheduler.is_zoomed() {
             let back = icons::button(
                 ui,
@@ -244,7 +242,6 @@ impl XgViewApp {
             fullscreen,
             back,
             aspect,
-            lock,
         } = paint;
         items.extend(drawn);
         self.name(
@@ -273,9 +270,6 @@ impl XgViewApp {
                         (!aspect.clicked_by(egui::PointerButton::Primary)).then_some(aspect.id);
                 }
             }
-        }
-        if let Some(lock) = lock {
-            self.apply_lock_button(lock, SurfaceKind::Wall);
         }
     }
 
@@ -406,7 +400,14 @@ impl XgViewApp {
     /// controls open: the strip is docked to the same edges, and its own paging
     /// buttons are what a viewer reaches for while it is up.
     pub(super) fn page_arrows_shown(&self) -> bool {
-        self.is_portrait() && self.chrome.visible && !self.tile_bar.is_open()
+        // The start-up keypad sits over a plain black wall with no pages to
+        // turn: an arrow then walks the pad, and showing a page button behind
+        // it promised a press the lock would not answer. Both copies - the
+        // wall's and the Android overlay's - ask this one question.
+        self.is_portrait()
+            && self.chrome.visible
+            && !self.tile_bar.is_open()
+            && !self.startup_locked
     }
 
     /// Where the portrait viewport's page arrows are, and whether there is a

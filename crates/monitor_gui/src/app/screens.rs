@@ -1323,6 +1323,7 @@ impl XgViewApp {
                     self.download_panel.is_open(),
                     focused,
                     self.strip_has_focus(child),
+                    self.access_pin.is_open() || self.pin_setup.is_open(),
                 );
                 // The window is out of `self.windows` for the length of its
                 // viewport, so `any_zoomed()` cannot see the zoom it owns: its
@@ -2005,8 +2006,12 @@ mod window_bar_tests {
         let requested = source
             .find("XgViewApp::bars_requested(")
             .expect("the window asks through the shared judge");
-        let before = &source[requested.saturating_sub(600)..requested];
+        let before = &source[requested.saturating_sub(1000)..requested];
         assert!(before.contains("window.zoom.is_some()"), "the window's own claim, not a wall lookup");
+        assert!(
+            before.contains("self.access_pin.is_open() || self.pin_setup.is_open()"),
+            "a PIN prompt owns the keys here too, and must not wake the bars"
+        );
         let call = &source[requested..(requested + 400).min(source.len())];
         assert!(call.contains("window.bars"), "with its own band, not a bare click");
         assert!(call.contains("back_is_a_door_on(zoomed)"), "Back is judged on this surface");

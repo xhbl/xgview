@@ -6383,17 +6383,20 @@ mod tests {
 
         // The save panel: any focus at all inside it is the panel's, and a
         // frame in which it has not asked for a control yet counts too.
-        assert!(surface(false, true, Some(control), false), "the save panel is up");
-        assert!(surface(false, true, None, false), "the save panel, before its first focus");
+        assert!(surface(false, true, Some(control), false, false), "the save panel is up");
+        assert!(surface(false, true, None, false, false), "the save panel, before its first focus");
         // The strip: only its own controls, or the strip itself.
-        assert!(surface(true, false, Some(control), false), "a control of the strip");
-        assert!(surface(true, false, None, true), "the strip has the focus");
+        assert!(surface(true, false, Some(control), false, false), "a control of the strip");
+        assert!(surface(true, false, None, true, false), "the strip has the focus");
         // A strip that is merely up leaves the remote on the wall.
-        assert!(!surface(true, false, Some(elsewhere), false), "a strip that is only drawn");
-        assert!(!surface(true, false, None, false), "nothing focused at all");
+        assert!(!surface(true, false, Some(elsewhere), false, false), "a strip that is only drawn");
+        assert!(!surface(true, false, None, false, false), "nothing focused at all");
+        // The PIN keypad owns every key while it is up: an arrow on its buttons
+        // is not a request for the bars behind a full-screen wall.
+        assert!(surface(false, false, Some(elsewhere), false, true), "the PIN keypad");
         // Nothing of the picture's is open: the bars are the viewer's to ask
         // for, by the keys `menus_input` and `wall_event` name.
-        assert!(!surface(false, false, Some(elsewhere), false), "the menus themselves");
+        assert!(!surface(false, false, Some(elsewhere), false, false), "the menus themselves");
     }
 
     /// What arms the ring is a key that walks it, and never a key that changes
@@ -9717,8 +9720,8 @@ mod tests {
         );
         assert_eq!(
             bars.matches("self.apply_lock_button(lock, SurfaceKind::Wall)").count(),
-            2,
-            "both wall bars go through the shared lock helper"
+            1,
+            "only the landscape bar carries the padlock on the wall"
         );
         assert!(
             screens.contains("self.paint_lock_button(ui)")
@@ -10011,6 +10014,54 @@ mod tests {
                 && lookup.contains("SurfaceKind::Window(id) =>")
                 && lookup.contains(".find(|window| window.id == id)"),
             "the cross-surface focus lookup resolves the owner before answering"
+        );
+    }
+
+    /// The PIN prompt owns the screen it is drawn on, on both surfaces.
+    ///
+    /// A prompt raised by a gated magnify sits over a full-screen wall whose
+    /// bars have faded. Its keypad takes arrows, so those arrows used to be
+    /// read as menu input and bring the bars back behind the prompt. The one
+    /// shared judge now counts an open prompt as picture-owned, and the same
+    /// call is made from the wall and from every secondary window. The two
+    /// portrait-only pieces follow the same rule: no page arrows behind the
+    /// start-up keypad, and no padlock on the narrow bar.
+    #[test]
+    fn the_pin_prompt_never_wakes_the_bars_or_draws_its_neighbours() {
+        let chrome = include_str!("chrome.rs");
+        let judge = chrome.find("fn on_picture_surface(").unwrap();
+        let judge = &chrome[judge..(judge + 900).min(chrome.len())];
+        assert!(
+            judge.contains("pin_open") && judge.contains("pin_open\n            || save_panel_open"),
+            "an open prompt is one more surface that owns the keys"
+        );
+        let wall = &chrome[..chrome.find("fn on_picture_surface(").unwrap()];
+        assert!(
+            wall.contains("self.access_pin.is_open() || self.pin_setup.is_open()"),
+            "the wall passes its prompt state into the shared judge"
+        );
+        let screens = include_str!("screens.rs");
+        assert!(
+            screens.contains("self.access_pin.is_open() || self.pin_setup.is_open()"),
+            "a window passes the same state into that same judge"
+        );
+        let bars = include_str!("bars.rs");
+        let arrows = bars.find("fn page_arrows_shown(").unwrap();
+        let arrows = &bars[arrows..(arrows + 500).min(bars.len())];
+        assert!(
+            arrows.contains("!self.startup_locked"),
+            "the start-up keypad's black wall has no pages to turn"
+        );
+        let portrait = bars.find("fn paint_portrait_toolbar_c(").unwrap();
+        let portrait_end = bars.find("fn apply_portrait_toolbar_c(").unwrap();
+        let next_fn = bars[portrait_end..]
+            .find("\n    fn ")
+            .map(|at| portrait_end + at)
+            .unwrap_or(bars.len());
+        assert!(
+            !bars[portrait..portrait_end].contains("paint_lock_button")
+                && !bars[portrait_end..next_fn].contains("apply_lock_button"),
+            "the narrow bar has no padlock; the landscape bar and windows keep theirs"
         );
     }
 }

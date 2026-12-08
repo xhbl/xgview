@@ -186,6 +186,7 @@ impl XgViewApp {
             self.download_panel.is_open(),
             focused,
             self.strip_has_focus(ctx),
+            self.access_pin.is_open() || self.pin_setup.is_open(),
         );
         // While the picture is magnified and the bars are away, the band along
         // its top and bottom edge is the viewport's own bar being asked for,
@@ -264,8 +265,15 @@ impl XgViewApp {
         save_panel_open: bool,
         focused: Option<egui::Id>,
         strip_has_focus: bool,
+        pin_open: bool,
     ) -> bool {
-        save_panel_open
+        // The PIN keypad owns every key while it is up, including the arrows
+        // that walk its buttons. Counting those as menu input used to bring
+        // the bars back over a full-screen wall the moment a gated press put
+        // the prompt there. The keypad is a dialog of its own, on whichever
+        // surface asked for it, so it is never a request for the bars.
+        pin_open
+            || save_panel_open
             || (strip_open && (focused.is_some_and(tilebar::owns) || strip_has_focus))
     }
 
