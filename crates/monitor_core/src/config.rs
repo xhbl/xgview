@@ -669,18 +669,16 @@ pub enum LayoutScope {
 /// without bound.
 pub const MAX_PAGES: usize = 64;
 
-/// How long an authorized session stays good.
+/// The session modes an older configuration file may still carry.
 ///
-/// `Session` is the default and the one a viewer expects: one verification
-/// lasts until the program is closed or the viewer locks it. `Timeout` locks
-/// itself after a stretch without a protected action - watching and paging do
-/// not count as protected, so a wall left alone relocks itself. `Remembered`
-/// carries the authorization across a restart and is deliberately the weakest
-/// of the three: anyone at the machine after it is unlocked gets in too.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+/// The gate now has one number instead of three choices: a minutes-long idle
+/// timeout, where zero means the verification lasts for the whole run. The old
+/// file format is still read so an upgrade keeps what the viewer chose - and
+/// so the old `remembered` choice, which let anyone at the machine in after a
+/// restart, is deliberately not carried forward. It is never written back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "kebab-case")]
-pub enum SessionMode {
-    #[default]
+enum LegacySessionMode {
     Session,
     Timeout,
     Remembered,
@@ -719,22 +717,18 @@ impl Default for PinRecord {
 /// before this gate existed: `require_access` then returns immediately and
 /// nothing in the viewer changes. The settings checkbox reads the same field,
 /// so the switch and the PIN cannot disagree.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AccessConfig {
     pub pin: Option<PinRecord>,
-    pub mode: SessionMode,
+    /// Minutes of idle time before the gate relocks. Zero is the default and
+    /// means the verification lasts for the whole run - the old `session`
+    /// choice. A read of an older file folds its mode into this number.
     pub timeout_minutes: u32,
-}
-
-impl Default for AccessConfig {
-    fn default() -> Self {
-        Self {
-            pin: None,
-            mode: SessionMode::default(),
-            timeout_minutes: 15,
-        }
-    }
+    /// Only read from a configuration written before the three modes were
+    /// merged. Never written back: after `normalize` it is always `None`.
+    #[serde(rename = "mode", skip_serializing)]
+    legacy_mode: Option<LegacySessionMode>,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -1617,12 +1611,24 @@ impl AppConfig {
         if self.version == 0 {
             self.version = CONFIG_VERSION;
         }
-        // The idle window is a number of minutes on a slider. A hand-edited
-        // file could ask for zero - an immediate relock - or for years; both
-        // are outside what the settings can show, so bring them back to the
-        // one range the slider offers. No PIN means the value is never read,
-        // but normalising it here keeps a later switch from inheriting nonsense.
-        self.access.timeout_minutes = self.access.timeout_minutes.clamp(1, 240);
+        // Three session choices became one number. Fold what an older file
+        // said into the minutes value before clamping, then drop the mode so
+        // the next save writes only the number: `session` and `remembered`
+        // both mean "no idle timeout" (zero), `timeout` keeps its minutes.
+        // `remembered` is deliberately not preserved - it let anyone at the
+        // machine in after a restart, and turning the gate off is now the way
+        // to get that behaviour.
+        if let Some(mode) = self.access.legacy_mode.take() {
+            if mode != LegacySessionMode::Timeout {
+                self.access.timeout_minutes = 0;
+            }
+        }
+        // The idle window is a number of minutes on a slider. Zero is a real
+        // choice - no timeout at all - and 240 is its top; a hand-edited file
+        // asking for years is brought back to what the settings can show. No
+        // PIN means the value is never read, but normalising it here keeps a
+        // later switch from inheriting nonsense.
+        self.access.timeout_minutes = self.access.timeout_minutes.clamp(0, 240);
         // A phone has no second window and no switch to ask for one, so a
         // configuration brought over from a desktop must not carry the window
         // flag into a platform with nowhere to put a second viewport. Per-page
@@ -2025,15 +2031,35 @@ mod tests {
     fn access_defaults_to_off_for_old_configurations() {
         let legacy = AppConfig::from_json(r#"{"version":1,"groups":[],"cameras":[]}"#).unwrap();
         assert!(legacy.access.pin.is_none());
-        assert_eq!(legacy.access.mode, SessionMode::Session);
-        assert_eq!(legacy.access.timeout_minutes, 15);
+        assert_eq!(legacy.access.timeout_minutes, 0);
+    }
+
+    /// The three old modes fold into one number on load: a session that never
+    /// expired and a remembered one both become zero, while a chosen timeout
+    /// keeps its minutes. The mode is dropped so the next save writes only the
+    /// number - in particular the weak `remembered` mode never comes back.
+    #[test]
+    fn legacy_session_modes_fold_into_the_timeout_number() {
+        for (mode, minutes, expected) in [
+            ("session", 15, 0),
+            ("remembered", 15, 0),
+            ("timeout", 45, 45),
+        ] {
+            let data = format!(
+                r#"{{"version":1,"groups":[],"cameras":[],"access":{{"mode":"{mode}","timeout_minutes":{minutes}}}}}"#
+            );
+            let config = AppConfig::from_json(&data).unwrap();
+            assert_eq!(config.access.timeout_minutes, expected, "mode {mode}");
+            assert!(config.access.legacy_mode.is_none(), "mode {mode} must not be written back");
+            let json = config.to_json().unwrap();
+            assert!(!json.contains("\"mode\""), "mode {mode} must not be written back");
+        }
     }
 
     #[test]
     fn an_access_record_survives_a_save_and_load() {
         let mut config = AppConfig::default();
         config.access.pin = Some(crate::access::set_pin("4821").unwrap());
-        config.access.mode = SessionMode::Timeout;
         config.access.timeout_minutes = 30;
         let path = std::env::temp_dir().join(format!("xgview-access-{}.json", crate::model::new_id()));
         config.save(&path).unwrap();
@@ -2041,7 +2067,6 @@ mod tests {
         let record = restored.access.pin.as_ref().expect("the PIN comes back");
         assert!(crate::access::verify_pin("4821", record));
         assert!(!crate::access::verify_pin("4822", record));
-        assert_eq!(restored.access.mode, SessionMode::Timeout);
         assert_eq!(restored.access.timeout_minutes, 30);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(previous_path(&path));
@@ -2050,9 +2075,10 @@ mod tests {
     #[test]
     fn a_wild_timeout_is_brought_back_to_the_slider_range() {
         let mut config = AppConfig::default();
-        config.access.timeout_minutes = 0;
+        // Zero is the default and means "no timeout", so it must survive.
+        assert_eq!(config.access.timeout_minutes, 0);
         config.normalize();
-        assert_eq!(config.access.timeout_minutes, 1);
+        assert_eq!(config.access.timeout_minutes, 0);
         config.access.timeout_minutes = u32::MAX;
         config.normalize();
         assert_eq!(config.access.timeout_minutes, 240);

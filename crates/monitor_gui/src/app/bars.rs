@@ -207,7 +207,17 @@ impl XgViewApp {
             lock: None,
         };
         if self.config.access.pin.is_some() {
-            let lock = icons::button(ui, Icon::Close, false, &monitor_i18n::tr("toolbar-lock-tip"));
+            let unlocked = self.still_authorized();
+            let lock = icons::button(
+                ui,
+                if unlocked { Icon::Unlock } else { Icon::Lock },
+                unlocked,
+                &monitor_i18n::tr(if unlocked {
+                    "toolbar-unlock-tip"
+                } else {
+                    "toolbar-lock-tip"
+                }),
+            );
             paint.items.push((lock.id, lock.rect));
             paint.lock = Some(lock);
         }
@@ -278,7 +288,11 @@ impl XgViewApp {
         if let Some(lock) = lock {
             self.name(&lock, "toolbar-lock");
             if lock.clicked() {
-                self.lock_access();
+                if self.still_authorized() {
+                    self.lock_access();
+                } else {
+                    self.require_access(PendingIntent::Unlock, SurfaceKind::Wall);
+                }
             }
         }
     }
@@ -811,7 +825,17 @@ impl XgViewApp {
         let settings = icons::button(ui, Icon::Gear, self.show_settings, &monitor_i18n::tr("toolbar-settings-tip"));
         let devices = icons::button(ui, Icon::Plus, self.discovery.open, &monitor_i18n::tr("toolbar-add-devices-tip"));
         let lock = self.config.access.pin.is_some().then(|| {
-            icons::button(ui, Icon::Close, false, &monitor_i18n::tr("toolbar-lock-tip"))
+            let unlocked = self.still_authorized();
+            icons::button(
+                ui,
+                if unlocked { Icon::Unlock } else { Icon::Lock },
+                unlocked,
+                &monitor_i18n::tr(if unlocked {
+                    "toolbar-unlock-tip"
+                } else {
+                    "toolbar-lock-tip"
+                }),
+            )
         });
         let mut items = vec![
             (fullscreen.id, fullscreen.rect),
@@ -871,7 +895,13 @@ impl XgViewApp {
         if let Some(lock) = lock {
             self.name(&lock, "toolbar-lock");
             if lock.clicked() {
-                self.lock_access();
+                // An open gate locks straight away; a shut one needs the PIN
+                // before it opens. The icon the viewer pressed says which.
+                if self.still_authorized() {
+                    self.lock_access();
+                } else {
+                    self.require_access(PendingIntent::Unlock, SurfaceKind::Wall);
+                }
             }
         }
     }

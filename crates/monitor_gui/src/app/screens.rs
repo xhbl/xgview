@@ -1856,20 +1856,33 @@ impl XgViewApp {
                                         self.toggle_window_fullscreen(ui.ctx(), window);
                                     }
                                     items.push((fullscreen.id, fullscreen.rect));
-                                    // The same lock as the wall's bar, next to
-                                    // full screen. Only drawn while a PIN is
-                                    // set; locking works on every surface.
+                                    // The same two-state lock as the wall's
+                                    // bar, next to full screen. Only drawn
+                                    // while a PIN is set; both locking and
+                                    // unlocking work on every surface.
                                     if self.config.access.pin.is_some() {
+                                        let unlocked = self.still_authorized();
                                         let lock = icons::button(
                                             ui,
-                                            Icon::Close,
-                                            false,
-                                            &monitor_i18n::tr("toolbar-lock-tip"),
+                                            if unlocked { Icon::Unlock } else { Icon::Lock },
+                                            unlocked,
+                                            &monitor_i18n::tr(if unlocked {
+                                                "toolbar-unlock-tip"
+                                            } else {
+                                                "toolbar-lock-tip"
+                                            }),
                                         );
                                         self.name(&lock, "toolbar-lock");
                                         items.push((lock.id, lock.rect));
                                         if lock.clicked() {
-                                            self.lock_access();
+                                            if self.still_authorized() {
+                                                self.lock_access();
+                                            } else {
+                                                self.require_access(
+                                                    PendingIntent::Unlock,
+                                                    SurfaceKind::Window(window.id),
+                                                );
+                                            }
                                         }
                                     }
                                 });

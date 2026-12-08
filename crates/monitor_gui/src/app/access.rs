@@ -14,7 +14,6 @@
 
 use std::time::{Duration, Instant};
 
-use monitor_core::config::SessionMode;
 use monitor_core::layout::GridLayout;
 
 use super::{SettingsTab, TileBarAction};
@@ -78,6 +77,8 @@ pub(super) enum PendingIntent {
     /// Opening a tile's context menu.
     ContextMenu,
     Swap,
+    /// The toolbar's lock button while the gate is shut: verify to open it.
+    Unlock,
     /// The settings switch being turned off: verify before clearing the PIN.
     DisableAccess,
     /// The PIN being changed: verify the current one before asking for a new.
@@ -107,20 +108,21 @@ impl AccessState {
         self.cooldown_until.is_some_and(|until| now < until)
     }
 
-    /// Whether this run is authorized under `mode`.
+    /// Whether this run is authorized.
     ///
-    /// `Remembered` starts authorized: its whole point is to carry the answer
-    /// across a restart, and that answer lives on in the configuration. The
-    /// other two modes start locked. An expired `Timeout` is answered here
-    /// rather than cleared, so a watcher leaving and coming back does not have
-    /// its state rewritten on every frame.
-    pub(super) fn authorized(&self, mode: SessionMode, timeout: Duration, now: Instant) -> bool {
-        match mode {
-            SessionMode::Remembered => true,
-            SessionMode::Session => self.authorized_at.is_some(),
-            SessionMode::Timeout => self.last_protected_at.is_some_and(|at| {
+    /// A zero timeout is the whole-run session: one verification lasts until
+    /// the viewer locks it or the program exits. A positive one is an idle
+    /// window since the last protected action; watching and paging do not
+    /// refresh it. An expired window is answered here rather than cleared, so
+    /// a watcher leaving and coming back has its state rewritten only when a
+    /// protected action is actually tried.
+    pub(super) fn authorized(&self, timeout: Duration, now: Instant) -> bool {
+        if timeout.is_zero() {
+            self.authorized_at.is_some()
+        } else {
+            self.last_protected_at.is_some_and(|at| {
                 now.saturating_duration_since(at) <= timeout
-            }),
+            })
         }
     }
 
@@ -162,23 +164,20 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_run_is_locked_except_in_remembered_mode() {
+    fn a_fresh_run_is_locked() {
         let state = AccessState::default();
-        let timeout = Duration::from_secs(15 * 60);
         let now = at(0);
-        assert!(!state.authorized(SessionMode::Session, timeout, now));
-        assert!(!state.authorized(SessionMode::Timeout, timeout, now));
-        assert!(state.authorized(SessionMode::Remembered, timeout, now));
+        assert!(!state.authorized(Duration::ZERO, now));
+        assert!(!state.authorized(Duration::from_secs(15 * 60), now));
     }
 
     #[test]
-    fn a_verified_session_lasts_until_locked() {
+    fn a_zero_timeout_lasts_until_locked_and_ignores_the_clock() {
         let mut state = AccessState::default();
-        let timeout = Duration::from_secs(15 * 60);
         state.authorize(at(0));
-        assert!(state.authorized(SessionMode::Session, timeout, at(3600)));
+        assert!(state.authorized(Duration::ZERO, at(3600)));
         state.lock();
-        assert!(!state.authorized(SessionMode::Session, timeout, at(3600)));
+        assert!(!state.authorized(Duration::ZERO, at(3600)));
     }
 
     #[test]
@@ -186,11 +185,11 @@ mod tests {
         let mut state = AccessState::default();
         let timeout = Duration::from_secs(15 * 60);
         state.authorize(at(0));
-        assert!(state.authorized(SessionMode::Timeout, timeout, at(14 * 60)));
-        assert!(!state.authorized(SessionMode::Timeout, timeout, at(16 * 60)));
+        assert!(state.authorized(timeout, at(14 * 60)));
+        assert!(!state.authorized(timeout, at(16 * 60)));
         // A `touch` is what a protected action makes; a watcher does not call it.
         state.authorize(at(20 * 60));
-        assert!(state.authorized(SessionMode::Timeout, timeout, at(21 * 60)));
+        assert!(state.authorized(timeout, at(21 * 60)));
     }
 
     #[test]

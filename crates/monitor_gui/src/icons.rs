@@ -44,6 +44,10 @@ pub enum Icon {
     Right,
     /// Close something: two strokes crossed.
     Close,
+    /// The gate is locked: a padlock with its shackle closed.
+    Lock,
+    /// The gate is open: the same padlock with its shackle lifted.
+    Unlock,
     /// Turn upright: a tall viewport.
     Portrait,
     /// Turn on its side: a widescreen viewport.
@@ -572,6 +576,23 @@ pub fn paint_turned(painter: &Painter, rect: Rect, icon: Icon, stroke: Stroke, t
             painter.add(line(&[at(0.16, 0.16), at(0.84, 0.84)]));
             painter.add(line(&[at(0.84, 0.16), at(0.16, 0.84)]));
         }
+        // The body is the same in both states; only the shackle moves. The
+        // lifted one starts and ends higher, which is the whole difference a
+        // viewer needs at this size.
+        Icon::Lock => {
+            painter.rect_stroke(square(0.14, 0.46, 0.86, 0.92), CornerRadius::same(2), stroke, StrokeKind::Inside);
+            painter.add(line(&[at(0.33, 0.46), at(0.33, 0.28)]));
+            painter.add(circle_arc(rect, turned, (0.5, 0.28), 0.17, 180.0, 360.0, stroke));
+            painter.add(line(&[at(0.67, 0.28), at(0.67, 0.46)]));
+            painter.add(line(&[at(0.50, 0.64), at(0.50, 0.76)]));
+        }
+        Icon::Unlock => {
+            painter.rect_stroke(square(0.14, 0.46, 0.86, 0.92), CornerRadius::same(2), stroke, StrokeKind::Inside);
+            painter.add(line(&[at(0.33, 0.46), at(0.33, 0.23)]));
+            painter.add(circle_arc(rect, turned, (0.5, 0.23), 0.17, 180.0, 360.0, stroke));
+            painter.add(line(&[at(0.67, 0.23), at(0.67, 0.31)]));
+            painter.add(line(&[at(0.50, 0.64), at(0.50, 0.76)]));
+        }
         Icon::Portrait => {
             // A tall viewport, 9:16 - the shape the wall takes once the button
             // is pressed.
@@ -917,6 +938,21 @@ mod tests {
         };
 
         assert_eq!(run(&["a", "b", "c"]), run(&["c", "a", "b"]));
+    }
+
+    /// The two lock states share a body but not a shackle: the lifted shackle
+    /// has to end higher, or the two icons read as the same padlock and the
+    /// toolbar cannot say whether a press will lock or ask for the PIN.
+    #[test]
+    fn the_unlocked_shackle_is_lifted_above_the_locked_one() {
+        let source = include_str!("icons.rs");
+        let locked = source.find("Icon::Lock => {").unwrap();
+        let unlocked = source.find("Icon::Unlock => {").unwrap();
+        let body = &source[locked..unlocked];
+        assert!(body.contains("at(0.33, 0.28)"), "the closed shackle joins the body lower down");
+        let body = &source[unlocked..];
+        assert!(body.contains("at(0.33, 0.23)"), "the open shackle must start higher");
+        assert!(body.contains("at(0.67, 0.31)"), "and stop short of the body");
     }
 
     /// A turned icon is still drawn inside its square and is not inverted: the

@@ -4204,10 +4204,9 @@ impl XgViewApp {
         if self.config.access.pin.is_none() {
             return true;
         }
-        let mode = self.config.access.mode;
         let timeout = Duration::from_secs(u64::from(self.config.access.timeout_minutes) * 60);
         let now = Instant::now();
-        if self.access.authorized(mode, timeout, now) {
+        if self.access.authorized(timeout, now) {
             self.access.touched(now);
             return true;
         }
@@ -4266,7 +4265,7 @@ impl XgViewApp {
             return true;
         }
         let timeout = Duration::from_secs(u64::from(self.config.access.timeout_minutes) * 60);
-        self.access.authorized(self.config.access.mode, timeout, Instant::now())
+        self.access.authorized(timeout, Instant::now())
     }
 
     /// Opens the settings panel on a tab, through the gate.
@@ -4342,6 +4341,11 @@ impl XgViewApp {
             PendingIntent::ZoomHere => { self.magnify_command(); }
             PendingIntent::Playback => { self.tile_bar_activate(TileBarAction::Playback, ctx); }
             PendingIntent::TileBar(action) => { self.tile_bar_activate(action, ctx); }
+            PendingIntent::Unlock => {
+                // The passing PIN itself authorized the run - that is what
+                // unlocking means here - so there is no follow-up action. The
+                // toolbar repaints with the open padlock on the next frame.
+            }
             PendingIntent::ContextMenu => {
                 // Only now, with the PIN checked out, may the remembered press
                 // open its menu. Marking it ready here - rather than when the

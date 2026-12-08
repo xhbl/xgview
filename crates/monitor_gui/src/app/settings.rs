@@ -949,6 +949,38 @@ impl XgViewApp {
         }
 
         ui.add_space(theme::space::XS);
+        // One number replaces the three radio choices: zero is a whole-run
+        // session, any positive value is an idle window in minutes. The
+        // slider carries its own reset button, set to zero so pressing it
+        // returns to the default "no timeout" rather than a remembered number.
+        // `controls::slider` also turns the remote's Left and Right into steps
+        // while Up and Down keep walking the form.
+        let timeout = controls::slider(
+            &mut self.nav,
+            ui,
+            &mut self.config.access.timeout_minutes,
+            0..=240,
+            1.0,
+            // Reuse the blackout tab's minutes unit: its Fluent value carries
+            // the leading space that makes the slider read "0 min" rather
+            // than "0Minutes", in every language at once.
+            &monitor_i18n::tr("settings-blackout-minutes"),
+            &monitor_i18n::tr("settings-timeout"),
+            0,
+        );
+        dirty |= timeout.changed();
+        // Zero is a real choice, so say what it does where the slider is: the
+        // gate stays open until the viewer locks it or the program closes.
+        ui.label(
+            RichText::new(monitor_i18n::tr("settings-timeout-hint"))
+                .small()
+                .color(theme::TEXT_DIM),
+        );
+
+        ui.add_space(theme::space::XS);
+        // Both actions end the section on one row. Changing the PIN is a
+        // confirmation of the current one; locking needs none and takes
+        // effect at once, closing the panels with it.
         ui.horizontal(|ui| {
             let change = self.nav.tracked(ui.button(monitor_i18n::tr("settings-change-pin")));
             if change.clicked() {
@@ -956,40 +988,10 @@ impl XgViewApp {
                     .then_some(change.id);
                 self.require_pin_confirm(PendingIntent::ChangePin, from);
             }
+            if self.nav.tracked(ui.button(monitor_i18n::tr("settings-lock-now"))).clicked() {
+                self.lock_access();
+            }
         });
-
-        ui.add_space(theme::space::XS);
-        let mut mode = self.config.access.mode;
-        for (candidate, label) in [
-            (monitor_core::config::SessionMode::Session, "settings-mode-session"),
-            (monitor_core::config::SessionMode::Timeout, "settings-mode-timeout"),
-            (monitor_core::config::SessionMode::Remembered, "settings-mode-remembered"),
-        ] {
-            let radio = self.nav.tracked(
-                ui.radio_value(&mut mode, candidate, monitor_i18n::tr(label)),
-            );
-            if radio.clicked() && mode == candidate {
-                self.config.access.mode = mode;
-                dirty = true;
-            }
-        }
-
-        if self.config.access.mode == monitor_core::config::SessionMode::Timeout {
-            let mut minutes = self.config.access.timeout_minutes;
-            let slider = self.nav.tracked(
-                ui.add(egui::Slider::new(&mut minutes, 1..=240)
-                    .text(monitor_i18n::tr("settings-timeout"))),
-            );
-            if slider.changed() {
-                self.config.access.timeout_minutes = minutes;
-                dirty = true;
-            }
-        }
-
-        ui.add_space(theme::space::XS);
-        if self.nav.tracked(ui.button(monitor_i18n::tr("settings-lock-now"))).clicked() {
-            self.lock_access();
-        }
         dirty
     }
 
