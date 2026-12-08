@@ -4436,11 +4436,15 @@ impl XgViewApp {
         opened |= self.layout_editor.hand_off_on(ctx, kind, false);
         opened |= self.camera_edit.hand_off_on(ctx, kind, true);
         opened |= self.remove_confirm.hand_off_on(ctx, kind, false);
-        // The PIN windows need the same first-frame focus as every other
+        // The PIN prompt needs the same first-frame focus as every other
         // dialog: an anchor alone does not put the remote's ring on a control
-        // the frame has not drawn yet. Both follow the surface that asked.
+        // the frame has not drawn yet. It follows the surface that asked.
         opened |= self.access_pin.hand_off_on(ctx, kind, false);
-        opened |= self.pin_setup.hand_off_on(ctx, kind, false);
+        // The setup window's first field is only known once it is drawn. A
+        // Change comes from the replay at the top of `end_frame`, so on the
+        // opening frame its anchor is still empty: a plain `hand_off_on` here
+        // spent that one chance on nothing and the window opened with the
+        // ring stuck behind it. Wait for the anchor the way the picker does.
         opened
     }
 
@@ -4482,6 +4486,11 @@ impl XgViewApp {
         // arrows go to the grid.
         let picker_ready = self.file_picker.is_open() && self.file_picker.anchor.is_some();
         opened |= self.file_picker.hand_off_when(ctx, picker_ready, false);
+        // The setup window's first field is drawn a frame after it opens, and
+        // a Change opens it from the replay above. Waiting for the anchor is
+        // what puts the ring on that field on the frame it first exists.
+        let setup_ready = self.pin_setup.is_open() && self.pin_setup.anchor.is_some();
+        opened |= self.pin_setup.hand_off_when(ctx, setup_ready, false);
         if opened {
             self.swallow_confirm = 10;
         }

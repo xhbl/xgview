@@ -420,8 +420,14 @@ impl XgViewApp {
         let record = self.config.access.pin.clone();
         let ok = record.as_ref().is_some_and(|r| monitor_core::access::verify_pin(entered, r));
         if ok {
-            self.access.authorize(Instant::now());
+            // Take the intent before authorizing: `authorize` clears `pending`
+            // as part of a successful run, so taking it afterwards yielded
+            // None on every verification. The replay at the end of the frame
+            // then had nothing to carry out - the change-PIN prompt closed
+            // without opening its setup window, and every other gated action
+            // silently lost its follow-up.
             self.access_granted = self.access.pending.take();
+            self.access.authorize(Instant::now());
             return true;
         }
         self.access.failed(Instant::now());
