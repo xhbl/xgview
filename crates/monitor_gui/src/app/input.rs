@@ -379,12 +379,11 @@ impl XgViewApp {
         let Some(source) = view.cells.get(cell).copied().flatten() else {
             return;
         };
-        // Moving a camera changes the order every surface reads, so a drag
-        // cannot even start until the gate has passed. A refused start leaves
-        // no drag behind for the release to commit.
-        if !self.require_access(PendingIntent::Swap, surface.kind) {
-            return;
-        }
+        // A press is not yet a swap: the same down can become a click that
+        // only moves the focus, or a double click that magnifies. Asking for
+        // the PIN here made every single click on a tile demand "Move camera".
+        // The gate is checked when the gesture actually becomes a drag, in
+        // `settle_swap_drag`, and again at the drop before the order is written.
         self.swap_drag = Some(SwapDrag {
             surface: surface.kind,
             source,
@@ -556,6 +555,16 @@ impl XgViewApp {
             #[cfg(not(target_os = "android"))]
             const STILL_POINTS: f32 = 6.0;
             if time - drag.started >= 0.4 && (pos - drag.origin).length() <= STILL_POINTS {
+                // The long press has now declared itself a swap. This - not
+                // the first press, which may still turn out to be a click or
+                // a double click - is the moment to ask for the PIN. A refused
+                // check drops the gesture instead of leaving a drag the
+                // release could commit; the drop checks again for a session
+                // that expires mid-gesture.
+                if !self.require_access(PendingIntent::Swap, surface.kind) {
+                    self.cancel_swap_drag(surface.ctx);
+                    return;
+                }
                 drag.active = true;
                 // The picture is grabbed once, when the gesture becomes a
                 // swap: the drag is short and the tile must not be re-read

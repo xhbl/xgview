@@ -692,6 +692,7 @@ pin-why-devices = 添加设备 · PIN
 pin-why-layout = 更改布局 · PIN
 pin-why-zoom = 放大画面 · PIN
 pin-why-recording = 录像 · PIN
+pin-why-camera-menu = 摄像头菜单 · PIN
 pin-why-swap = 换位 · PIN
 pin-why-disable = 关闭访问控制 · PIN
 pin-why-change = 修改 PIN · PIN

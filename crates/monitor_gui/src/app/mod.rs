@@ -2041,6 +2041,16 @@ pub struct XgViewApp {
     /// the action is carried out after the prompt has closed and the focus has
     /// been settled, never from inside the window's draw.
     access_granted: Option<PendingIntent>,
+    /// The context menu a locked right press asked for: which surface and tile
+    /// it was on, the point to anchor it at, and whether the PIN has since
+    /// passed. Kept outside `PendingIntent` because egui's position is not
+    /// `Eq`; the intent itself only says why the PIN was asked for.
+    ///
+    /// The ready flag matters: painting consumes this field every frame, but
+    /// the menu must not appear while the prompt is still up. Without it the
+    /// menu opened on the frame after the refusal and the first digit pressed
+    /// closed it, leaving nothing to open once the PIN passed.
+    context_menu_replay: Option<(Option<u64>, usize, egui::Pos2, bool)>,
     /// Whether the group-name field is to be given the focus as it is drawn:
     /// set when a group has just been added, so its name is typed over at once.
     focus_group_name: bool,
@@ -2544,6 +2554,7 @@ impl XgViewApp {
             pin_setup: Modal::default(),
             access: AccessState::default(),
             access_granted: None,
+            context_menu_replay: None,
             focus_group_name: false,
             group_remove: None,
             reorder: None,
@@ -4217,6 +4228,7 @@ impl XgViewApp {
     /// who was mid-edit from carrying that edit past the lock.
     fn lock_access(&mut self) {
         self.access.lock();
+        self.context_menu_replay = None;
         self.show_settings = false;
         self.discovery.open = false;
         self.layout_picker.close();
@@ -4330,6 +4342,16 @@ impl XgViewApp {
             PendingIntent::ZoomHere => { self.magnify_command(); }
             PendingIntent::Playback => { self.tile_bar_activate(TileBarAction::Playback, ctx); }
             PendingIntent::TileBar(action) => { self.tile_bar_activate(action, ctx); }
+            PendingIntent::ContextMenu => {
+                // Only now, with the PIN checked out, may the remembered press
+                // open its menu. Marking it ready here - rather than when the
+                // press was refused - keeps the menu shut while the prompt is
+                // up: a menu opened under the keypad would be dismissed by the
+                // first digit and be gone by the time this replay runs.
+                if let Some((owner, camera, at, _)) = self.context_menu_replay.take() {
+                    self.context_menu_replay = Some((owner, camera, at, true));
+                }
+            }
             PendingIntent::DisableAccess => {
                 // The current PIN checked out, so the switch may turn off.
                 self.config.access.pin = None;
@@ -9230,6 +9252,31 @@ mod tests {
         );
     }
 
+    #[test]
+    fn a_context_menu_waits_for_the_pin_before_it_can_open() {
+        let source = include_str!("mod.rs");
+        let at = source.find("fn replay_granted(").unwrap();
+        let rest = &source[at..];
+        let end = rest.find("\n    fn ").unwrap_or(rest.len());
+        let body = &rest[..end];
+        assert!(
+            body.contains("PendingIntent::ContextMenu =>"),
+            "the passing PIN must reach the remembered menu"
+        );
+        assert!(
+            body.contains("Some((owner, camera, at, true))"),
+            "only the replay marks the menu ready; the refused press stores it false"
+        );
+        let wall = include_str!("wall.rs");
+        let view = wall.find("fn paint_view(").unwrap();
+        let popup = wall[view..].find("egui::Popup::context_menu(&response)").unwrap() + view;
+        let head = &wall[view..popup];
+        assert!(
+            head.contains("ready && owner == self.window_view"),
+            "painting must ignore a press that has not passed the gate yet"
+        );
+    }
+
     /// Every entrance that can change the wall must pass the gate.
     ///
     /// The check is on source, not on a running app: a future entrance that
@@ -9246,6 +9293,14 @@ mod tests {
             ("paging.rs", "fn zoom_to("),
             ("screens.rs", "fn magnify_command("),
             ("wall.rs", "fn tile_bar_activate("),
+            // The camera menu is gated as a whole: refusing the right press
+            // leaves no menu to act on.
+            ("wall.rs", "fn paint_view("),
+            // A swap asks when the press becomes a drag, not when it lands:
+            // `track_swap_drag` also handles a plain click that only moves the
+            // focus, and must stay ungated. The drop re-checks in the same
+            // function, so both gates are in `settle_swap_drag` and here.
+            ("input.rs", "fn settle_swap_drag("),
             ("input.rs", "fn track_swap_drag("),
             ("persist.rs", "fn poll_sealing("),
         ];

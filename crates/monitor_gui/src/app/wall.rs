@@ -923,7 +923,7 @@ impl XgViewApp {
     // gathers it once and passes it through, rather than re-deriving it per tile.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn paint_view(
-        &self,
+        &mut self,
         ui: &mut egui::Ui,
         area: Rect,
         cameras: &[CameraSource],
@@ -1001,13 +1001,66 @@ impl XgViewApp {
                     // with a one-frame force that never anchors the menu.
                     let right_click = response.clicked_by(egui::PointerButton::Secondary);
                     let long_touch_may_open = zoomed && response.long_touched();
+                    let asked = right_click || long_touch_may_open;
                     let moved_same_menu =
                         right_click && response.context_menu_opened();
-                    let open = right_click || long_touch_may_open;
+                    // The menu itself is what the gate protects: a locked
+                    // press opens the PIN prompt and no menu at all. Once the
+                    // PIN checks out, the replay opens this same tile's menu at
+                    // the point that was pressed, so the viewer need not
+                    // right-click a second time. The position lives beside the
+                    // app rather than in `PendingIntent` because egui's `Pos2`
+                    // is not `Eq`.
+                    // Only a replay made ready by a passing PIN may open the
+                    // menu here. The refused press itself is stored without
+                    // that flag: consuming it on the frame after the refusal
+                    // would pop the menu up under the PIN keypad, where the
+                    // first digit's click closes it before the check finishes.
+                    let replay_at = self.context_menu_replay.and_then(
+                        |(owner, camera, at, ready)| {
+                            (ready && owner == self.window_view && camera == camera_index)
+                                .then_some(at)
+                        },
+                    );
+                    let allowed = if asked {
+                        let at = response
+                            .interact_pointer_pos()
+                            .or_else(|| ui.ctx().pointer_hover_pos())
+                            .unwrap_or_else(|| rect.center());
+                        let surface = self
+                            .window_view
+                            .map(SurfaceKind::Window)
+                            .unwrap_or(SurfaceKind::Wall);
+                        if self.require_access(PendingIntent::ContextMenu, surface) {
+                            true
+                        } else {
+                            self.context_menu_replay =
+                                Some((self.window_view, camera_index, at, false));
+                            false
+                        }
+                    } else {
+                        true
+                    };
+                    // Open a replayed menu through the same memory slot the
+                    // ordinary right click uses. `Popup::context_menu` stores
+                    // its anchor point in egui's memory on the frame it opens;
+                    // all later frames read that point back through the
+                    // `PointerFixed` anchor. `at_position` would sidestep the
+                    // slot, so the menu would draw on this one frame and vanish
+                    // on the next when the anchor had no remembered position.
+                    // Pass the point that was pressed, not the pointer's
+                    // current position - the pointer is over the PIN pad now.
+                    if let Some(at) = replay_at {
+                        let id = egui::Popup::default_response_id(&response);
+                        #[allow(deprecated)]
+                        ui.ctx().memory_mut(|mem| mem.open_popup_at(id, at));
+                        self.context_menu_replay = None;
+                    }
+                    let open = asked && allowed;
                     let close = response.clicked() && !long_touch_may_open;
                     let command = if open {
                         Some(true.into())
-                    } else if close {
+                    } else if close || (asked && !allowed) {
                         Some(false.into())
                     } else {
                         None
@@ -3022,6 +3075,33 @@ mod tests {
         assert!(
             !source.contains("egui::Popup::context_menu(&response)\n                        .open("),
             "a forced open would drop the pointer anchor and the open state"
+        );
+    }
+
+    #[test]
+    fn the_camera_menu_is_gated_before_it_opens() {
+        let source = include_str!("wall.rs");
+        let source = &source[..source.find("#[cfg(test)]").unwrap_or(source.len())];
+        let view = source.find("fn paint_view(").unwrap();
+        let popup = source[view..].find("egui::Popup::context_menu(&response)").unwrap() + view;
+        let head = &source[view..popup];
+        assert!(
+            head.contains("PendingIntent::ContextMenu"),
+            "the right press must ask the gate before the menu is built"
+        );
+        assert!(
+            head.contains("asked && !allowed"),
+            "a refused press must close the menu, not leave it up"
+        );
+        assert!(
+            head.contains("context_menu_replay =\n                                Some((self.window_view, camera_index, at, false))"),
+            "the refused press must be kept but not ready: a menu opened before the PIN passes \
+             is dismissed by the first digit and is gone when the replay runs"
+        );
+        assert!(
+            source.contains("mem.open_popup_at(id, at)"),
+            "the replay must store the pressed point in egui's popup slot; at_position does not, \
+             so the menu would vanish on the frame after it opened"
         );
     }
 

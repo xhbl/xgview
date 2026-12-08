@@ -819,6 +819,7 @@ fn intent_label(intent: &PendingIntent) -> String {
         PendingIntent::LayoutPicker(_) | PendingIntent::SetLayout(_) => "pin-why-layout",
         PendingIntent::ZoomChannel(_) | PendingIntent::ZoomHere => "pin-why-zoom",
         PendingIntent::Playback | PendingIntent::TileBar(_) => "pin-why-recording",
+        PendingIntent::ContextMenu => "pin-why-camera-menu",
         PendingIntent::Swap => "pin-why-swap",
         PendingIntent::DisableAccess => "pin-why-disable",
         PendingIntent::ChangePin => "pin-why-change",

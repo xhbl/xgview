@@ -75,6 +75,8 @@ pub(super) enum PendingIntent {
     ZoomHere,
     Playback,
     TileBar(TileBarAction),
+    /// Opening a tile's context menu.
+    ContextMenu,
     Swap,
     /// The settings switch being turned off: verify before clearing the PIN.
     DisableAccess,

@@ -690,6 +690,7 @@ pin-why-devices = Добавить устройство · PIN
 pin-why-layout = Сменить раскладку · PIN
 pin-why-zoom = Увеличение · PIN
 pin-why-recording = Запись · PIN
+pin-why-camera-menu = Меню камеры · PIN
 pin-why-swap = Переместить камеру · PIN
 pin-why-disable = Отключить контроль доступа · PIN
 pin-why-change = Сменить PIN · PIN

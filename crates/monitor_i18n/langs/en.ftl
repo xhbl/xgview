@@ -748,6 +748,7 @@ pin-why-devices = Add a device · PIN
 pin-why-layout = Change layout · PIN
 pin-why-zoom = Magnify · PIN
 pin-why-recording = Recording · PIN
+pin-why-camera-menu = Camera menu · PIN
 pin-why-swap = Move camera · PIN
 pin-why-disable = Turn off access control · PIN
 pin-why-change = Change PIN · PIN
