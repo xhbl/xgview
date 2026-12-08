@@ -482,17 +482,18 @@ impl XgViewApp {
         let mut verify = false;
         let mut cancelled = false;
         // Sized for the tightest screen this runs on: a 720x1520 phone laid
-        // sideways gives egui about 360 points of height. Four 40-point keys
+        // sideways gives egui about 360 points of height. Four 44-point keys
         // plus three 8-point gaps leave room for the title, the intent line,
         // the read-out and an error row without pushing Confirm off the edge.
+        // The side and bottom margins are kept tight so the keys can be tall.
         // One static geometry everywhere: a taller window just gets more air.
         let gap = 8.0_f32;
-        let key_h = 40.0_f32;
+        let key_h = 44.0_f32;
         let key_w = 70.0_f32;
         let pad_w = key_w * 3.0 + gap * 2.0;
         let font_size = 18.0_f32;
         let dot_h = 32.0_f32;
-        let width = pad_w + 34.0;
+        let width = pad_w + 20.0;
         self.modal_frame(
             ctx,
             "xgview-access-pin",
@@ -503,9 +504,12 @@ impl XgViewApp {
                 // the cross is not drawn at all: the only ways out are a right
                 // PIN or two Back/Esc presses, and offering a third that does
                 // nothing would only invite a press that seems ignored.
+                // The key glyph names the dialog itself, so it belongs on
+                // the title, not on the reason line below it.
+                let title = format!("\u{1f511} {}", monitor_i18n::tr("pin-verify-title"));
                 let bar = dialogs::title_bar(
                     ui,
-                    &monitor_i18n::tr("pin-verify-title"),
+                    &title,
                     !app.startup_locked,
                     &monitor_i18n::tr("dialog-close"),
                 );
@@ -515,10 +519,29 @@ impl XgViewApp {
                 if bar.close.is_some_and(|button| button.clicked()) {
                     cancelled = true;
                 }
+                // The reason line sits in the same centred column as the
+                // read-out. A left-aligned line at one width and a centred
+                // dot row at another read as two separate blocks; here they
+                // share one block and one breath.
+                let pad = ((ui.available_width() - pad_w) / 2.0).max(0.0);
                 if let Some(intent) = app.access.pending.as_ref() {
-                    ui.label(RichText::new(intent_label(intent)).small().color(theme::TEXT_DIM));
+                    ui.horizontal(|ui| {
+                        ui.add_space(pad);
+                        ui.allocate_ui_with_layout(
+                            egui::vec2(pad_w, ui.text_style_height(&egui::TextStyle::Small)),
+                            egui::Layout::centered_and_justified(egui::Direction::TopDown),
+                            |ui| {
+                                ui.label(
+                                    RichText::new(intent_label(intent))
+                                        .small()
+                                        .color(theme::TEXT_DIM),
+                                );
+                            },
+                        );
+                    });
                 }
-                ui.add_space(theme::space::S);
+                // The same 6pt the dot row keeps under it before the keys.
+                ui.add_space(6.0);
 
                 // One fixed geometry, centred as a block. `columns` spread
                 // the keys to the edges of a wide dialog, which left the
@@ -529,7 +552,6 @@ impl XgViewApp {
                 let c_func = egui::Color32::from_rgb(34, 37, 46);
                 let c_text = egui::Color32::from_rgb(235, 238, 245);
                 let max_len = 32usize;
-                let pad = ((ui.available_width() - pad_w) / 2.0).max(0.0);
 
                 // The read-out is painted rather than laid out as a label:
                 // it stays centred whatever the language pack says, and the
@@ -579,8 +601,10 @@ impl XgViewApp {
                             // 32-digit ceiling that divided to under 8px,
                             // less than the dot's own width, so the dots ran
                             // together. The row is centred on what is there.
+                            // A fifth tighter than before, so a run of dots
+                            // reads as one group without touching.
                             let n = prompt.entered.len().min(max_len);
-                            let step = (key_w * 0.55).clamp(18.0, 30.0);
+                            let step = ((key_w * 0.55).clamp(18.0, 30.0) * 0.8).clamp(16.0, 24.0);
                             let radius = (key_h * 0.17).clamp(4.5, 7.0);
                             let start = rect.center().x - step * (n as f32 - 1.0) / 2.0;
                             for i in 0..n {
@@ -660,8 +684,9 @@ impl XgViewApp {
                         }
                     });
                 });
-                // The last row is otherwise flush with the modal's frame.
-                ui.add_space(theme::space::M);
+                // The last row was flush with the modal's frame at M; 6pt
+                // is enough, and the height goes into the keys above.
+                ui.add_space(6.0);
 
                 if cancelled {
                     return Answer::CLOSE;

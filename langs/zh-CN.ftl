@@ -717,5 +717,7 @@ settings-lock-at-startup = 启动时要求 PIN
 settings-lock-at-startup-hint = 启动时只显示 PIN 面板。输入 PIN 之前不显示界面和宫格。
 settings-lock-now = 立即锁定
 toast-access-locked = 已锁定
+toolbar-lock = 锁定
 toolbar-lock-tip = 锁定：之后需重新验证 PIN
+toolbar-new-window = 新窗口
 toolbar-unlock-tip = 解锁：需验证 PIN

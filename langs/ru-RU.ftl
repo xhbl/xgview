@@ -715,5 +715,7 @@ settings-lock-at-startup = Требовать PIN при запуске
 settings-lock-at-startup-hint = При запуске показывается только панель PIN. Интерфейс и стена не отображаются до ввода PIN.
 settings-lock-now = Заблокировать
 toast-access-locked = Доступ заблокирован
+toolbar-lock = Блокировка
 toolbar-lock-tip = Заблокировать: следующий вход потребует PIN
+toolbar-new-window = Новое окно
 toolbar-unlock-tip = Разблокировать: требуется PIN

@@ -1227,6 +1227,12 @@ impl XgViewApp {
                 // here, in the context that actually drew their widgets.
                 let surface = Surface::window(child, window.id);
                 self.apply_focus(surface);
+                // A PIN prompt opened from this window needs the ring's place
+                // in *this* context. The wall's `gate_focus_before` names a
+                // control in another context, and the window is borrowed out
+                // of `self.windows` for the frame, so neither can answer for
+                // it later. Take the reading here, at the frame's start.
+                self.window_focus_before.insert(window.id, surface.focused());
                 // Anything the wall decided from outside: a window cannot be
                 // moved from another window's frame, so it is asked here, in
                 // the order the decisions were made.

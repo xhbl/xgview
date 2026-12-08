@@ -10,7 +10,8 @@
 #
 # Four things are checked:
 #
-#   1. every key the code asks for is defined in English;
+#   1. every key the code asks for - through `tr`, `tr_args` or a control's
+#      `name(...)` - is defined in English;
 #   2. every English key is defined in each pack beside it;
 #   3. no pack defines the same key twice;
 #   4. no value has swallowed another `name =` definition - a paste accident
@@ -43,9 +44,27 @@ trap 'rm -f "$USED" "$EN_KEYS" "$MISSING"' EXIT
 
 # 1. What the code asks for, against English. `this-key-does-not-exist` is a
 #    deliberate fixture of monitor_i18n's own tests, not a key anyone draws.
-grep -rhoE 'tr(_args)?\("[a-z0-9-]+"' crates --include=*.rs \
-    | sed -E 's/.*"([a-z0-9-]+)".*/\1/' \
-    | sort -u | grep -v '^this-key-does-not-exist$' > "$USED"
+#    A key is not always the first argument of a literal `tr("...")`: a
+#    control's status-line name goes through `name(...)`, and both helpers are
+#    called with `if`/`match` arms whose keys sit on later lines. Read whole
+#    call bodies across lines so those names are checked too. An unqualified
+#    `.name(...)` is deliberately not matched - the platform's thread builder
+#    uses one too, and its name is not a translation key.
+{
+    # Whole call bodies, across lines. The `r#"` filter drops raw JSON
+    # fixtures in tests, which are not Fluent lookups; only hyphenated names
+    # are taken here, since a variable name inside `tr_args`'s argument list
+    # is not a key either.
+    grep -rzoE '(tr|tr_args)\([^)]*\)|(self|app)\.name\([^)]*\)' crates --include=*.rs \
+        | grep -zv 'r#"' \
+        | tr '\0' '\n' \
+        | grep -oE '"[a-z][a-z0-9-]*"' \
+        | tr -d '"' \
+        | grep -E '^[a-z][a-z0-9]*-[a-z0-9-]*[a-z0-9]$'
+    # Plain literals also cover the few one-word keys such as `ok`.
+    grep -rhoE 'tr(_args)?\("[a-z0-9-]+"' crates --include=*.rs \
+        | sed -E 's/.*"([a-z0-9-]+)".*/\1/'
+} | sort -u | grep -v '^this-key-does-not-exist$' > "$USED"
 keys_of "$EN" > "$EN_KEYS"
 comm -23 "$USED" "$EN_KEYS" > "$MISSING"
 [ -s "$MISSING" ] && report "asked for by the code, missing from $EN:" "$MISSING"

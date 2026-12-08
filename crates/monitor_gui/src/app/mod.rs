@@ -1969,6 +1969,11 @@ pub struct XgViewApp {
     /// prompt is cancelled: by the time the keypad is up, `focused()` names a
     /// key of the pad, not the control the viewer came from.
     gate_focus_before: Option<Id>,
+    /// The same answer for a secondary window. `gate_focus_before` is read
+    /// from the wall's context; a window has its own egui context and is
+    /// borrowed out of `self.windows` while its frame is drawn, so its ring
+    /// can only be read at the start of that window's own frame.
+    window_focus_before: HashMap<u64, Option<Id>>,
     /// The control the ring is anchored to, and the channel it belongs to.
     ///
     /// A switch of the row under the ring replaces the controls the ring was
@@ -2592,6 +2597,7 @@ impl XgViewApp {
             swallow_confirm: 0,
             restore_focus: None,
             gate_focus_before: None,
+            window_focus_before: HashMap::new(),
             ring_anchor: None,
             playback_asking: None,
             strip_claims: HashSet::new(),
@@ -4386,11 +4392,17 @@ impl XgViewApp {
         self.access_pin.open_on(PinPrompt::default(), surface.window_id());
         // A confirmation names the button it came from; a gate opens from a
         // key or a control already under the ring, so remember that control
-        // as the frame began. Cancelling puts the ring straight back there;
-        // passing carries it into the replay, which gives it to the action
-        // when that action opens something of its own, or back here when it
-        // does not.
-        self.access_pin.from = from.or(self.gate_focus_before);
+        // as the frame began. The wall sampled its own context in
+        // `begin_frame`; a window has a different one, and is taken out of
+        // `self.windows` for its whole frame, so its ring was recorded there.
+        // Cancelling puts the ring straight back; passing carries it into the
+        // replay, which gives it to the action when that action opens
+        // something of its own, or back here when it does not.
+        let remembered = match surface {
+            SurfaceKind::Wall => self.gate_focus_before,
+            SurfaceKind::Window(id) => self.window_focus_before.get(&id).copied().flatten(),
+        };
+        self.access_pin.from = from.or(remembered);
         if let Some(prompt) = self.access_pin.payload.as_mut() {
             prompt.cooldown_secs = None;
         }
@@ -9788,7 +9800,8 @@ mod tests {
         assert!(
             begin.contains("access.pending = Some(intent)")
                 && begin.contains("access_pin.open_on")
-                && begin.contains("access_pin.from = from.or(self.gate_focus_before)")
+                && begin.contains("self.access_pin.from = from.or(remembered)")
+                && begin.contains("SurfaceKind::Window(id) => self.window_focus_before.get(&id)")
                 && begin.contains("cooldown_secs = None"),
             "the one opener hangs the intent, owner, focus and fresh cooldown together"
         );
@@ -9906,9 +9919,15 @@ mod tests {
         let at = app.find("fn begin_pin_prompt(").unwrap();
         let opener = &app[at..(at + 1400).min(app.len())];
         assert!(
-            opener.contains("self.access_pin.from = from.or(self.gate_focus_before)"),
-            "a gate remembers the focus as the frame began, so cancelling and \
-             replaying can both put the ring back where the viewer came from"
+            opener.contains("self.access_pin.from = from.or(remembered)")
+                && opener.contains("SurfaceKind::Window(id) => self.window_focus_before.get(&id)"),
+            "a gate remembers the focus on its own surface, so a window's ring \
+             comes back to the window and the wall's to the wall"
+        );
+        let screens = include_str!("screens.rs");
+        assert!(
+            screens.contains("self.window_focus_before.insert(window.id, surface.focused())"),
+            "a secondary window reads its own ring at its frame start"
         );
         assert!(
             !opener.contains("restore_on_success"),
@@ -9943,6 +9962,55 @@ mod tests {
             mouse.contains("app.replay_focus = Some((from, app.access_pin.owner()))")
                 && mouse.contains("Answer::CLOSE_LEAVING_THE_FOCUS"),
             "the keypad's own buttons answer the same way as the number keys"
+        );
+    }
+
+    /// A focus answer must name the context it was taken in.
+    ///
+    /// The wall and each secondary window have separate egui contexts: an id
+    /// drawn in one means nothing in the other. A global field that remembers
+    /// "the focus" is therefore only ever the wall's, and using it for an
+    /// action raised in a window silently restores nothing - the PIN gate did
+    /// exactly that until its focus was keyed by surface. This test names the
+    /// three ways the code is allowed to read a focus, so a fourth, global
+    /// reading cannot creep in behind a new panel:
+    ///
+    /// * `surface.focused()` / a `Surface` helper - the context travels with it;
+    /// * `focus_at_end_on(kind)` - looks the surface up before answering;
+    /// * a field whose name says whose focus it is (`gate_focus_before`,
+    ///   `focus_at_end`) and only read on the matching branch.
+    #[test]
+    fn every_focus_a_gate_can_restore_names_its_surface() {
+        let app = include_str!("mod.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
+        let at = app.find("fn begin_pin_prompt(").unwrap();
+        let opener = &app[at..(at + 1500).min(app.len())];
+        assert!(
+            opener.contains("SurfaceKind::Wall => self.gate_focus_before")
+                && opener.contains("SurfaceKind::Window(id) => self.window_focus_before"),
+            "the gate reads the wall's focus on the wall and a window's on a window"
+        );
+        assert!(
+            opener.contains("let remembered = match surface {")
+                && opener.contains("self.access_pin.from = from.or(remembered)"),
+            "one answer, chosen by the surface, feeds both cancel and replay"
+        );
+        let screens = include_str!("screens.rs");
+        assert!(
+            screens.contains("self.window_focus_before.insert(window.id, surface.focused())"),
+            "a window's focus is sampled in that window's own context"
+        );
+        // `focus_at_end` is deliberately a single field: the app swaps it with
+        // a window's own on entry, so reading it while a window is borrowed is
+        // always the wall's. Anything that needs a window's answer must go
+        // through `focus_at_end_on`, which looks the window up first.
+        let lookup = app.find("fn focus_at_end_on(").unwrap();
+        let lookup = &app[lookup..(lookup + 500).min(app.len())];
+        assert!(
+            lookup.contains("SurfaceKind::Wall => self.focus_at_end")
+                && lookup.contains("SurfaceKind::Window(id) =>")
+                && lookup.contains(".find(|window| window.id == id)"),
+            "the cross-surface focus lookup resolves the owner before answering"
         );
     }
 }

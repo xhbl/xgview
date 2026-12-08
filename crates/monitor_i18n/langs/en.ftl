@@ -773,5 +773,7 @@ settings-lock-at-startup = Require PIN at startup
 settings-lock-at-startup-hint = Launches to a PIN pad only. The interface and wall are not shown until the PIN is entered.
 settings-lock-now = Lock now
 toast-access-locked = Access locked
+toolbar-lock = Lock
 toolbar-lock-tip = Lock: ask for the PIN again after this
+toolbar-new-window = New window
 toolbar-unlock-tip = Unlock: PIN required
