@@ -255,6 +255,24 @@ impl WallWindow {
         self.zoom
     }
 
+    /// The four numbers lent to the scheduler for this window's frame, or
+    /// taken back from it when the frame is done.
+    pub(super) fn view_state(&self) -> ViewState {
+        ViewState {
+            wanted_page: self.wanted_page,
+            page: self.page,
+            focus: self.focus,
+            zoom: self.zoom,
+        }
+    }
+
+    pub(super) fn set_view_state(&mut self, state: ViewState) {
+        self.wanted_page = state.wanted_page;
+        self.page = state.page;
+        self.focus = state.focus;
+        self.zoom = state.zoom;
+    }
+
     /// Give up this window's magnification, as happens when another surface
     /// takes the one picture.
     pub(super) fn clear_zoom(&mut self) {
@@ -527,14 +545,6 @@ fn rect_to_egui(rect: WindowRect) -> egui::Rect {
         egui::pos2(rect.x, rect.y),
         egui::vec2(rect.width, rect.height),
     )
-}
-
-/// The wall's state a window borrows while it is painted.
-struct Borrowed {
-    page: usize,
-    wanted_page: usize,
-    focus: Option<usize>,
-    zoom: Option<usize>,
 }
 
 impl XgViewApp {
@@ -830,9 +840,10 @@ impl XgViewApp {
     /// window in front says where to do it rather than doing it there.
     pub(super) fn magnify_command(&mut self) {
         // Entering magnification is protected. The owner follows whichever
-        // surface pressed Enter, so a window's prompt stays in that window.
-        let surface = self.window_view.map(SurfaceKind::Window).unwrap_or(SurfaceKind::Wall);
-        if !self.require_access(PendingIntent::ZoomHere, surface) {
+        // surface pressed Enter, so a window's prompt stays in that window and
+        // a replay after the PIN still magnifies there.
+        let surface = self.action_surface();
+        if !self.require_access(PendingIntent::ZoomHere(surface.window_id()), surface) {
             return;
         }
         // On the desktop a window can hold the one magnification itself: the
@@ -1703,22 +1714,10 @@ impl XgViewApp {
     }
 
     /// Moves a window's page and cursor into the wall's own state.
-    fn borrow_view(&mut self, window: &mut WallWindow) -> Borrowed {
-        let borrowed = Borrowed {
-            page: self.scheduler.page(),
-            wanted_page: self.scheduler.wanted_page(),
-            focus: self.scheduler.focus(),
-            zoom: self.scheduler.zoom(),
-        };
-        self.scheduler.set_page(window.page);
-        self.scheduler.set_wanted_page(window.wanted_page);
-        self.scheduler.set_focus(window.focus);
-        // The scheduler holds one magnification at a time, and it is lent to
-        // whichever window is being painted. The wall's own claim waits in
-        // `borrowed` while this window shows its picture; on the way out the
-        // window takes back whatever its keys just set. So a window can magnify
-        // a channel of its page, and the wall goes back to its grid meanwhile.
-        self.scheduler.set_zoom(window.zoom);
+    fn borrow_view(&mut self, window: &mut WallWindow) -> ViewState {
+        // The four numbers travel through the same lend/park pair a PIN replay
+        // uses, so a field added to one path cannot be forgotten in the other.
+        let borrowed = self.lend_view(window.view_state());
         std::mem::swap(&mut self.slide, &mut window.slide);
         std::mem::swap(&mut self.nav, &mut window.nav);
         // The ring and the status line are answers to a focus as well. They
@@ -1733,25 +1732,8 @@ impl XgViewApp {
     }
 
     /// Puts the wall's state back, keeping whatever the window changed.
-    fn return_view(&mut self, window: &mut WallWindow, borrowed: Borrowed) {
-        window.page = self.scheduler.page();
-        window.wanted_page = self.scheduler.wanted_page();
-        window.focus = self.scheduler.focus();
-        // Whatever this window's keys did to the magnification is its new
-        // claim. When this window owns the one magnification, the wall's claim
-        // stays given up - that is the hand-off: magnifying here took it from
-        // the wall. Otherwise the wall's own claim goes back for the rest of
-        // the frame. Only one of the two is ever live.
-        window.zoom = self.scheduler.zoom();
-        let wall_zoom = if self.zoom_owner == Some(window.id) {
-            None
-        } else {
-            borrowed.zoom
-        };
-        self.scheduler.set_zoom(wall_zoom);
-        self.scheduler.set_page(borrowed.page);
-        self.scheduler.set_wanted_page(borrowed.wanted_page);
-        self.scheduler.set_focus(borrowed.focus);
+    fn return_view(&mut self, window: &mut WallWindow, borrowed: ViewState) {
+        window.set_view_state(self.park_view(borrowed, Some(window.id)));
         std::mem::swap(&mut self.slide, &mut window.slide);
         std::mem::swap(&mut self.nav, &mut window.nav);
         std::mem::swap(&mut self.owner, &mut window.owner);

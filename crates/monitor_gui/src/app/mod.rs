@@ -438,6 +438,21 @@ struct PageView {
     cells: Vec<Option<usize>>,
 }
 
+/// The four numbers a surface lends to the shared scheduler.
+///
+/// A window keeps its own copy between frames and lends it while it paints;
+/// a PIN-checked action is replayed on the wall's frame, long after the window
+/// returned that copy, so the replay lends it again. One type and one pair of
+/// helpers serve both paths - adding a field here can no longer be forgotten
+/// in one of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct ViewState {
+    pub(super) wanted_page: usize,
+    pub(super) page: usize,
+    pub(super) focus: Option<usize>,
+    pub(super) zoom: Option<usize>,
+}
+
 /// Pagination / swipe animation state.
 #[derive(Debug, Clone, Default)]
 struct Slide {
@@ -2051,6 +2066,16 @@ pub struct XgViewApp {
     /// menu opened on the frame after the refusal and the first digit pressed
     /// closed it, leaving nothing to open once the PIN passed.
     context_menu_replay: Option<(Option<u64>, usize, egui::Pos2, bool)>,
+    /// The surface an intent being replayed belongs to. `None` means no replay
+    /// is in progress; `Some(None)` is a replay that belongs to the wall,
+    /// `Some(Some(id))` one that belongs to a secondary window.
+    ///
+    /// The replay runs on the wall's frame after every window has given the
+    /// scheduler back, so `window_view` is `None` then even for an action that
+    /// started in a window. Helpers that pick an owner from `window_view` read
+    /// this first; without it a magnify or a grid change from a window lands
+    /// on the wall once the PIN passes.
+    replay_owner: Option<Option<u64>>,
     /// Whether the group-name field is to be given the focus as it is drawn:
     /// set when a group has just been added, so its name is typed over at once.
     focus_group_name: bool,
@@ -2555,6 +2580,7 @@ impl XgViewApp {
             access: AccessState::default(),
             access_granted: None,
             context_menu_replay: None,
+            replay_owner: None,
             focus_group_name: false,
             group_remove: None,
             reorder: None,
@@ -4254,6 +4280,62 @@ impl XgViewApp {
         self.access_pin.from = from;
     }
 
+    /// The surface an action should be attributed to, while painting or while
+    /// replaying a PIN-checked intent.
+    ///
+    /// During a frame a window lends the app its state and sets `window_view`;
+    /// the wall paints with it empty. Replay happens on the wall's frame, so
+    /// an intent that began in a window would otherwise be credited to the
+    /// wall. `replay_owner` carries the original surface through that gap;
+    /// `Some(None)` means the wall deliberately.
+    fn action_owner(&self) -> Option<u64> {
+        match self.replay_owner {
+            Some(owner) => owner,
+            None => self.window_view,
+        }
+    }
+
+    /// The surface an action belongs to, in the one form the gates, prompts
+    /// and helpers all speak. Every entrance uses this rather than translating
+    /// `window_view` by hand, so a window is never mistaken for the wall.
+    fn action_surface(&self) -> SurfaceKind {
+        self.action_owner().map(SurfaceKind::Window).unwrap_or(SurfaceKind::Wall)
+    }
+
+    /// Lends `view` to the scheduler and returns the wall's own state to give
+    /// back afterwards. Both a window's frame and a PIN replay start here.
+    fn lend_view(&mut self, view: ViewState) -> ViewState {
+        let wall = ViewState {
+            wanted_page: self.scheduler.wanted_page(),
+            page: self.scheduler.page(),
+            focus: self.scheduler.focus(),
+            zoom: self.scheduler.zoom(),
+        };
+        self.scheduler.set_page(view.page);
+        self.scheduler.set_wanted_page(view.wanted_page);
+        self.scheduler.set_focus(view.focus);
+        self.scheduler.set_zoom(view.zoom);
+        wall
+    }
+
+    /// Reads the scheduler's answer into `ViewState` and parks `wall` back.
+    /// While `owner` holds the one magnification the wall's zoom stays given
+    /// up: only one surface may show a full picture at a time.
+    fn park_view(&mut self, wall: ViewState, owner: Option<u64>) -> ViewState {
+        let view = ViewState {
+            wanted_page: self.scheduler.wanted_page(),
+            page: self.scheduler.page(),
+            focus: self.scheduler.focus(),
+            zoom: self.scheduler.zoom(),
+        };
+        let wall_zoom = if self.zoom_owner == owner { None } else { wall.zoom };
+        self.scheduler.set_page(wall.page);
+        self.scheduler.set_wanted_page(wall.wanted_page);
+        self.scheduler.set_focus(wall.focus);
+        self.scheduler.set_zoom(wall_zoom);
+        view
+    }
+
     /// Whether a protected action may still land, without opening a prompt.
     ///
     /// For work that was authorized when it started but finishes later - a
@@ -4326,21 +4408,35 @@ impl XgViewApp {
         let Some(intent) = self.access_granted.take() else {
             return;
         };
+        // Pin the surface the action began on for the length of the replay.
+        // The intent answers for its own owner, the same value it was built
+        // with, so the two cannot drift apart as variants are added.
+        let owner = intent.owner();
+        self.replay_owner = Some(owner);
+        // The replay runs on the wall's frame, after the window returned its
+        // view. Lend that view again through the same pair a window's own frame
+        // uses, or the action would land on the wall's page and camera.
+        let mut loan = None;
+        if let Some(id) = owner {
+            if let Some(view) = self.windows.iter().find(|w| w.id == id).map(WallWindow::view_state) {
+                loan = Some((id, self.lend_view(view)));
+            }
+        }
         match intent {
             PendingIntent::Settings(tab) => { self.open_settings(tab, SurfaceKind::Wall); }
             PendingIntent::Devices => { self.open_discovery(SurfaceKind::Wall, None); }
             PendingIntent::LayoutPicker(owner) => {
                 self.open_picker(owner.map(SurfaceKind::Window).unwrap_or(SurfaceKind::Wall), false);
             }
-            PendingIntent::SetLayout(layout) => {
+            PendingIntent::SetLayout(layout, _) => {
                 // `set_layout` re-checks the gate; the session is authorized
                 // now, so it passes straight through.
                 self.set_layout(layout);
             }
-            PendingIntent::ZoomChannel(index) => { self.zoom_to(index); }
-            PendingIntent::ZoomHere => { self.magnify_command(); }
+            PendingIntent::ZoomChannel(index, _) => { self.zoom_to(index); }
+            PendingIntent::ZoomHere(_) => { self.magnify_command(); }
             PendingIntent::Playback => { self.tile_bar_activate(TileBarAction::Playback, ctx); }
-            PendingIntent::TileBar(action) => { self.tile_bar_activate(action, ctx); }
+            PendingIntent::TileBar(action, _) => { self.tile_bar_activate(action, ctx); }
             PendingIntent::Unlock => {
                 // The passing PIN itself authorized the run - that is what
                 // unlocking means here - so there is no follow-up action. The
@@ -4374,6 +4470,18 @@ impl XgViewApp {
             // replay for it.
             PendingIntent::Swap => {}
         }
+        // The same `park_view` a window's frame ends with: the answer goes
+        // back into the window, the wall resumes its own view, and the single
+        // magnification stays with whichever surface now owns it.
+        if let Some((id, wall)) = loan {
+            let view = self.park_view(wall, Some(id));
+            if let Some(window) = self.windows.iter_mut().find(|w| w.id == id) {
+                window.set_view_state(view);
+            }
+        }
+        // The replay is over: the rest of this frame - and every later one -
+        // goes back to reading `window_view` from whoever is actually painting.
+        self.replay_owner = None;
     }
 
     /// Whether a window a surface can paint is owned by another surface.
@@ -9278,6 +9386,68 @@ mod tests {
         assert!(
             head.contains("ready && owner == self.window_view"),
             "painting must ignore a press that has not passed the gate yet"
+        );
+    }
+
+    #[test]
+    fn a_replay_puts_a_window_action_back_on_its_window() {
+        let source = include_str!("mod.rs");
+        let at = source.find("fn replay_granted(").unwrap();
+        let rest = &source[at..];
+        let end = rest.find("\n    fn ").unwrap_or(rest.len());
+        let body = &rest[..end];
+        assert!(
+            body.contains("self.replay_owner = Some(owner)"),
+            "the intent's owner must be pinned before the replay calls a helper"
+        );
+        assert!(
+            body.contains("self.replay_owner = None"),
+            "and released after, so the next frame reads the real surface"
+        );
+        assert!(
+            body.contains("intent.owner()"),
+            "the replay reads the surface from the intent, not a second match"
+        );
+        assert!(
+            body.contains("self.lend_view(view)") && body.contains("self.park_view(wall, Some(id))"),
+            "the replay uses the same lend/park pair a window's own frame uses"
+        );
+        assert!(
+            body.contains("window.set_view_state(view)"),
+            "the action's result goes back into that window before the next borrow"
+        );
+        for variant in ["SetLayout", "ZoomChannel", "ZoomHere", "TileBar"] {
+            assert!(
+                body.contains(&format!("PendingIntent::{variant}")),
+                "{variant} must carry the surface it started on"
+            );
+        }
+        // One pair of helpers, one representation: the paint path and the
+        // replay path must not grow their own copies of the four numbers.
+        let screens = include_str!("screens.rs");
+        assert!(
+            screens.contains("self.lend_view(window.view_state())")
+                && screens.contains("self.park_view(borrowed, Some(window.id))"),
+            "a window's frame borrows and returns through the same pair as replay"
+        );
+        assert!(
+            !screens.contains("struct Borrowed"),
+            "the duplicate view representation must stay gone"
+        );
+        let paging = include_str!("paging.rs");
+        assert!(
+            paging.contains("let claimed = self.action_owner();"),
+            "a magnify replay must claim the picture for the window that asked"
+        );
+        let screens = include_str!("screens.rs");
+        assert!(
+            screens.contains("PendingIntent::ZoomHere(surface.window_id())"),
+            "a window's magnify key must send its id with the intent"
+        );
+        let bars = include_str!("bars.rs");
+        assert!(
+            bars.contains("PendingIntent::Unlock, SurfaceKind::Wall"),
+            "the wall's lock button is still a wall action"
         );
     }
 

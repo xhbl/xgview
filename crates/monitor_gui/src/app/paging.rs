@@ -21,8 +21,11 @@ impl XgViewApp {
     pub(super) fn set_layout(&mut self, layout: GridLayout) {
         // Every route to a layout - digits, toolbar, picker, settings - lands
         // here, so one check covers them all. Replayed actions arrive with the
-        // session already authorized and pass straight through.
-        if !self.require_access(PendingIntent::SetLayout(layout), SurfaceKind::Wall) {
+        // session already authorized and pass straight through. The surface
+        // comes from the action's own context, so a grid pressed in a window
+        // opens its prompt in that window rather than on the wall.
+        let surface = self.action_surface();
+        if !self.require_access(PendingIntent::SetLayout(layout, surface.window_id()), surface) {
             return;
         }
         // The scope follows the per-page switch: with it on a press belongs to
@@ -364,17 +367,23 @@ impl XgViewApp {
         // desktop a window paints the same grid the wall does, so it can hold
         // the one magnification just as well.
         #[cfg(target_os = "android")]
-        if self.window_view.is_some() {
+        if self.action_owner().is_some() {
             self.flash(monitor_i18n::tr("window-zoom-hint"), ToastKind::Info);
             return;
         }
-        let claimed = self.window_view;
+        // Who claims the picture is the surface that asked for it. On replay
+        // that is the window stored with the intent, not `window_view` - the
+        // window has given its state back by then.
+        let claimed = self.action_owner();
         if self.scheduler.zoom_in() {
             // The last viewer to magnify owns the picture. If another surface
             // held it - and possibly a recording on it - that claim ends here:
             // a recording left running under a magnified picture nobody sees is
             // a decoder and a server request spent for nothing.
             self.take_zoom_from(claimed);
+            // A replayed window's zoom is written back at the end of
+            // `replay_granted`, together with its page and focus: all three
+            // come from the same lent state and go back in one hand-off.
             // The page is held for a while yet: see [`ZOOM_PARK_GRACE`].
             self.zoom_park_at = Some(Instant::now() + ZOOM_PARK_GRACE);
             // The viewport comes up whole: the window the last one was left at is
@@ -474,7 +483,7 @@ impl XgViewApp {
         // On Android a window has no surface to magnify into, so the double
         // press there still says so rather than changing the wall underneath.
         #[cfg(target_os = "android")]
-        if self.window_view.is_some() {
+        if self.action_owner().is_some() {
             self.flash(monitor_i18n::tr("window-zoom-hint"), ToastKind::Info);
             return;
         }
@@ -482,9 +491,13 @@ impl XgViewApp {
             self.zoom_out();
         } else {
             // Entering the magnified view is protected; leaving it above is
-            // not. The owner follows the surface whose tile was pressed.
-            let surface = self.window_view.map(SurfaceKind::Window).unwrap_or(SurfaceKind::Wall);
-            if !self.require_access(PendingIntent::ZoomChannel(index), surface) {
+            // not. The owner follows the surface whose tile was pressed, which
+            // a replay carries in `replay_owner` after the window is gone.
+            let surface = self.action_surface();
+            if !self.require_access(
+                PendingIntent::ZoomChannel(index, surface.window_id()),
+                surface,
+            ) {
                 return;
             }
             // Another camera's picture is a different camera's recordings.

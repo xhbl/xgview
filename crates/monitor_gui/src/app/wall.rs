@@ -1027,15 +1027,12 @@ impl XgViewApp {
                             .interact_pointer_pos()
                             .or_else(|| ui.ctx().pointer_hover_pos())
                             .unwrap_or_else(|| rect.center());
-                        let surface = self
-                            .window_view
-                            .map(SurfaceKind::Window)
-                            .unwrap_or(SurfaceKind::Wall);
+                        let surface = self.action_surface();
                         if self.require_access(PendingIntent::ContextMenu, surface) {
                             true
                         } else {
                             self.context_menu_replay =
-                                Some((self.window_view, camera_index, at, false));
+                                Some((self.action_owner(), camera_index, at, false));
                             false
                         }
                     } else {
@@ -2669,8 +2666,8 @@ impl XgViewApp {
                 | TileBarAction::Waiting
         );
         if !free {
-            let surface = self.window_view.map(SurfaceKind::Window).unwrap_or(SurfaceKind::Wall);
-            if !self.require_access(PendingIntent::TileBar(action), surface) {
+            let surface = self.action_surface();
+            if !self.require_access(PendingIntent::TileBar(action, surface.window_id()), surface) {
                 return;
             }
         }
@@ -3094,9 +3091,9 @@ mod tests {
             "a refused press must close the menu, not leave it up"
         );
         assert!(
-            head.contains("context_menu_replay =\n                                Some((self.window_view, camera_index, at, false))"),
-            "the refused press must be kept but not ready: a menu opened before the PIN passes \
-             is dismissed by the first digit and is gone when the replay runs"
+            head.contains("Some((self.action_owner(), camera_index, at, false))"),
+            "the refused press must be kept but not ready, with its owner taken from the \
+             same source as every other gated action"
         );
         assert!(
             source.contains("mem.open_popup_at(id, at)"),

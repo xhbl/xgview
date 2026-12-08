@@ -69,11 +69,16 @@ pub(super) enum PendingIntent {
     Settings(SettingsTab),
     Devices,
     LayoutPicker(Option<u64>),
-    SetLayout(GridLayout),
-    ZoomChannel(usize),
-    ZoomHere,
+    /// The window that asked for the grid, or `None` for the wall. A replay
+    /// runs on the wall's frame, long after the window has given the scheduler
+    /// back, so the grid's owner has to travel with the intent.
+    SetLayout(GridLayout, Option<u64>),
+    /// The channel to magnify and the surface that asked for it.
+    ZoomChannel(usize, Option<u64>),
+    /// Magnify what is focused, on the surface that pressed the key.
+    ZoomHere(Option<u64>),
     Playback,
-    TileBar(TileBarAction),
+    TileBar(TileBarAction, Option<u64>),
     /// Opening a tile's context menu.
     ContextMenu,
     Swap,
@@ -83,6 +88,26 @@ pub(super) enum PendingIntent {
     DisableAccess,
     /// The PIN being changed: verify the current one before asking for a new.
     ChangePin,
+}
+
+impl PendingIntent {
+    /// The window this intent belongs to, or `None` for the wall.
+    ///
+    /// Every intent that lands on a surface carries its owner in one place;
+    /// the replay reads it back through this method rather than repeating a
+    /// match over the variants. The others are wall-only by construction: the
+    /// panels they open live on the wall, and the carried menu has its owner
+    /// in `context_menu_replay` because egui's position is not `Eq`.
+    pub(super) fn owner(&self) -> Option<u64> {
+        match self {
+            Self::LayoutPicker(owner)
+            | Self::SetLayout(_, owner)
+            | Self::ZoomChannel(_, owner)
+            | Self::ZoomHere(owner)
+            | Self::TileBar(_, owner) => *owner,
+            _ => None,
+        }
+    }
 }
 
 /// The gate's state for this run.

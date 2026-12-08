@@ -816,9 +816,9 @@ fn intent_label(intent: &PendingIntent) -> String {
     let key = match intent {
         PendingIntent::Settings(_) => "pin-why-settings",
         PendingIntent::Devices => "pin-why-devices",
-        PendingIntent::LayoutPicker(_) | PendingIntent::SetLayout(_) => "pin-why-layout",
-        PendingIntent::ZoomChannel(_) | PendingIntent::ZoomHere => "pin-why-zoom",
-        PendingIntent::Playback | PendingIntent::TileBar(_) => "pin-why-recording",
+        PendingIntent::LayoutPicker(_) | PendingIntent::SetLayout(..) => "pin-why-layout",
+        PendingIntent::ZoomChannel(..) | PendingIntent::ZoomHere(_) => "pin-why-zoom",
+        PendingIntent::Playback | PendingIntent::TileBar(..) => "pin-why-recording",
         PendingIntent::ContextMenu => "pin-why-camera-menu",
         PendingIntent::Unlock => "pin-why-unlock",
         PendingIntent::Swap => "pin-why-swap",
