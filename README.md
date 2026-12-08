@@ -77,6 +77,7 @@ it in sensitive setups.
     - [Remote control (DPAD)](#remote-control-dpad)
     - [Touch screen](#touch-screen)
   - [Settings panel](#settings-panel)
+  - [Access control](#access-control)
   - [Adding cameras](#adding-cameras)
   - [Camera groups](#camera-groups)
   - [Blackout schedule](#blackout-schedule)
@@ -148,6 +149,7 @@ it in sensitive setups.
 | Cameras             | Add, edit, reorder and remove cameras - from the list or, on a desktop, a tile's right-click menu, which also carries Picture fit, Stream and Connection; a per-camera display aspect, held separately for landscape and portrait, a magnified-view fit of its own (set from that view's bar), a connection switch - `AUTO`/`RTSP`/`MSE` where a WebSocket address exists, `TCP`/`UDP` otherwise - and a stream switch that pins that camera's tile to its main stream |
 | Groups              | Named camera groups, each with its own cameras, a grid and paging of its own per orientation, and its own remembered window pages; switched from the settings. The same camera may sit in more than one                                                                                                                                                                                                               |
 | Start on boot       | A Windows `HKCU\...\Run` registry entry (or a scheduled task), an XDG autostart entry on Linux, a LaunchAgent on macOS, and an Android `BOOT_COMPLETED` receiver                                                                                                                                                                                                                 |
+| Access control      | An optional PIN that gates the actions which change the wall - settings, layout and camera changes, a tile's menu, magnifying, and recording edits - leaving watching, paging and the live picture free. Salted and stretched in the configuration, never stored as digits; an idle timeout optionally re-locks the wall, and a start-up switch can require the PIN before anything is drawn                                                                                                                            |
 | Configuration       | Everything persisted to a cross-platform `xgvconfig.json`, with a passphrase-sealed export and an import that reads either form                                                                                                                                                                                                                                                  |
 
 ## Supported platforms
@@ -686,11 +688,46 @@ as a portable monitoring screen:
 | Cameras  | The group strip, and the group on the wall: its camera list (add, edit, reorder, remove; a display aspect for each orientation, the stream each tile pulls and the RTSP transport per camera), its name, Set as Default and Remove. An edit or a removal acts on the row the list shows, not on the first entry the identifier finds; with more than one group, the removal's heading names the group the camera is leaving |
 | Streams  | Reconnect timings (first retry, first-frame retry, max delay, handshake timeout, backoff factor / jitter / spread, attempts) and the hardware-decoding preference                                                    |
 | Blackout | The blank schedule: on/off, the periods (weekday, start, end), and how long the wall stays back after input                                                                                                          |
-| System   | Start on boot, one instance per configuration, **keep awake** (prevent sleep / keep the screen on) with the mechanism in use, the key list, and the Android boot helpers                                             |
+| System   | **Access control** (PIN gate, idle timeout and start-up lock - see [Access control](#access-control)), start on boot, one instance per configuration, **keep awake** (prevent sleep / keep the screen on) with the mechanism in use, the key list, and the Android boot helpers                                             |
 | About    | Version, author, decoder in use, config path, export / import, and the machine at the foot of the page: memory in use, processor load, the operating system, how long the viewer has been running, and the incoming video rate now and averaged over the last 60 seconds, re-read once a second and only while the page is open. Android reports no load, its applications not being allowed to read the processor counters |
 
 Every change is written to `xgvconfig.json` as you make it, so there is no separate
 "save" step.
+
+### Access control
+
+The **System** tab has an **Access control** switch. It is off by default: the
+wall behaves exactly as it always did. Turning it on asks for a new PIN - four
+digits or more, entered twice - and from then on the actions that *change*
+something ask for that PIN first: opening settings, changing the layout or a
+camera's picture fit, magnifying a tile, a tile's right-click menu, swapping
+cameras by dragging, and opening a recording or changing it while it plays.
+Watching the live wall and turning pages stay free, so a viewer can keep looking
+without the PIN.
+
+This is a gate against a stray hand on a remote, not a security boundary: the
+configuration file holds only a salted, stretched hash of the PIN, never the
+digits themselves, but anyone with access to the machine can edit the file or
+replace the program. Five wrong guesses buy a 30-second wait before more are
+accepted.
+
+Two settings sit below the switch once it is on:
+
+- **Auto-lock after** - an idle timeout in minutes. `0 min`, the default, means
+  one verification lasts for the whole run; any positive value re-locks the
+  wall that long after the last protected action. Merely watching or paging
+  does not keep it open. The **lock** button on the toolbar closes it at once,
+  and shows a closed padlock while it is shut, an open one while it is open.
+- **Require PIN at startup** - the wall comes up behind the keypad and draws
+  nothing else until the PIN checks out; streams and any additional windows
+  start with it. This only decides what the *next* run asks for, so switching
+  it makes no demand in the current one.
+
+Turning access control off, or changing the PIN, needs the current PIN even
+when the session is already open. The **Lock now** button does not: it closes
+the session and the open panels immediately. The keypad takes digits, Backspace
+and `Enter` from a keyboard, and the arrows, `Enter` and `BACK` from a remote,
+so it can be answered without a pointer.
 
 ### Adding cameras
 

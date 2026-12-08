@@ -932,7 +932,7 @@ impl XgViewApp {
                 // Turning on asks for a new PIN at once. Nothing is written
                 // until the window confirms, so cancelling it leaves the box
                 // unchecked and the viewer untouched.
-                self.pin_setup.open(PinSetup::new(PinSetupKind::Create));
+                self.pin_setup.open(PinSetup::default());
                 self.pin_setup.from = from;
             } else if !checked && enabled {
                 // Turning off needs the current PIN even though the settings

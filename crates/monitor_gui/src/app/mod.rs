@@ -2161,7 +2161,7 @@ pub struct XgViewApp {
 }
 
 mod access;
-use access::{AccessState, PendingIntent, PinPrompt, PinSetup, PinSetupKind};
+use access::{AccessState, PendingIntent, PinPrompt, PinSetup};
 mod bars;
 mod cameras;
 mod chrome;
@@ -4403,9 +4403,6 @@ impl XgViewApp {
             SurfaceKind::Window(id) => self.window_focus_before.get(&id).copied().flatten(),
         };
         self.access_pin.from = from.or(remembered);
-        if let Some(prompt) = self.access_pin.payload.as_mut() {
-            prompt.cooldown_secs = None;
-        }
     }
 
     /// The single decision behind every protected entrance.
@@ -4634,7 +4631,6 @@ impl XgViewApp {
             }
             PendingIntent::ZoomChannel(index, _) => { self.zoom_to(index); }
             PendingIntent::ZoomHere(_) => { self.magnify_command(); }
-            PendingIntent::Playback => { self.tile_bar_activate(TileBarAction::Playback, ctx); }
             PendingIntent::TileBar(action, _) => { self.tile_bar_activate(action, ctx); }
             PendingIntent::StartupUnlock => {
                 // The PIN has passed and `authorize` has opened the gate; the
@@ -4690,7 +4686,7 @@ impl XgViewApp {
                 // the other dialogs do. The setup owns the keyboard meanwhile.
                 let from = hand_back.and_then(|(id, _)| id);
                 hand_back = None;
-                self.pin_setup.open(PinSetup::new(PinSetupKind::Change));
+                self.pin_setup.open(PinSetup::default());
                 self.pin_setup.from = from;
             }
             // A refused swap never started a drag, so there is nothing to
@@ -9804,9 +9800,8 @@ mod tests {
             begin.contains("access.pending = Some(intent)")
                 && begin.contains("access_pin.open_on")
                 && begin.contains("self.access_pin.from = from.or(remembered)")
-                && begin.contains("SurfaceKind::Window(id) => self.window_focus_before.get(&id)")
-                && begin.contains("cooldown_secs = None"),
-            "the one opener hangs the intent, owner, focus and fresh cooldown together"
+                && begin.contains("SurfaceKind::Window(id) => self.window_focus_before.get(&id)"),
+            "the one opener hangs the intent, owner and focus together"
         );
         let rest = &source[source.find("fn require_access(").unwrap()..];
         let gate = &rest[..rest.find("\n    fn ").unwrap_or(rest.len())];
@@ -9965,6 +9960,30 @@ mod tests {
             mouse.contains("app.replay_focus = Some((from, app.access_pin.owner()))")
                 && mouse.contains("Answer::CLOSE_LEAVING_THE_FOCUS"),
             "the keypad's own buttons answer the same way as the number keys"
+        );
+    }
+
+    #[test]
+    fn a_wrong_pin_is_charged_once_not_twice() {
+        let windows = include_str!("windows.rs");
+        let at = windows.find("fn auto_check_pin(").unwrap();
+        let rest = &windows[at..];
+        let body = &rest[..rest.find("\n    fn ").unwrap_or(rest.len())];
+        assert!(
+            body.contains("self.try_verify_pin(entered)"),
+            "the auto submit delegates the check"
+        );
+        assert!(
+            !body.contains("access.failed("),
+            "only try_verify_pin counts a miss: charging it here as well \
+             locked the viewer out after three guesses instead of five"
+        );
+        let verify = windows.find("fn try_verify_pin(").unwrap();
+        let rest = &windows[verify..];
+        let verify_body = &rest[..rest.find("\n    fn ").unwrap_or(rest.len())];
+        assert!(
+            verify_body.contains("self.access.failed(Instant::now())"),
+            "the one verification keeps the failure count"
         );
     }
 

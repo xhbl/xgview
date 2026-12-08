@@ -1,16 +1,10 @@
 //! The runtime half of the PIN gate: whether this session is authorized, and
 //! what to do once a PIN has been verified.
 //!
-//! None of this is written to disk. The PIN record and the session mode live in
+//! None of this is written to disk. The PIN record and the mode live in
 //! [`AppConfig`]; what is kept here is the state of *this* run - when the last
 //! protected action happened, what is waiting on a PIN, and how long the
 //! viewer has to wait after too many wrong guesses. A restart starts it fresh.
-//!
-//! The state machine and the intent variants are landed before their callers:
-//! wiring the gates is the next step, so an unused item until then is expected
-//! rather than a mistake.
-
-#![allow(dead_code)]
 
 use std::time::{Duration, Instant};
 
@@ -24,32 +18,18 @@ pub(super) struct PinPrompt {
     pub(super) entered: String,
     /// Error line under the keypad, already translated for this frame.
     pub(super) error: Option<String>,
-    /// Remaining seconds of a cooldown, shown on the keypad instead of a PIN.
-    pub(super) cooldown_secs: Option<u64>,
-}
-
-/// What the PIN setup window is asking for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum PinSetupKind {
-    /// First time: two copies of a new PIN, no current one.
-    Create,
-    /// After verifying the current PIN: two copies of a new one.
-    Change,
 }
 
 /// The two password boxes of a PIN setup.
-#[derive(Debug)]
+///
+/// First-time creation and a change use the same two fields and the same
+/// window. What differs - proving the current PIN before a change - is decided
+/// by the gate that opens this window, not by anything the window remembers.
+#[derive(Debug, Default)]
 pub(super) struct PinSetup {
-    pub(super) kind: PinSetupKind,
     pub(super) first: String,
     pub(super) second: String,
     pub(super) error: Option<String>,
-}
-
-impl PinSetup {
-    pub(super) fn new(kind: PinSetupKind) -> Self {
-        Self { kind, first: String::new(), second: String::new(), error: None }
-    }
 }
 
 /// How many wrong guesses buy a wait, and how long the wait is. Five is
@@ -77,7 +57,6 @@ pub(super) enum PendingIntent {
     ZoomChannel(usize, Option<u64>),
     /// Magnify what is focused, on the surface that pressed the key.
     ZoomHere(Option<u64>),
-    Playback,
     TileBar(TileBarAction, Option<u64>),
     /// Opening a tile's context menu.
     ContextMenu,

@@ -446,17 +446,15 @@ impl XgViewApp {
     }
 
     /// Checks a sequence as soon as it is as long as the stored PIN. Returns
-    /// whether it passed; on a miss the failure is counted here and the
-    /// caller, which holds the live prompt, writes the message and clears it.
+    /// whether it passed. `try_verify_pin` owns the failure count - counting
+    /// again here charged a wrong guess twice and locked the viewer out after
+    /// three tries instead of five. The caller, which holds the live prompt,
+    /// writes the message and clears the digits on a miss.
     pub(super) fn auto_check_pin(&mut self, entered: &str) -> bool {
         if entered.len() < self.pin_ready() {
             return false;
         }
-        if self.try_verify_pin(entered) {
-            return true;
-        }
-        self.access.failed(Instant::now());
-        false
+        self.try_verify_pin(entered)
     }
 
     /// The line a rejected guess earns. Kept separate from the verification
@@ -852,7 +850,7 @@ fn intent_label(intent: &PendingIntent) -> String {
         PendingIntent::Devices => "pin-why-devices",
         PendingIntent::LayoutPicker(_) | PendingIntent::SetLayout(..) => "pin-why-layout",
         PendingIntent::ZoomChannel(..) | PendingIntent::ZoomHere(_) => "pin-why-zoom",
-        PendingIntent::Playback | PendingIntent::TileBar(..) => "pin-why-recording",
+        PendingIntent::TileBar(..) => "pin-why-recording",
         PendingIntent::ContextMenu => "pin-why-camera-menu",
         PendingIntent::Unlock => "pin-why-unlock",
         PendingIntent::StartupUnlock => "pin-why-startup",
