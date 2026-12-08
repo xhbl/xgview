@@ -4025,6 +4025,42 @@ impl XgViewApp {
         self.zoom_owner.map(SurfaceKind::Window).unwrap_or(SurfaceKind::Wall)
     }
 
+    /// Draws the gate's toolbar button, or `None` when no PIN is set.
+    ///
+    /// An open gate shows the open padlock and locks on a press; a shut one
+    /// shows the closed padlock and asks for the PIN. Every bar - both wall
+    /// layouts and a secondary window's - draws and answers it through this
+    /// pair, so the face, the tip and the press cannot drift apart. Only the
+    /// surface the button belongs to is left to the caller.
+    fn paint_lock_button(&self, ui: &mut egui::Ui) -> Option<egui::Response> {
+        // No PIN, no button: the wall is open to everyone and a padlock there
+        // would promise a gate that is not there.
+        self.config.access.pin.as_ref()?;
+        let unlocked = self.still_authorized();
+        Some(icons::button(
+            ui,
+            if unlocked { Icon::Unlock } else { Icon::Lock },
+            unlocked,
+            &monitor_i18n::tr(if unlocked {
+                "toolbar-unlock-tip"
+            } else {
+                "toolbar-lock-tip"
+            }),
+        ))
+    }
+
+    /// Names and answers the lock button drawn by [`Self::paint_lock_button`].
+    fn apply_lock_button(&mut self, lock: egui::Response, surface: SurfaceKind) {
+        self.name(&lock, "toolbar-lock");
+        if lock.clicked() {
+            if self.still_authorized() {
+                self.lock_access();
+            } else {
+                self.require_access(PendingIntent::Unlock, surface);
+            }
+        }
+    }
+
     /// The focus the strip's surface ended its last frame on. While that
     /// surface is borrowed its focus is the app's own; otherwise it is kept
     /// with the window between frames.
@@ -4219,6 +4255,33 @@ impl XgViewApp {
         panels.iter().copied().any(|panel| self.panel_is(panel))
     }
 
+    /// Opens the PIN prompt for `intent` on `surface`, if one is not already up.
+    ///
+    /// This is the one place a prompt is hung on the app: the pending intent is
+    /// what the replay carries out after a correct PIN, and the owner is where
+    /// the keypad is drawn. Both the entrance gate and the fresh verification
+    /// for a confirmation come through here, so neither can forget the focus to
+    /// return, re-entry protection, or a previous run's cooldown.
+    fn begin_pin_prompt(
+        &mut self,
+        intent: PendingIntent,
+        surface: SurfaceKind,
+        from: Option<Id>,
+    ) -> bool {
+        // A press landing behind an open prompt must not replace what the
+        // first one asked for: the viewer is answering that question now.
+        if self.access_pin.is_open() {
+            return false;
+        }
+        self.access.pending = Some(intent);
+        self.access_pin.open_on(PinPrompt::default(), surface.window_id());
+        self.access_pin.from = from;
+        if let Some(prompt) = self.access_pin.payload.as_mut() {
+            prompt.cooldown_secs = None;
+        }
+        true
+    }
+
     /// The single decision behind every protected entrance.
     ///
     /// No PIN - or an already authorized session - passes straight through, so
@@ -4236,16 +4299,7 @@ impl XgViewApp {
             self.access.touched(now);
             return true;
         }
-        // Re-entry while the prompt is already up: keep the first intent, so
-        // a second press behind the window cannot replace what it was for.
-        if !self.access_pin.is_open() {
-            self.access.pending = Some(intent);
-            self.access_pin.open_on(PinPrompt::default(), surface.window_id());
-            if let Some(prompt) = self.access_pin.payload.as_mut() {
-                prompt.cooldown_secs = None;
-            }
-        }
-        false
+        self.begin_pin_prompt(intent, surface, None)
     }
 
     /// Locks the session without touching the PIN: every surface has to ask
@@ -4275,9 +4329,7 @@ impl XgViewApp {
     /// out the current PIN before it is removed or replaced. `require_access`
     /// would let both straight through, so these go via a fresh prompt.
     fn require_pin_confirm(&mut self, intent: PendingIntent, from: Option<Id>) {
-        self.access.pending = Some(intent);
-        self.access_pin.open_on(PinPrompt::default(), SurfaceKind::Wall.window_id());
-        self.access_pin.from = from;
+        self.begin_pin_prompt(intent, SurfaceKind::Wall, from);
     }
 
     /// The surface an action should be attributed to, while painting or while
@@ -9446,8 +9498,18 @@ mod tests {
         );
         let bars = include_str!("bars.rs");
         assert!(
-            bars.contains("PendingIntent::Unlock, SurfaceKind::Wall"),
-            "the wall's lock button is still a wall action"
+            bars.contains("self.apply_lock_button(lock, SurfaceKind::Wall)"),
+            "the wall's lock button still belongs to the wall"
+        );
+        assert_eq!(
+            bars.matches("self.apply_lock_button(lock, SurfaceKind::Wall)").count(),
+            2,
+            "both wall bars go through the shared lock helper"
+        );
+        assert!(
+            screens.contains("self.paint_lock_button(ui)")
+                && screens.contains("SurfaceKind::Window(window.id)"),
+            "the window's lock button uses the shared pair with its own surface"
         );
     }
 
@@ -9503,5 +9565,37 @@ mod tests {
                 "{marker} in {file} must pass the gate"
             );
         }
+    }
+
+    #[test]
+    fn both_pin_prompts_open_through_one_place() {
+        let source = include_str!("mod.rs");
+        let at = source.find("fn begin_pin_prompt(").unwrap();
+        let rest = &source[at..];
+        let end = rest.find("\n    fn ").unwrap_or(rest.len());
+        let begin = &rest[..end];
+        assert!(
+            begin.contains("if self.access_pin.is_open()") && begin.contains("return false"),
+            "a press behind an open prompt must not replace its intent"
+        );
+        assert!(
+            begin.contains("access.pending = Some(intent)")
+                && begin.contains("access_pin.open_on")
+                && begin.contains("access_pin.from = from")
+                && begin.contains("cooldown_secs = None"),
+            "the one opener hangs the intent, owner, focus and fresh cooldown together"
+        );
+        let rest = &source[source.find("fn require_access(").unwrap()..];
+        let gate = &rest[..rest.find("\n    fn ").unwrap_or(rest.len())];
+        assert!(
+            gate.contains("self.begin_pin_prompt(intent, surface, None)"),
+            "the entrance gate opens through the one place"
+        );
+        let rest = &source[source.find("fn require_pin_confirm(").unwrap()..];
+        let confirm = &rest[..rest.find("\n    fn ").unwrap_or(rest.len())];
+        assert!(
+            confirm.contains("self.begin_pin_prompt(intent, SurfaceKind::Wall, from)"),
+            "a confirmation opens through the same place, on the wall, with its focus"
+        );
     }
 }

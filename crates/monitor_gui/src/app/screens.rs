@@ -1839,33 +1839,13 @@ impl XgViewApp {
                                     }
                                     items.push((fullscreen.id, fullscreen.rect));
                                     // The same two-state lock as the wall's
-                                    // bar, next to full screen. Only drawn
-                                    // while a PIN is set; both locking and
-                                    // unlocking work on every surface.
-                                    if self.config.access.pin.is_some() {
-                                        let unlocked = self.still_authorized();
-                                        let lock = icons::button(
-                                            ui,
-                                            if unlocked { Icon::Unlock } else { Icon::Lock },
-                                            unlocked,
-                                            &monitor_i18n::tr(if unlocked {
-                                                "toolbar-unlock-tip"
-                                            } else {
-                                                "toolbar-lock-tip"
-                                            }),
-                                        );
-                                        self.name(&lock, "toolbar-lock");
+                                    // bar, next to full screen.
+                                    if let Some(lock) = self.paint_lock_button(ui) {
                                         items.push((lock.id, lock.rect));
-                                        if lock.clicked() {
-                                            if self.still_authorized() {
-                                                self.lock_access();
-                                            } else {
-                                                self.require_access(
-                                                    PendingIntent::Unlock,
-                                                    SurfaceKind::Window(window.id),
-                                                );
-                                            }
-                                        }
+                                        self.apply_lock_button(
+                                            lock,
+                                            SurfaceKind::Window(window.id),
+                                        );
                                     }
                                 });
                                 self.name(&more, "toolbar-layout-more");
