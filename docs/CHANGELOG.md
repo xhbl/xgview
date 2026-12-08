@@ -3,6 +3,17 @@
 What each release changed, newest first. Releases before 1.2.98 are in the git
 history.
 
+## 2.4.72
+
+Changes since 2.4.56.
+
+- **Optional PIN access control.** A new switch in System settings gates the actions that change the wall - settings, layout and camera changes, a tile's right-click menu, magnifying, and recording edits - while watching, paging and the live picture stay free. The configuration holds only a salted, stretched hash, never the PIN itself. An idle timeout can re-lock the wall after a set number of minutes (`0` keeps one verification for the whole run), the toolbar has a lock/unlock button, and a start-up switch can require the PIN before anything is drawn - streams and additional windows start with it. Turning the gate off or changing the PIN asks for the current one; **Lock now** closes the session immediately. Five wrong guesses buy a 30-second wait. The keypad answers a keyboard, a remote's DPAD and `BACK`, and touch.
+- **Gated actions stay on the surface that asked.** Settings, layouts, magnification, the camera menu and a swap work the same in a secondary window as on the wall: the prompt appears where the press happened, the action runs on that window's page and camera, and the focus ring returns to the control the viewer came from. Cancelling restores it at once; an action that opens a panel lets the panel take the keyboard.
+- **All PIN prompts open through one place**, so the intent, the owner and the focus to restore cannot disagree. A PIN that passes carries its intent into the frame's replay; the old session modes were merged into the one timeout, and a camera menu opened under a keypad is held back until the PIN checks out.
+- **Fixed:** a wrong PIN was counted twice and locked the viewer out after three guesses instead of five.
+- **Fixed:** a PIN prompt no longer wakes hidden toolbars when a direction key moves the focus ring, the start-up lock no longer draws page arrows over the black screen, and the portrait bar no longer shows a padlock.
+- **Fixed:** the keypad gives the focus ring back after a gated action, takes the same keys from the remote as the other dialogs, and no longer shows a stale answer line after a real edit.
+
 ## 2.4.56
 
 Changes since 2.4.51.
