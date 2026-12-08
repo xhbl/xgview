@@ -670,7 +670,12 @@ impl XgViewApp {
                     // The last digit already passed `try_verify_pin` in the
                     // key's callback; checking again would fail on the
                     // cleared field and leave a good PIN stuck here.
-                    return Answer::CLOSE_CHANGED;
+                    // The keypad's own buttons send the ring into the replay
+                    // just as the number keys do: the action takes it over
+                    // when it opens a panel, and gives it back otherwise.
+                    let from = app.access_pin.from;
+                    app.replay_focus = Some((from, app.access_pin.owner()));
+                    return Answer::CLOSE_LEAVING_THE_FOCUS;
                 }
                 Answer::STAY
             },

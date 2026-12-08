@@ -2656,8 +2656,11 @@ impl XgViewApp {
                 .map(|p| p.entered.clone()).unwrap_or_default();
             let submitted = digit.is_some() && self.auto_check_pin(&entered);
             if submitted {
-                let restore_focus = self.access_pin.close_restoring();
-                self.set_restore_focus(restore_focus, surface.kind);
+                // Carry the ring's place into the replay. A panel the action
+                // opens takes the ring itself; a grid, a zoom or an unlock
+                // changes only the picture, so the ring comes back here.
+                let from = self.access_pin.close_restoring();
+                self.replay_focus = Some((from, surface.kind));
             } else if digit.is_some() && entered.len() >= self.pin_ready() {
                 let error = self.pin_failure();
                 if let Some(prompt) = self.access_pin.payload.as_mut() {
@@ -2667,6 +2670,7 @@ impl XgViewApp {
             }
             if cancel {
                 self.access.pending = None;
+                self.replay_focus = None;
                 let restore_focus = self.access_pin.close_restoring();
                 self.set_restore_focus(restore_focus, surface.kind);
             }

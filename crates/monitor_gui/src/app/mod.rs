@@ -1964,6 +1964,11 @@ pub struct XgViewApp {
     /// closes would be a frame too late, once the panel has had its say. The
     /// request is kept and applied at the start of the next frame instead.
     restore_focus: Option<Id>,
+    /// The focus as this frame began, before any drawing moved it. A PIN gate
+    /// opened from a key or a button needs this to put the ring back if the
+    /// prompt is cancelled: by the time the keypad is up, `focused()` names a
+    /// key of the pad, not the control the viewer came from.
+    gate_focus_before: Option<Id>,
     /// The control the ring is anchored to, and the channel it belongs to.
     ///
     /// A switch of the row under the ring replaces the controls the ring was
@@ -2093,6 +2098,13 @@ pub struct XgViewApp {
     /// this first; without it a magnify or a grid change from a window lands
     /// on the wall once the PIN passes.
     replay_owner: Option<Option<u64>>,
+    /// The ring's place before the PIN prompt took it, carried through the
+    /// replay. A gate is only a pause: if the action it releases does not put
+    /// the ring somewhere of its own - a grid change, a zoom, an unlock - the
+    /// ring has to come back to the control the viewer was standing on. An
+    /// action that opens a panel or a menu takes over instead: that branch
+    /// drops this answer so the newly opened window owns the keyboard.
+    replay_focus: Option<(Option<Id>, SurfaceKind)>,
     /// Whether the group-name field is to be given the focus as it is drawn:
     /// set when a group has just been added, so its name is typed over at once.
     focus_group_name: bool,
@@ -2579,6 +2591,7 @@ impl XgViewApp {
             reveal_next: HashMap::new(),
             swallow_confirm: 0,
             restore_focus: None,
+            gate_focus_before: None,
             ring_anchor: None,
             playback_asking: None,
             strip_claims: HashSet::new(),
@@ -2602,6 +2615,7 @@ impl XgViewApp {
             access_granted: None,
             context_menu_replay: None,
             replay_owner: None,
+            replay_focus: None,
             focus_group_name: false,
             group_remove: None,
             reorder: None,
@@ -3864,6 +3878,7 @@ impl XgViewApp {
         // with Enter and gives the focus up while it is drawn, and the form
         // hands it on - see the anchor at the end of the frame.
         let focus_before = ctx.memory(|memory| memory.focused());
+        self.gate_focus_before = focus_before;
         self.advance_animations(ctx);
         self.settle_zoom_park();
         self.sync();
@@ -4369,7 +4384,13 @@ impl XgViewApp {
         }
         self.access.pending = Some(intent);
         self.access_pin.open_on(PinPrompt::default(), surface.window_id());
-        self.access_pin.from = from;
+        // A confirmation names the button it came from; a gate opens from a
+        // key or a control already under the ring, so remember that control
+        // as the frame began. Cancelling puts the ring straight back there;
+        // passing carries it into the replay, which gives it to the action
+        // when that action opens something of its own, or back here when it
+        // does not.
+        self.access_pin.from = from.or(self.gate_focus_before);
         if let Some(prompt) = self.access_pin.payload.as_mut() {
             prompt.cooldown_secs = None;
         }
@@ -4557,8 +4578,15 @@ impl XgViewApp {
     /// there is no second copy of what opening a panel means.
     fn replay_granted(&mut self, ctx: &egui::Context) {
         let Some(intent) = self.access_granted.take() else {
+            // No granted action means nobody is going to spend this answer.
+            self.replay_focus = None;
             return;
         };
+        // The keypad took the ring to answer the PIN. Carry where it came
+        // from through the replay: an action that places the ring itself
+        // wins, and one that only changes the picture gives it straight back.
+        let mut hand_back = self.replay_focus.take();
+        let focus_set = self.restore_focus.is_some();
         // Pin the surface the action began on for the length of the replay.
         // The intent answers for its own owner, the same value it was built
         // with, so the two cannot drift apart as variants are added.
@@ -4574,9 +4602,17 @@ impl XgViewApp {
             }
         }
         match intent {
-            PendingIntent::Settings(tab) => { self.open_settings(tab, SurfaceKind::Wall); }
-            PendingIntent::Devices => { self.open_discovery(SurfaceKind::Wall, None); }
+            PendingIntent::Settings(tab) => {
+                // The panel hands the ring to its own first control below.
+                hand_back = None;
+                self.open_settings(tab, SurfaceKind::Wall);
+            }
+            PendingIntent::Devices => {
+                hand_back = None;
+                self.open_discovery(SurfaceKind::Wall, None);
+            }
             PendingIntent::LayoutPicker(owner) => {
+                hand_back = None;
                 self.open_picker(owner.map(SurfaceKind::Window).unwrap_or(SurfaceKind::Wall), false);
             }
             PendingIntent::SetLayout(layout, _) => {
@@ -4594,6 +4630,8 @@ impl XgViewApp {
                 // Streams were parked at start-up and resume through the same
                 // scheduler state a blank uses, so the grid comes back with the
                 // pages and cameras it would have had without the lock.
+                // No control was under the ring before the lock keypad.
+                hand_back = None;
                 self.startup_locked = false;
                 if self.scheduler.set_suspended(false) {
                     self.needs_sync = true;
@@ -4618,6 +4656,8 @@ impl XgViewApp {
                 // toolbar repaints with the open padlock on the next frame.
             }
             PendingIntent::ContextMenu => {
+                // The menu takes the ring itself once it opens.
+                hand_back = None;
                 // Only now, with the PIN checked out, may the remembered press
                 // open its menu. Marking it ready here - rather than when the
                 // press was refused - keeps the menu shut while the prompt is
@@ -4633,11 +4673,11 @@ impl XgViewApp {
                 self.mark_dirty();
             }
             PendingIntent::ChangePin => {
-                // The verification prompt has just given the focus back to
-                // the button that asked for it. Carry that same control on
-                // to the setup window so closing the latter leaves the ring
-                // where the viewer started, as the other dialogs do.
-                let from = self.restore_focus;
+                // Carry the ring's original place on to the setup window so
+                // closing the latter leaves it where the viewer started, as
+                // the other dialogs do. The setup owns the keyboard meanwhile.
+                let from = hand_back.and_then(|(id, _)| id);
+                hand_back = None;
                 self.pin_setup.open(PinSetup::new(PinSetupKind::Change));
                 self.pin_setup.from = from;
             }
@@ -4652,6 +4692,15 @@ impl XgViewApp {
             let view = self.park_view(wall, Some(id));
             if let Some(window) = self.windows.iter_mut().find(|w| w.id == id) {
                 window.set_view_state(view);
+            }
+        }
+        // An action that changed only the picture has nothing to put the ring
+        // on: the grid press, the zoom, the unlock all leave the control the
+        // viewer started from in place. Put the ring back on it now, unless a
+        // panel's hand-off or the action itself already chose a place.
+        if !focus_set && self.restore_focus.is_none() {
+            if let Some((id, kind)) = hand_back {
+                self.set_restore_focus(id, kind);
             }
         }
         // The replay is over: the rest of this frame - and every later one -
@@ -9739,7 +9788,7 @@ mod tests {
         assert!(
             begin.contains("access.pending = Some(intent)")
                 && begin.contains("access_pin.open_on")
-                && begin.contains("access_pin.from = from")
+                && begin.contains("access_pin.from = from.or(self.gate_focus_before)")
                 && begin.contains("cooldown_secs = None"),
             "the one opener hangs the intent, owner, focus and fresh cooldown together"
         );
@@ -9847,6 +9896,53 @@ mod tests {
             pulse.contains("egui::WindowLevel::AlwaysOnTop")
                 && pulse.contains("self.apply_window_level(ctx)"),
             "a level pulse, not Focus, lifts the focused wall above later windows"
+        );
+    }
+
+    #[test]
+    fn a_gate_keeps_the_ring_unless_the_action_takes_it() {
+        let app = include_str!("mod.rs");
+        let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
+        let at = app.find("fn begin_pin_prompt(").unwrap();
+        let opener = &app[at..(at + 1400).min(app.len())];
+        assert!(
+            opener.contains("self.access_pin.from = from.or(self.gate_focus_before)"),
+            "a gate remembers the focus as the frame began, so cancelling and \
+             replaying can both put the ring back where the viewer came from"
+        );
+        assert!(
+            !opener.contains("restore_on_success"),
+            "the two prompts no longer disagree about who owns the ring"
+        );
+        let at = app.find("fn replay_granted(").unwrap();
+        let replay = &app[at..app.find("fn foreign_modal_is_up(").unwrap()];
+        assert!(
+            replay.contains("let mut hand_back = self.replay_focus.take()")
+                && replay.contains("if !focus_set && self.restore_focus.is_none()")
+                && replay.contains("self.set_restore_focus(id, kind)"),
+            "a picture-only action puts the ring back, but never overrides a \
+             panel's hand-off or the action's own choice"
+        );
+        assert!(
+            replay.matches("hand_back = None;").count() >= 5,
+            "every arm that opens a panel or a menu drops the hand-back"
+        );
+        let input = include_str!("input.rs");
+        let at = input.find("let submitted = digit.is_some()").unwrap();
+        let keys = &input[at..(at + 900).min(input.len())];
+        assert!(
+            keys.contains("let from = self.access_pin.close_restoring()")
+                && keys.contains("self.replay_focus = Some((from, surface.kind))"),
+            "a passing gate carries the ring into the replay just as the \
+             keypad's buttons do"
+        );
+        let windows = include_str!("windows.rs");
+        let at = windows.find("if verify {").unwrap();
+        let mouse = &windows[at..(at + 900).min(windows.len())];
+        assert!(
+            mouse.contains("app.replay_focus = Some((from, app.access_pin.owner()))")
+                && mouse.contains("Answer::CLOSE_LEAVING_THE_FOCUS"),
+            "the keypad's own buttons answer the same way as the number keys"
         );
     }
 }
