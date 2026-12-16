@@ -31,13 +31,13 @@ cloud, no account, MIT licensed.
 
 | Platform                            | File                                                                                                                    |
 | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| Android / Android TV (arm64, 8.1+)  | [`xgview-2.4.78-android-arm64-v8a.apk`](../../releases/download/xgview-v2.4.78/xgview-2.4.78-android-arm64-v8a.apk)     |
-| Android / Android TV (32-bit, 8.1+) | [`xgview-2.4.78-android-armeabi-v7a.apk`](../../releases/download/xgview-v2.4.78/xgview-2.4.78-android-armeabi-v7a.apk) |
-| Windows x64                         | [`xgview-2.4.78-windows-x86_64.zip`](../../releases/download/xgview-v2.4.78/xgview-2.4.78-windows-x86_64.zip)           |
-| Linux x64                           | [`xgview-2.4.78-linux-x86_64.tar.gz`](../../releases/download/xgview-v2.4.78/xgview-2.4.78-linux-x86_64.tar.gz)         |
-| Linux x64 (deb)                     | [`xgview-2.4.78-linux-amd64.deb`](../../releases/download/xgview-v2.4.78/xgview-2.4.78-linux-amd64.deb)                 |
-| Linux x64 (rpm)                     | [`xgview-2.4.78-linux-x86_64.rpm`](../../releases/download/xgview-v2.4.78/xgview-2.4.78-linux-x86_64.rpm)               |
-| macOS (universal)                   | [`xgview-2.4.78-macos-universal.zip`](../../releases/download/xgview-v2.4.78/xgview-2.4.78-macos-universal.zip)         |
+| Android / Android TV (arm64, 8.1+)  | [`xgview-2.4.79-android-arm64-v8a.apk`](../../releases/download/xgview-v2.4.79/xgview-2.4.79-android-arm64-v8a.apk)     |
+| Android / Android TV (32-bit, 8.1+) | [`xgview-2.4.79-android-armeabi-v7a.apk`](../../releases/download/xgview-v2.4.79/xgview-2.4.79-android-armeabi-v7a.apk) |
+| Windows x64                         | [`xgview-2.4.79-windows-x86_64.zip`](../../releases/download/xgview-v2.4.79/xgview-2.4.79-windows-x86_64.zip)           |
+| Linux x64                           | [`xgview-2.4.79-linux-x86_64.tar.gz`](../../releases/download/xgview-v2.4.79/xgview-2.4.79-linux-x86_64.tar.gz)         |
+| Linux x64 (deb)                     | [`xgview-2.4.79-linux-amd64.deb`](../../releases/download/xgview-v2.4.79/xgview-2.4.79-linux-amd64.deb)                 |
+| Linux x64 (rpm)                     | [`xgview-2.4.79-linux-x86_64.rpm`](../../releases/download/xgview-v2.4.79/xgview-2.4.79-linux-x86_64.rpm)               |
+| macOS (universal)                   | [`xgview-2.4.79-macos-universal.zip`](../../releases/download/xgview-v2.4.79/xgview-2.4.79-macos-universal.zip)         |
 
 **Note: This is a personal project, shared as-is, with no warranty.** It was developed with **AI assistance** under my direction and testing; please review the code before using
 it in sensitive setups.
@@ -481,9 +481,13 @@ windowed size and position are sampled as they change and written to the
 `main` row of the same `xgvconfig.windows.json`, each kind of memory preserving
 the other's. The hint under the checkbox shows the remembered size and place
 live. The next windowed start opens there, and leaving full screen comes back
-there; full screen, maximized and minimized states are not recorded because
-their rectangle is the screen's. On native Wayland, where a program cannot
-place its windows, only the size is remembered; on a Wayland desktop on Linux,
+there; full screen and minimized states are not recorded because their
+rectangle is the screen's. A maximized window is remembered as maximized, with
+its normal rectangle kept underneath, so the next start opens maximized and
+unmaximizing comes back to that rectangle; additional windows follow the same
+rule. On native Wayland, where a program cannot place its windows, the main
+window remembers only its size and the maximized state (additional windows
+remember only whether they were maximized); on a Wayland desktop on Linux,
 tick **Use XWayland under Wayland** below the switch to run the next start as
 an X11 client through XWayland, and the window and additional windows can then
 be positioned and their places remembered (if XWayland is unreachable the start

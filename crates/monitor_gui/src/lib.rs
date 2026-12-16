@@ -111,13 +111,31 @@ mod unit_tests {
     /// and the interface scale never changes what size a window means.
     #[test]
     fn the_root_window_builder_uses_desktop_points() {
-        let start = StartGeometry { size: [1600.0, 900.0], position: Some([120.0, 80.0]) };
+        let start = StartGeometry {
+            size: [1600.0, 900.0],
+            position: Some([120.0, 80.0]),
+            maximized: false,
+        };
         let options = native_options(false, Some(start));
         let viewport = &options.viewport;
         assert_eq!(viewport.inner_size, Some(egui::vec2(1600.0, 900.0)));
         assert_eq!(viewport.position, Some(egui::pos2(120.0, 80.0)));
+        assert_eq!(viewport.maximized, None);
         let min = monitor_core::config::WINDOW_SIZE_MIN;
         assert_eq!(viewport.min_inner_size, Some(egui::vec2(min.0, min.1)));
+
+        // A maximized start keeps the normal size underneath, so leaving the
+        // maximized state returns to the remembered rectangle.
+        let maximized = StartGeometry {
+            size: [1403.0, 898.0],
+            position: Some([100.0, 80.0]),
+            maximized: true,
+        };
+        let options = native_options(false, Some(maximized));
+        let viewport = &options.viewport;
+        assert_eq!(viewport.maximized, Some(true));
+        assert_eq!(viewport.inner_size, Some(egui::vec2(1403.0, 898.0)));
+        assert_eq!(viewport.position, Some(egui::pos2(100.0, 80.0)));
 
         // The fixed 1280x720 is in the same desktop points.
         let fixed = native_options(false, None);
@@ -227,6 +245,9 @@ pub(crate) const WINDOWED_SIZE: [f32; 2] =
 pub(crate) struct StartGeometry {
     pub size: [f32; 2],
     pub position: Option<[f32; 2]>,
+    /// Start maximized, keeping `size` and `position` as the normal rectangle
+    /// underneath so leaving the maximized state returns there.
+    pub maximized: bool,
 }
 
 /// A usable interface zoom factor: finite and positive, else 1.0.
@@ -263,9 +284,13 @@ pub(crate) fn clamp_window_size(size: [f32; 2]) -> [f32; 2] {
 /// geometry and the fixed size, in that order.
 #[cfg(not(target_os = "android"))]
 fn start_geometry(options: &RunOptions) -> StartGeometry {
-    let fixed = StartGeometry { size: WINDOWED_SIZE, position: None };
+    let fixed = StartGeometry { size: WINDOWED_SIZE, position: None, maximized: false };
     if let Some(size) = options.window_size {
-        return StartGeometry { size: clamp_window_size(size), position: None };
+        return StartGeometry {
+            size: clamp_window_size(size),
+            position: None,
+            maximized: false,
+        };
     }
     if !options.config.remember_window_geometry {
         return fixed;
@@ -280,6 +305,7 @@ fn start_geometry(options: &RunOptions) -> StartGeometry {
     let Some(state) = file.main else {
         return fixed;
     };
+    let maximized = state.maximized;
     let caps = monitor_core::workspace::caps();
     if caps.remembers_place() {
         let screens = if caps.can_enumerate { crate::displays::screens() } else { Vec::new() };
@@ -287,6 +313,7 @@ fn start_geometry(options: &RunOptions) -> StartGeometry {
             return StartGeometry {
                 size: [placement.rect.width, placement.rect.height],
                 position: Some([placement.rect.x, placement.rect.y]),
+                maximized,
             };
         }
     }
@@ -296,9 +323,10 @@ fn start_geometry(options: &RunOptions) -> StartGeometry {
         return StartGeometry {
             size: clamp_window_size([geometry.width, geometry.height]),
             position: None,
+            maximized,
         };
     }
-    fixed
+    StartGeometry { size: WINDOWED_SIZE, position: None, maximized }
 }
 
 /// Whether a full-screen start is arranged on the viewport builder rather than
@@ -488,9 +516,14 @@ fn native_options(
     } else {
         let size = start.map(|geometry| geometry.size).unwrap_or(WINDOWED_SIZE);
         let viewport = viewport.with_inner_size([size[0], size[1]]);
-        match start.and_then(|geometry| geometry.position) {
+        let viewport = match start.and_then(|geometry| geometry.position) {
             Some([x, y]) => viewport.with_position([x, y]),
             None => viewport,
+        };
+        if start.is_some_and(|geometry| geometry.maximized) {
+            viewport.with_maximized(true)
+        } else {
+            viewport
         }
     };
 

@@ -1551,6 +1551,13 @@ pub struct XgViewApp {
     /// the verification keypad is. It is set once in `new` from the settings
     /// and never written back to the configuration.
     startup_locked: bool,
+    /// Whether the main window was remembered as maximized and still has to be
+    /// told so after the platform has made the window: `Some(deadline)` while
+    /// waiting for the platform to confirm the maximized state. Sampling and
+    /// `persist` keep the remembered value until then.
+    startup_maximize: Option<Instant>,
+    /// Whether the startup maximized command has been sent this run.
+    startup_maximize_sent: bool,
     /// Whether the secondary windows were held back by the start-up lock and
     /// must be restored once it clears.
     startup_windows_pending: bool,
@@ -2513,10 +2520,26 @@ impl XgViewApp {
             (Some(file), main_memory, pause)
         };
         #[cfg(target_os = "android")]
-        let (startup_windows, startup_main_memory, startup_main_pause) =
-            (None, None, None);
+        let (startup_windows, startup_main_memory, startup_main_pause): (
+            Option<monitor_core::workspace::WindowsFile>,
+            Option<monitor_core::workspace::WindowState>,
+            Option<monitor_core::workspace::WindowRect>,
+        ) = (None, None, None);
 
         let startup_zoom = crate::zoom_or_one(config.ui_zoom);
+        // The builder asks for a maximized window, but eframe applies the
+        // builder's inner size after the window is made and that resize
+        // unmaximizes it on X11 (and some other window managers): the first
+        // frame asks again, and sampling waits for the answer.
+        let startup_maximize = if !fullscreen
+            && config.remember_window_geometry
+            && window_size_override.is_none()
+            && startup_main_memory.as_ref().is_some_and(|state| state.maximized)
+        {
+            Some(Instant::now() + Duration::from_secs(3))
+        } else {
+            None
+        };
         let mut app = Self {
             persisted: config.clone(),
             config,
@@ -2582,6 +2605,8 @@ impl XgViewApp {
             blackout: crate::blackout::BlackoutState::new(),
             blackout_on: false,
             startup_locked: false,
+            startup_maximize,
+            startup_maximize_sent: false,
             startup_windows_pending: false,
             zoom_restored: false,
             accept_zoom: false,
@@ -3848,6 +3873,7 @@ impl eframe::App for XgViewApp {
         // frame's. Displays are refreshed here too so a window moved to
         // another screen is recorded against the right one.
         self.refresh_screens_periodically();
+        self.apply_startup_maximize(ctx);
         self.sample_main_memory(ctx);
         // Which window the remote is talking to. A pointer and the keyboard land
         // on the window the system has in front by themselves; this is for the
@@ -10224,15 +10250,19 @@ mod tests {
         ));
         assert!(lib.contains("with_inner_size([size[0], size[1]])"));
         assert!(lib.contains("with_position([x, y])"));
+        assert!(lib.contains("with_maximized(true)"));
         assert!(lib.contains("native_options(false, None)"));
         assert!(!lib.contains("with_inner_size([size[0] * zoom"), "desktop points never scale with the interface");
         assert!(lib.contains("start_geometry(&options)"));
         let start = lib.find("fn start_geometry(").unwrap();
-        let start_body = &lib[start..(start + 1800).min(lib.len())];
-        assert!(start_body.contains("let fixed = StartGeometry { size: WINDOWED_SIZE, position: None };"));
+        let start_body = &lib[start..(start + 2600).min(lib.len())];
+        assert!(start_body.contains(
+            "let fixed = StartGeometry { size: WINDOWED_SIZE, position: None, maximized: false };"
+        ));
         assert!(start_body.contains("if let Some(size) = options.window_size"));
         assert!(start_body.contains("place_main_window(&state, &screens)"));
         assert!(start_body.contains("clamp_window_size([geometry.width, geometry.height])"));
+        assert!(start_body.contains("let maximized = state.maximized;"));
 
         let screens = include_str!("screens.rs");
         let screens_src = &screens[..screens.find("#[cfg(test)]").unwrap_or(screens.len())];
@@ -10250,10 +10280,12 @@ mod tests {
         assert!(normal_body.contains("fullscreen == Some(true)"));
         assert!(normal_body.contains("inner.unwrap_or(screen)"));
         let sample = screens_src.find("pub(super) fn sample_main_memory(").unwrap();
-        let sample_body = &screens_src[sample..(sample + 2000).min(screens_src.len())];
+        let sample_body = &screens_src[sample..(sample + 2800).min(screens_src.len())];
         assert!(sample_body.contains("self.main_memory_pause"));
         assert!(sample_body.contains("workspace::screen_at(rect, &self.screens)"));
         assert!(sample_body.contains("workspace::fraction_of(rect, screen)"));
+        assert!(sample_body.contains("viewport.maximized == Some(true)"));
+        assert!(sample_body.contains("state.maximized = true"));
         assert!(!screens_src.contains("WINDOWED_SIZE[0]"), "the old literal size path is gone");
 
         let snap = screens_src.find("fn window_snapshot(").unwrap();
@@ -10272,8 +10304,11 @@ mod tests {
         assert!(!screens_src.contains("fn effective_window_size("));
         assert!(!screens_src.contains("self.config.window_size"));
         let exit = screens_src.find("pub(super) fn windowed_start_geometry(").unwrap();
-        let exit_body = &screens_src[exit..(exit + 1400).min(screens_src.len())];
-        assert!(exit_body.contains("crate::StartGeometry { size: crate::WINDOWED_SIZE, position: None }"));
+        let exit_body = &screens_src[exit..(exit + 2200).min(screens_src.len())];
+        assert!(exit_body.contains(
+            "crate::StartGeometry { size: crate::WINDOWED_SIZE, position: None, maximized: false }"
+        ));
+        assert!(exit_body.contains("maximized: state.maximized"));
     }
 
     /// The XWayland choice is offered only on a Linux Wayland desktop, sits

@@ -118,6 +118,18 @@ pub(super) struct WallWindow {
     /// hand-off - the last viewer to magnify owns the picture.
     zoom: Option<usize>,
     fullscreen: bool,
+    /// Whether the window manager has this window maximized. Kept from the
+    /// remembered state until the platform says otherwise; while it is true the
+    /// normal geometry is left alone, so unmaximizing returns to it.
+    maximized: bool,
+    /// A remembered maximized window whose maximize request is still being
+    /// confirmed after creation (eframe's inner-size request unmaximizes a
+    /// freshly created X11 window).
+    maximize_pending: bool,
+    /// Whether the follow-up maximize command has been sent for this window.
+    maximize_sent: bool,
+    /// When to stop waiting for that command to be confirmed.
+    maximize_deadline: Instant,
     slide: Slide,
     nav: Nav,
     /// A window's focus ring is its own, just as its navigation layer is.
@@ -292,11 +304,16 @@ impl WallWindow {
             // Nothing was positioned by this program, so there is nothing to
             // remember about where it stands - and recording a rectangle that
             // was never applied would be a promise nothing keeps.
-            return WindowState { fullscreen: self.fullscreen, ..Default::default() };
+            return WindowState {
+                fullscreen: self.fullscreen,
+                maximized: self.maximized,
+                ..Default::default()
+            };
         }
         if self.degraded && !self.moved {
             let mut state = self.saved.clone().unwrap_or_default();
             state.fullscreen = self.fullscreen;
+            state.maximized = self.maximized;
             return state;
         }
         // To whole points. The platform reports half-point positions and sizes,
@@ -315,6 +332,7 @@ impl WallWindow {
         let mut state = WindowState {
             geometry,
             fullscreen: self.fullscreen,
+            maximized: self.maximized,
             ..Default::default()
         };
         if let Some(rect) = geometry {
@@ -348,6 +366,10 @@ impl WallWindow {
             window.geometry = state.geometry.map(|rect| to_egui(rect, zoom));
         }
         window.fullscreen = state.fullscreen;
+        window.maximized = state.maximized;
+        window.maximize_pending = state.maximized;
+        window.maximize_sent = false;
+        window.maximize_deadline = Instant::now();
         window.saved = Some(state.clone());
         window
     }
@@ -473,6 +495,10 @@ impl WallWindow {
             focus: None,
             zoom: None,
             fullscreen: false,
+            maximized: false,
+            maximize_pending: false,
+            maximize_sent: false,
+            maximize_deadline: Instant::now(),
             slide: Slide::default(),
             // The whole scope declaration is shared with the wall, not just
             // the panels this window happens to open today. The custom-grid
@@ -1074,12 +1100,70 @@ impl XgViewApp {
         })
     }
 
+    /// Sends the maximize request for a main window remembered as maximized
+    /// again after the platform has created it, and stops waiting once the
+    /// platform reports the state (or the deadline passes).
+    ///
+    /// The builder asks for it as well, which is what keeps a Wayland start
+    /// from showing a windowed frame first; on X11 eframe's later inner-size
+    /// request unmaximizes the freshly made window, so one command from the
+    /// first frame puts it back.
+    pub(super) fn apply_startup_maximize(&mut self, ctx: &egui::Context) {
+        let Some(deadline) = self.startup_maximize else {
+            return;
+        };
+        if self.fullscreen {
+            self.startup_maximize = None;
+            return;
+        }
+        let (maximized, platform_fullscreen) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (viewport.maximized == Some(true), viewport.fullscreen == Some(true))
+        });
+        if maximized && !platform_fullscreen {
+            self.startup_maximize = None;
+            return;
+        }
+        if !self.startup_maximize_sent {
+            self.startup_maximize_sent = true;
+            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+        }
+        if Instant::now() >= deadline {
+            self.startup_maximize = None;
+        }
+    }
+
     /// Samples the main window's normal-state geometry once a frame while the
     /// configuration asks to remember it. Full screen, maximized and minimized
     /// are not normal states: their rectangle is the screen's, and keeping the
-    /// last normal value lets leaving them restore what was there.
+    /// last normal value lets leaving them restore what was there. A maximized
+    /// window is still recorded as maximized, beside the normal rectangle it
+    /// will return to when unmaximized.
     pub(super) fn sample_main_memory(&mut self, ctx: &egui::Context) {
         if !self.main_geometry_tracked() || self.startup_locked {
+            return;
+        }
+        if self.startup_maximize.is_some() {
+            return;
+        }
+        let (minimized, maximized, platform_fullscreen) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (
+                viewport.minimized == Some(true),
+                viewport.maximized == Some(true),
+                viewport.fullscreen == Some(true),
+            )
+        });
+        if self.fullscreen || platform_fullscreen || minimized {
+            return;
+        }
+        if maximized {
+            let known = self.main_memory.as_ref();
+            if known.map_or(true, |state| !state.maximized) {
+                let mut state = known.cloned().unwrap_or_default();
+                state.maximized = true;
+                self.main_memory = Some(state);
+            }
             return;
         }
         let Some(rect) = self.normal_main_rect(ctx) else {
@@ -1091,6 +1175,9 @@ impl XgViewApp {
                 && (rect.width - pause.width).abs() <= 2.0
                 && (rect.height - pause.height).abs() <= 2.0;
             if same {
+                if let Some(state) = self.main_memory.as_mut() {
+                    state.maximized = false;
+                }
                 return;
             }
             self.main_memory_pause = None;
@@ -1131,7 +1218,7 @@ impl XgViewApp {
     /// displays when the platform can do so), else the fixed 1280x720.
     pub(super) fn windowed_start_geometry(&self) -> crate::StartGeometry {
         if let Some(size) = self.window_size_override {
-            return crate::StartGeometry { size, position: None };
+            return crate::StartGeometry { size, position: None, maximized: false };
         }
         if self.config.remember_window_geometry {
             if let Some(state) = &self.main_memory {
@@ -1140,6 +1227,7 @@ impl XgViewApp {
                         return crate::StartGeometry {
                             size: [placement.rect.width, placement.rect.height],
                             position: Some([placement.rect.x, placement.rect.y]),
+                            maximized: state.maximized,
                         };
                     }
                 }
@@ -1147,11 +1235,12 @@ impl XgViewApp {
                     return crate::StartGeometry {
                         size: crate::clamp_window_size([geometry.width, geometry.height]),
                         position: None,
+                        maximized: state.maximized,
                     };
                 }
             }
         }
-        crate::StartGeometry { size: crate::WINDOWED_SIZE, position: None }
+        crate::StartGeometry { size: crate::WINDOWED_SIZE, position: None, maximized: false }
     }
 
     /// Where the window memory lives: beside the configuration.
@@ -1580,8 +1669,37 @@ impl XgViewApp {
                     window.idle_since = Instant::now();
                 }
                 // Where the platform says the window is. Full screen answers
-                // with the screen, which is not the window's own size and place.
-                if !window.fullscreen && self.caps.remembers_place() {
+                // with the screen, which is not the window's own size and place;
+                // a maximized window answers with the screen's too, so its
+                // normal rectangle is kept while it is maximized.
+                if !window.fullscreen {
+                    let platform_maximized =
+                        child.input(|input| input.viewport().maximized == Some(true));
+                    if window.maximize_pending {
+                        if platform_maximized {
+                            window.maximize_pending = false;
+                            window.maximize_sent = false;
+                            window.maximized = true;
+                        } else if !window.hidden {
+                            if !window.maximize_sent {
+                                window.maximize_sent = true;
+                                window.maximize_deadline =
+                                    Instant::now() + Duration::from_secs(3);
+                                child.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+                            } else if Instant::now() >= window.maximize_deadline {
+                                // The window manager would not maximize it;
+                                // stop asking and save what the window really
+                                // is.
+                                window.maximize_pending = false;
+                                window.maximize_sent = false;
+                                window.maximized = false;
+                            }
+                        }
+                    } else {
+                        window.maximized = platform_maximized;
+                    }
+                }
+                if !window.fullscreen && !window.maximized && self.caps.remembers_place() {
                     let (outer, inner) = child.input(|input| {
                         (input.viewport().outer_rect, input.viewport().inner_rect)
                     });
@@ -1920,7 +2038,8 @@ impl XgViewApp {
                 &[("page", (window.page + 1).into())],
             ))
             .with_min_inner_size(MIN_SIZE / zoom)
-            .with_inner_size(DEFAULT_SIZE / zoom);
+            .with_inner_size(DEFAULT_SIZE / zoom)
+            .with_maximized(window.maximized && !window.hidden);
         // A window on its way to a display of another scaling stays out of
         // sight until it is there: it is the wrong size in the wrong place on
         // the way, and nobody wants to watch that.

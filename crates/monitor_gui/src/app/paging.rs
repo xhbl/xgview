@@ -549,6 +549,9 @@ impl XgViewApp {
                 geometry.size[0] / zoom,
                 geometry.size[1] / zoom,
             )));
+            if geometry.maximized {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(true));
+            }
         }
         // Leaving full screen brings the bars back on an explicit action, not
         // on a timer: the viewer is about to use them. Entering it is the

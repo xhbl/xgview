@@ -283,6 +283,13 @@ pub struct WindowState {
     /// Whether the window was full screen when the wall was left.
     #[serde(default, skip_serializing_if = "is_false")]
     pub fullscreen: bool,
+    /// Whether the window was maximized when the wall was left. Maximized is
+    /// the window manager's state rather than the wall's own full screen: the
+    /// normal geometry stays alongside it, so leaving the maximized state comes
+    /// back to where the window stood, and the next start opens it maximized
+    /// again.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub maximized: bool,
     /// The display it stood on, when the platform named one. Kept for the
     /// placement rules a later step adds: a window goes back to the screen it
     /// was on, not to whichever screen is first.
@@ -920,6 +927,38 @@ mod tests {
         assert_eq!(read.pages(2), &[] as &[usize]);
     }
 
+    /// A maximized window is written as the flag beside its normal rectangle:
+    /// the rectangle is what unmaximizing returns to, and a window that is not
+    /// maximized does not carry the field at all.
+    #[test]
+    fn a_maximized_window_is_remembered_with_its_normal_rectangle() {
+        let dir = temp_dir("maximized-window");
+        let path = dir.join(WINDOWS_FILE_NAME);
+        let rect = WindowRect { x: 100.0, y: 80.0, width: 1403.0, height: 898.0 };
+        let file = WindowsFile {
+            main: Some(WindowState {
+                geometry: Some(rect),
+                maximized: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let json = serde_json::to_string(&file).unwrap();
+        assert!(json.contains("\"maximized\":true"));
+        file.save(&path).unwrap();
+        let read = WindowsFile::load(&path).unwrap();
+        let main = read.main.expect("the main row survives");
+        assert!(main.maximized);
+        assert_eq!(main.geometry, Some(rect));
+
+        let normal = WindowsFile {
+            main: Some(WindowState { geometry: Some(rect), ..Default::default() }),
+            ..Default::default()
+        };
+        assert!(!serde_json::to_string(&normal).unwrap().contains("maximized"));
+    }
+
     /// A page's window is remembered after the window itself is gone, and the
     /// memory survives a save and a load. Opening that page again can then put
     /// the whole window back where it stood.
@@ -935,6 +974,7 @@ mod tests {
             monitor_rect: Some([1920.0, 0.0, 1920.0, 1040.0]),
             fraction: Some([0.25, 0.1, 800.0 / 1920.0, 500.0 / 1040.0]),
             fullscreen: false,
+            maximized: false,
         };
         file.set_page_window(0, 3, state.clone());
         assert_eq!(file.page_window(0, 3), Some(&state));
