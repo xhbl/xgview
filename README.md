@@ -236,6 +236,48 @@ background start unless XGView may *display over other apps* - the same permissi
   always decoded on the CPU. A tile whose corner shows the frame-rate item says
   `HW` or `SW`.
 
+### Linux packages (deb, rpm, COPR)
+
+The tarball stays the universal download. On Debian/Ubuntu systems and on the
+RPM family there is also a native package that installs the same self-contained
+bundle - the executable and its FFmpeg/libva libraries in a private directory
+(`/usr/lib/xgview` for deb, `/usr/lib64/xgview` for rpm), `/usr/bin/xgview` as
+a symlink, the desktop entry and the icons - and lets the system's package
+manager record and later remove it:
+
+- **Fedora, RHEL, Rocky, Alma** through COPR:
+  ```sh
+  sudo dnf copr enable newxhbl/xgview
+  sudo dnf install xgview
+  ```
+  `dnf upgrade` then updates it with the rest of the system. The rpm is built
+  on the current Fedora releases, but only asks for sonames every RPM
+  distribution provides, so the release asset is meant to install on
+  openSUSE and other RPM systems as well.
+- **A `.rpm` from the release** (no repository):
+  ```sh
+  sudo dnf install ./xgview-<version>-linux-x86_64.rpm
+  ```
+- **Debian, Ubuntu, Mint, Pop!_OS** through the `.deb` release asset:
+  ```sh
+  sudo apt install ./xgview-<version>-linux-amd64.deb
+  ```
+  `apt` resolves the system libraries; the package declares them, including
+  ALSA, without which the viewer cannot start.
+- **The tarball** remains for every other distribution: unpack it and run
+  `sudo ./install.sh --system` (or `./install.sh` for one user).
+
+The packages need glibc 2.28 or newer (Fedora 32+, Debian 10+, Ubuntu 20.04+)
+and do not use or replace the distribution's FFmpeg packages: the bundled
+FFmpeg and libva stay beside the executable and are found through its `$ORIGIN`
+rpath. Use one installation method at a time; remove the package
+(`sudo dnf remove xgview` / `sudo apt remove xgview`) or run
+`sudo ./install.sh --system --uninstall` before switching.
+
+For maintainers, `packaging/linux/rpm/xgview.spec` is the COPR spec,
+`scripts/pack-linux-deb.sh` builds the `.deb` from the Linux tarball and
+`scripts/publish-copr.sh` triggers the COPR build for a release tag.
+
 ### Linux: a minimal kiosk machine
 
 A box that boots straight into the wall needs no desktop environment, but it does
@@ -298,9 +340,10 @@ XGView is a GUI: start `xgview` (or double-click `xgview.exe`) and the wall come
 up with whatever cameras are already in its configuration.
 
 1. **Get the build.** Windows ships as a zip you unpack anywhere; Linux as a
-   self-contained `tar.gz` that comes with its own `install.sh`; macOS as a
-   signed universal `.app` inside a zip; Android as a signed APK; or build from
-   source. See [docs/CONFIG.md](docs/CONFIG.md).
+   self-contained `tar.gz` that comes with its own `install.sh`, or as a native
+   `.deb`/`.rpm` package (see [Linux packages](#linux-packages-deb-rpm-copr));
+   macOS as a signed universal `.app` inside a zip; Android as a signed APK; or
+   build from source. See [docs/CONFIG.md](docs/CONFIG.md).
 2. **Add cameras.** On the first run the grid is empty - press `F2` to discover
    cameras on the network, or add one by hand.
 3. **Make it yours.** Press `F1` for the settings panel: layout, OSD, language,

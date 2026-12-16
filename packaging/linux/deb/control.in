@@ -1,0 +1,18 @@
+Package: xgview
+Version: @VERSION@
+Section: video
+Priority: optional
+Architecture: amd64
+Maintainer: XHBL <newxhbl@hotmail.com>
+Installed-Size: @INSTALLED_SIZE@
+Depends: libasound2t64 | libasound2, libc6 (>= 2.28), libdrm2, libegl1, libgcc-s1, libgl1, libwayland-client0, libwayland-cursor0, libwayland-egl1, libx11-6, libxcb1, libxcursor1, libxkbcommon-x11-0, libxkbcommon0, libxi6, libxrandr2
+Recommends: libva-drm2, mesa-va-drivers, nvidia-vaapi-driver
+Homepage: https://github.com/xhbl/xgview
+Description: grid viewer for surveillance cameras
+ A grid viewer for RTSP/ONVIF surveillance cameras: it pulls the camera
+ streams itself, draws them as a wall of tiles, and shows the magnified
+ camera's sound. Built for unattended kiosk screens and remote-first use.
+ .
+ The package carries its own FFmpeg and libva libraries beside the program
+ in /usr/lib/xgview, found through an $ORIGIN rpath; it does not use or
+ replace the distribution's own FFmpeg packages.

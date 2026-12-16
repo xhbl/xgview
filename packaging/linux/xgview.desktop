@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=XGView
+Comment=A grid viewer for surveillance cameras
+Exec=/usr/bin/xgview
+Icon=xgview
+Terminal=false
+Categories=AudioVideo;Video;
+StartupWMClass=xgview
