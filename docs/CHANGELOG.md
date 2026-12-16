@@ -3,7 +3,7 @@
 What each release changed, newest first. Releases before 1.2.98 are in the git
 history.
 
-## 2.4.77
+## 2.4.78
 
 Changes since 2.4.72.
 
@@ -11,6 +11,7 @@ Changes since 2.4.72.
 - **Linux on Wayland can run through XWayland on request.** A new **Use XWayland under Wayland** switch in Display settings, shown only on a Linux Wayland desktop, starts the viewer as an X11 client through XWayland, so the main window and additional windows can be positioned and their size and place remembered. It takes effect on the next start; if no X server answers the start stays on native Wayland, and the trade-offs (fractional scaling may look softer, text entry uses the X11 path) are noted under the switch.
 - **Start the wall at a fixed size** with `--size WxH` on the command line. It is a per-run override and is not written back by itself; with remembering on, the actual start geometry is sampled into the memory like any other, and later manual resizing replaces it.
 - **Window geometry is now measured in desktop points**, independent of the interface scale: physical pixels divided by the display's scaling only. `--size`, the default window size and remembered positions mean the same rectangle at every interface zoom, and multi-display placement matches the displays in the same unit. Existing `xgvconfig.windows.json` files are migrated on load; the fraction and display rectangle are re-derived on the next placement.
+- **Fixed:** on a native Wayland desktop with fractional scaling the window could open at half the monitor: winit reports an integer scale factor (2 at 133%), so eframe's monitor clamp turned a 2560×1600 display into 1280×800 points and shrank a remembered 1403×898 window. Native Wayland now skips that clamp and leaves the compositor's own bounds in charge.
 - **Secondary windows no longer drift** when the interface zoom is not 100%: a remembered window is restored at the scale it was saved with, and a window moved between displays keeps its desktop position. Leaving full screen for the first time restores the same geometry the window would have started with.
 - **Linux native packages.** The release now ships a `.deb` for Debian and Ubuntu and a `.rpm` for Fedora and the RPM family, alongside the universal tarball; Fedora users can also install and upgrade through the COPR repository `newxhbl/xgview`. Both packages install the same self-contained bundle under `/usr/lib/xgview` or `/usr/lib64/xgview`, link `/usr/bin/xgview`, and register the desktop entry and icons.
 - **Android** shows only **Full screen** in Display settings; the desktop-only window controls and start-up/stay-on-top switches are no longer drawn there, since the activity owns the window.

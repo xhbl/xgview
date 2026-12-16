@@ -16,7 +16,7 @@
 %global __os_install_post %{nil}
 
 Name:           xgview
-Version:        2.4.77
+Version:        2.4.78
 Release:        1%{?dist}
 Summary:        A grid viewer for surveillance cameras
 License:        MIT
@@ -103,6 +103,8 @@ cp -a icons/hicolor/. %{buildroot}%{_datadir}/icons/hicolor/
 %{_datadir}/icons/hicolor/*/apps/xgview.png
 
 %changelog
+* Tue Dec 15 2026 XHBL <newxhbl@hotmail.com> - 2.4.78-1
+- Fix the start-up window size on fractional-scaled Wayland desktops.
 * Tue Dec 15 2026 XHBL <newxhbl@hotmail.com> - 2.4.77-1
 - First release of the packaged Linux bundle and COPR project.
 * Tue Dec 15 2026 XHBL <newxhbl@hotmail.com> - 2.4.75-1

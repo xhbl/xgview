@@ -76,7 +76,7 @@ pub(crate) fn effective_ppp_milli(density_milli: u32, zoom: f32) -> u32 {
 
 #[cfg(test)]
 mod unit_tests {
-    use super::{effective_ppp_milli, native_options, StartGeometry};
+    use super::{clamp_size_to_monitor, effective_ppp_milli, native_options, StartGeometry};
 
     #[test]
     fn a_hundred_percent_keeps_the_density_exactly() {
@@ -93,6 +93,16 @@ mod unit_tests {
         assert_eq!(effective_ppp_milli(2000, 1.5), 3000);
         assert_eq!(effective_ppp_milli(2812, 0.5), 1406);
         assert_eq!(effective_ppp_milli(2000, 2.0), 4000);
+    }
+
+    /// On Linux the clamp belongs to X11 and the other desktops only; a native
+    /// Wayland desktop would have it cut a fitting window to half the monitor.
+    #[test]
+    fn native_wayland_drops_eframes_monitor_size_clamp() {
+        assert!(clamp_size_to_monitor(false));
+        if cfg!(target_os = "linux") {
+            assert!(!clamp_size_to_monitor(true));
+        }
     }
 
     /// The root window is born before the interface zoom reaches egui, so its
@@ -411,6 +421,19 @@ fn select_adapter(
     Ok(chosen)
 }
 
+/// Whether eframe's clamp of the opening size to the largest monitor stays on.
+///
+/// On a native Wayland desktop with fractional scaling, winit reports the
+/// monitor's integer scale factor (2 for a 133% desktop), so eframe divides a
+/// 2560x1600 monitor by 2 and shrinks a remembered 1403x898 window to
+/// 1280x800 - even though it fits the real 1920x1200 logical desktop. The
+/// compositor already bounds the window with `configure_bounds`, so the clamp
+/// is dropped there; Windows and macOS keep it (a window larger than the
+/// screen there may not appear at all).
+fn clamp_size_to_monitor(native_wayland: bool) -> bool {
+    !(cfg!(target_os = "linux") && native_wayland)
+}
+
 /// Window options for the targets that run eframe: the desktop and Android.
 ///
 /// Full screen is asked for on the `ViewportBuilder`, and the windowed size is
@@ -455,6 +478,11 @@ fn native_options(
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(monitor_core::APP_DISPLAY_NAME)
         .with_min_inner_size([min.0, min.1]);
+    let native_wayland =
+        cfg!(target_os = "linux") && !monitor_core::workspace::caps().remembers_place();
+    if !clamp_size_to_monitor(native_wayland) {
+        viewport = viewport.with_clamp_size_to_monitor_size(false);
+    }
     viewport = if fullscreen {
         viewport.with_fullscreen(true)
     } else {
