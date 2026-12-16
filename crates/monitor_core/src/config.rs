@@ -785,6 +785,14 @@ pub struct AppConfig {
     /// the window manager's placement, as before.
     #[serde(default, skip_serializing_if = "is_false")]
     pub remember_window_geometry: bool,
+    /// Linux on a Wayland desktop: start as an X11 client through XWayland so a
+    /// window can be positioned and its place remembered - only an X11 window
+    /// can be given a position there, a native Wayland one only keeps its size.
+    /// Ignored where there is no Wayland session to leave or no XWayland to
+    /// connect to; off by default, so the desktop's native backend stays the
+    /// default. See `monitor_gui::xwayland`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub use_xwayland: bool,
     /// Keep the window above the others while it is full screen, so nothing the
     /// machine puts up - a panel, a notification, another window - covers the
     /// wall. A preference the desktop may ignore, and one only the platforms
@@ -952,6 +960,7 @@ impl Default for AppConfig {
             autostart: false,
             start_fullscreen: false,
             remember_window_geometry: false,
+            use_xwayland: false,
             always_on_top_fullscreen: false,
             single_instance: true,
             reserve_navigation_bar: false,
@@ -3219,5 +3228,21 @@ mod tests {
         assert!(set.remember_window_geometry);
         let back = AppConfig::from_json(&set.to_json().unwrap()).unwrap();
         assert!(back.remember_window_geometry);
+    }
+
+    /// The XWayland switch: off by default and left out of the file while off,
+    /// read back when the viewer turned it on, and absent from older files.
+    #[test]
+    fn use_xwayland_round_trips() {
+        let fresh = AppConfig::default();
+        assert!(!fresh.use_xwayland);
+        let json = fresh.to_json().unwrap();
+        assert!(!json.contains("\"use_xwayland\""), "the switch is not written while off");
+        let legacy = AppConfig::from_json(r#"{"version":1,"cameras":[]}"#).unwrap();
+        assert!(!legacy.use_xwayland);
+        let set = AppConfig::from_json(r#"{"version":1,"cameras":[],"use_xwayland":true}"#).unwrap();
+        assert!(set.use_xwayland);
+        let back = AppConfig::from_json(&set.to_json().unwrap()).unwrap();
+        assert!(back.use_xwayland);
     }
 }

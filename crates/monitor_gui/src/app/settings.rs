@@ -420,6 +420,50 @@ impl XgViewApp {
                     ui.label(RichText::new(text).small().color(theme::TEXT_DIM));
                 }
             }
+
+            // Linux on a Wayland desktop: let the viewer choose XWayland,
+            // because only an X11 client can be given a position there. The
+            // switch shows only where it means something, and a change is for
+            // the next start - the backend is chosen before winit creates the
+            // event loop, so the running window cannot be moved across.
+            #[cfg(target_os = "linux")]
+            if crate::xwayland::wayland_desktop() {
+                ui.add_space(theme::space::S);
+                let mut use_xwayland = self.config.use_xwayland;
+                let response = self.nav.tracked(ui.checkbox(
+                    &mut use_xwayland,
+                    monitor_i18n::tr("settings-xwayland"),
+                ));
+                self.name(&response, "settings-xwayland");
+                if response.changed() {
+                    self.config.use_xwayland = use_xwayland;
+                    dirty = true;
+                }
+                ui.label(
+                    RichText::new(monitor_i18n::tr("settings-xwayland-hint"))
+                        .small()
+                        .color(theme::TEXT_DIM),
+                );
+                ui.label(
+                    RichText::new(monitor_i18n::tr("settings-xwayland-hint-detail"))
+                        .small()
+                        .color(theme::TEXT_DIM),
+                );
+                let running_x11 = crate::xwayland::active();
+                if self.config.use_xwayland != running_x11 {
+                    ui.label(
+                        RichText::new(monitor_i18n::tr("settings-xwayland-restart"))
+                            .small()
+                            .color(theme::TEXT_DIM),
+                    );
+                } else if running_x11 {
+                    ui.label(
+                        RichText::new(monitor_i18n::tr("settings-xwayland-active"))
+                            .small()
+                            .color(theme::TEXT_DIM),
+                    );
+                }
+            }
         }
 
         // Android only: whether the navigation bar keeps its strip (the wall is

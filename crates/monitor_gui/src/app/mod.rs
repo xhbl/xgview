@@ -10275,4 +10275,32 @@ mod tests {
         let exit_body = &screens_src[exit..(exit + 1400).min(screens_src.len())];
         assert!(exit_body.contains("crate::StartGeometry { size: crate::WINDOWED_SIZE, position: None }"));
     }
+
+    /// The XWayland choice is offered only on a Linux Wayland desktop, sits
+    /// with the window memory it completes, and is applied before the backend
+    /// is chosen - the diagnostic reports the same answer a start would.
+    #[test]
+    fn the_xwayland_switch_is_offered_on_wayland_and_applied_before_start_up() {
+        let settings = include_str!("settings.rs");
+        let start = settings.find("pub(super) fn settings_display(").unwrap();
+        let end = settings.find("pub(super) fn settings_language(").unwrap();
+        let body = &settings[start..end];
+        assert!(body.contains("#[cfg(target_os = \"linux\")]"));
+        assert!(body.contains("crate::xwayland::wayland_desktop()"));
+        assert!(body.contains("\"settings-xwayland\""));
+        assert!(body.contains("\"settings-xwayland-hint-detail\""));
+        assert!(body.contains("\"settings-xwayland-restart\""));
+        assert!(body.contains("self.config.use_xwayland"));
+
+        let lib = include_str!("../lib.rs");
+        let run = lib.find("pub fn run(options: RunOptions)").unwrap();
+        let run_body = &lib[run..(run + 900).min(lib.len())];
+        let apply = run_body.find("xwayland::apply_choice(options.config.use_xwayland)").unwrap();
+        let runtime = run_body.find("build_runtime()").unwrap();
+        assert!(apply < runtime, "the backend choice comes before any window or runtime work");
+        assert!(!lib.contains("XDG_SESSION_TYPE"));
+
+        let main = include_str!("../../../../src/main.rs");
+        assert!(main.contains("monitor_gui::xwayland::apply_choice(config.use_xwayland)"));
+    }
 }

@@ -54,6 +54,7 @@ pub mod theme;
 pub mod tilebar;
 pub mod video;
 pub mod window;
+pub mod xwayland;
 
 pub use app::XgViewApp;
 
@@ -494,6 +495,11 @@ fn window_icon() -> egui::IconData {
 
 /// Starts the viewer on the desktop targets (Windows / Linux / macOS).
 pub fn run(options: RunOptions) -> anyhow::Result<()> {
+    // Before anything asks what this session can do or creates a window: the
+    // viewer's choice of XWayland on a Wayland desktop. Only the two Wayland
+    // variables are touched, and only when an X server answers; a session
+    // without one keeps the native backend.
+    xwayland::apply_choice(options.config.use_xwayland);
     let runtime = build_runtime()?;
     let handle = runtime.handle().clone();
     let config_path = options.config_path();

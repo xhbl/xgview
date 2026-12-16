@@ -31,13 +31,13 @@ cloud, no account, MIT licensed.
 
 | Platform                            | File                                                                                                                    |
 | ----------------------------------- | ----------------------------------------------------------------------------------------------------------------------- |
-| Android / Android TV (arm64, 8.1+)  | [`xgview-2.4.76-android-arm64-v8a.apk`](../../releases/download/xgview-v2.4.76/xgview-2.4.76-android-arm64-v8a.apk)     |
-| Android / Android TV (32-bit, 8.1+) | [`xgview-2.4.76-android-armeabi-v7a.apk`](../../releases/download/xgview-v2.4.76/xgview-2.4.76-android-armeabi-v7a.apk) |
-| Windows x64                         | [`xgview-2.4.76-windows-x86_64.zip`](../../releases/download/xgview-v2.4.76/xgview-2.4.76-windows-x86_64.zip)           |
-| Linux x64                           | [`xgview-2.4.76-linux-x86_64.tar.gz`](../../releases/download/xgview-v2.4.76/xgview-2.4.76-linux-x86_64.tar.gz)         |
-| Linux x64 (deb)                     | [`xgview-2.4.76-linux-amd64.deb`](../../releases/download/xgview-v2.4.76/xgview-2.4.76-linux-amd64.deb)                 |
-| Linux x64 (rpm)                     | [`xgview-2.4.76-linux-x86_64.rpm`](../../releases/download/xgview-v2.4.76/xgview-2.4.76-linux-x86_64.rpm)               |
-| macOS (universal)                   | [`xgview-2.4.76-macos-universal.zip`](../../releases/download/xgview-v2.4.76/xgview-2.4.76-macos-universal.zip)         |
+| Android / Android TV (arm64, 8.1+)  | [`xgview-2.4.77-android-arm64-v8a.apk`](../../releases/download/xgview-v2.4.77/xgview-2.4.77-android-arm64-v8a.apk)     |
+| Android / Android TV (32-bit, 8.1+) | [`xgview-2.4.77-android-armeabi-v7a.apk`](../../releases/download/xgview-v2.4.77/xgview-2.4.77-android-armeabi-v7a.apk) |
+| Windows x64                         | [`xgview-2.4.77-windows-x86_64.zip`](../../releases/download/xgview-v2.4.77/xgview-2.4.77-windows-x86_64.zip)           |
+| Linux x64                           | [`xgview-2.4.77-linux-x86_64.tar.gz`](../../releases/download/xgview-v2.4.77/xgview-2.4.77-linux-x86_64.tar.gz)         |
+| Linux x64 (deb)                     | [`xgview-2.4.77-linux-amd64.deb`](../../releases/download/xgview-v2.4.77/xgview-2.4.77-linux-amd64.deb)                 |
+| Linux x64 (rpm)                     | [`xgview-2.4.77-linux-x86_64.rpm`](../../releases/download/xgview-v2.4.77/xgview-2.4.77-linux-x86_64.rpm)               |
+| macOS (universal)                   | [`xgview-2.4.77-macos-universal.zip`](../../releases/download/xgview-v2.4.77/xgview-2.4.77-macos-universal.zip)         |
 
 **Note: This is a personal project, shared as-is, with no warranty.** It was developed with **AI assistance** under my direction and testing; please review the code before using
 it in sensitive setups.
@@ -483,9 +483,13 @@ the other's. The hint under the checkbox shows the remembered size and place
 live. The next windowed start opens there, and leaving full screen comes back
 there; full screen, maximized and minimized states are not recorded because
 their rectangle is the screen's. On native Wayland, where a program cannot
-place its windows, only the size is remembered. Turning the switch off stops
-the sampling but leaves the saved record on disk, unused, for turning it on
-again; the window itself never moves when the switch changes.
+place its windows, only the size is remembered; on a Wayland desktop on Linux,
+tick **Use XWayland under Wayland** below the switch to run the next start as
+an X11 client through XWayland, and the window and additional windows can then
+be positioned and their places remembered (if XWayland is unreachable the start
+falls back to native Wayland). Turning the switch off stops the sampling but
+leaves the saved record on disk, unused, for turning it on again; the window
+itself never moves when the switch changes.
 
 The two are independent: a single-window wall can still give each page a
 different grid, and additional windows can be opened with all pages sharing
@@ -741,7 +745,7 @@ as a portable monitoring screen:
 
 | Tab      | What it holds                                                                                                                                                                                                        |
 | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Display  | Interface **language**, grid (presets and four viewer-drawn **custom grids** with rows/columns or merged cells), **Separate layout for each page** and **Enable additional windows** on the desktop (each with a clear button shown while the switch is on), the four OSD corners and the items behind the combined ones, **Clean View** (hide the bars after an idle delay, in full screen and/or in a window, optionally taking the corner OSD with them), **Full screen**, **Open in full screen at start-up**, **Keep the window on top in full screen**, and **Remember windowed size and position** (the hint under it shows the live remembered size and place while checked); Android shows only **Full screen** (whether the wall's own bars may hide), and the Android navigation bar |
+| Display  | Interface **language**, grid (presets and four viewer-drawn **custom grids** with rows/columns or merged cells), **Separate layout for each page** and **Enable additional windows** on the desktop (each with a clear button shown while the switch is on), the four OSD corners and the items behind the combined ones, **Clean View** (hide the bars after an idle delay, in full screen and/or in a window, optionally taking the corner OSD with them), **Full screen**, **Open in full screen at start-up**, **Keep the window on top in full screen**, **Remember windowed size and position** (the hint under it shows the live remembered size and place while checked) and, on Linux Wayland desktops, **Use XWayland under Wayland** (runs the next start as an X11 client through XWayland so window positions are remembered, with its trade-offs and restart hint shown below it); Android shows only **Full screen** (whether the wall's own bars may hide), and the Android navigation bar |
 | Cameras  | The group strip, and the group on the wall: its camera list (add, edit, reorder, remove; a display aspect for each orientation, the stream each tile pulls and the RTSP transport per camera), its name, Set as Default and Remove. An edit or a removal acts on the row the list shows, not on the first entry the identifier finds; with more than one group, the removal's heading names the group the camera is leaving |
 | Streams  | Reconnect timings (first retry, first-frame retry, max delay, handshake timeout, backoff factor / jitter / spread, attempts) and the hardware-decoding preference                                                    |
 | Blackout | The blank schedule: on/off, the periods (weekday, start, end), and how long the wall stays back after input                                                                                                          |
@@ -1067,7 +1071,8 @@ would take, or only its size where the platform places windows itself; with
 the switch off its saved record is named as kept but unused. When additional
 windows are off it still names their saved memory and says that it is kept but
 unused; with both off it still says that any saved positions are kept and
-unused.
+unused. On Linux it also prints the backend a start would use (native Wayland,
+XWayland or X11) and whether XWayland was requested but is unreachable.
 
 `--size WxH` (for example `--size 1600x900`) opens the main window at that size
 for this run; the window then behaves as usual. The size is in system logical

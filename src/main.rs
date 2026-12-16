@@ -339,7 +339,25 @@ fn print_schedule(config: &AppConfig, path: &Path) {
 fn print_workspace(config: &AppConfig, path: &Path) {
     use monitor_core::workspace::{self, WindowsFile};
 
+    // The diagnostic answers what a start would see, including the viewer's
+    // XWayland choice on a Wayland desktop.
+    #[cfg(target_os = "linux")]
+    let backend_choice = monitor_gui::xwayland::apply_choice(config.use_xwayland);
     cli_print(&format!("configuration : {}\n", path.display()));
+    #[cfg(target_os = "linux")]
+    {
+        use monitor_gui::xwayland::{self, Choice};
+        let backend = match backend_choice {
+            Choice::Switched => "xwayland (X11, requested by the configuration)",
+            Choice::Unavailable => "wayland (native; XWayland was requested but is not reachable)",
+            Choice::Native if xwayland::wayland_desktop() && xwayland::active() => {
+                "xwayland (X11, started by the desktop)"
+            }
+            Choice::Native if xwayland::wayland_desktop() => "wayland (native)",
+            Choice::Native => "x11",
+        };
+        cli_print(&format!("backend       : {backend}\n"));
+    }
     let caps = workspace::caps();
     cli_print(&format!(
         "capabilities  : position {}, enumerate {}, drag across windows {}\n",
