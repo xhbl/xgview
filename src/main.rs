@@ -505,26 +505,6 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
         .cloned()
 }
 
-#[cfg(test)]
-mod tests {
-    use super::parse_size;
-
-    #[test]
-    fn the_size_switch_takes_wxh_and_refuses_nonsense() {
-        assert_eq!(parse_size("1600x900").unwrap(), [1600.0, 900.0]);
-        assert_eq!(parse_size("1600X900").unwrap(), [1600.0, 900.0]);
-        assert_eq!(parse_size("1600 x 900").unwrap(), [1600.0, 900.0]);
-        assert_eq!(parse_size("1600.4x900.6").unwrap(), [1600.0, 901.0]);
-        // Out of range is clamped, not refused; nonsense is refused.
-        assert_eq!(parse_size("100x99999").unwrap(), [560.0, 4320.0]);
-        assert!(parse_size("1600").is_err());
-        assert!(parse_size("widexhigh").is_err());
-        assert!(parse_size("0x900").is_err());
-        assert!(parse_size("-10x900").is_err());
-        assert!(parse_size("infx900").is_err());
-    }
-}
-
 /// Write to stdout and flush. `\n` alone is handed over: a console ends its own
 /// lines, and a redirected file is written as the bytes were given.
 fn cli_print(text: &str) {
@@ -618,4 +598,24 @@ fn init_logging() {
         // none of them.
         .with_ansi(std::io::stdout().is_terminal())
         .init();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_size;
+
+    #[test]
+    fn the_size_switch_takes_wxh_and_refuses_nonsense() {
+        assert_eq!(parse_size("1600x900").unwrap(), [1600.0, 900.0]);
+        assert_eq!(parse_size("1600X900").unwrap(), [1600.0, 900.0]);
+        assert_eq!(parse_size("1600 x 900").unwrap(), [1600.0, 900.0]);
+        assert_eq!(parse_size("1600.4x900.6").unwrap(), [1600.0, 901.0]);
+        // Out of range is clamped, not refused; nonsense is refused.
+        assert_eq!(parse_size("100x99999").unwrap(), [560.0, 4320.0]);
+        assert!(parse_size("1600").is_err());
+        assert!(parse_size("widexhigh").is_err());
+        assert!(parse_size("0x900").is_err());
+        assert!(parse_size("-10x900").is_err());
+        assert!(parse_size("infx900").is_err());
+    }
 }

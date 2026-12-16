@@ -8,7 +8,7 @@
 # another pack is drawn in English inside that language - both look like bugs to
 # whoever sees them, and neither fails a build.
 #
-# Four things are checked:
+# Five things are checked:
 #
 #   1. every key the code asks for - through `tr`, `tr_args` or a control's
 #      `name(...)` - is defined in English;
@@ -19,8 +19,12 @@
 #      text and draws as the key name in the UI. The key still appears once,
 #      so checks 1-3 cannot see it. An identifier starting with a digit is
 #      deliberately not matched, so `attempts (0 = forever)` stays legal.
+#   5. no key is dead weight: every English key is asked for by the code (as a
+#      quoted literal, which also covers the labels core returns) or used inside
+#      another message. A key nobody draws gets copied into every new pack and
+#      drifts out of date.
 #
-# Usage: scripts/check-i18n.sh   (exits non-zero when something is missing)
+# Usage: scripts/check-i18n.sh   (exits non-zero when something is wrong)
 set -u
 cd "$(dirname "$0")/.."
 
@@ -40,7 +44,9 @@ report() {
 USED=$(mktemp)
 EN_KEYS=$(mktemp)
 MISSING=$(mktemp)
-trap 'rm -f "$USED" "$EN_KEYS" "$MISSING"' EXIT
+REFERENCED=$(mktemp)
+UNUSED=$(mktemp)
+trap 'rm -f "$USED" "$EN_KEYS" "$MISSING" "$REFERENCED" "$UNUSED"' EXIT
 
 # 1. What the code asks for, against English. `this-key-does-not-exist` is a
 #    deliberate fixture of monitor_i18n's own tests, not a key anyone draws.
@@ -95,6 +101,27 @@ for PACK in "$EN" langs/*.ftl; do
     SWALLOWED=$(grep -nE '^[a-z0-9-]+ *=.*[A-Za-z][A-Za-z0-9-]* *=' "$PACK" || true)
     [ -n "$SWALLOWED" ] && report "value swallows a key definition in $PACK:" <(echo "$SWALLOWED")
 done
+
+# 5. A key nothing asks for. Only hyphenated names are looked for in the code:
+#    the few one-word keys are all called through a literal `tr("...")` and are
+#    covered by check 1. The message-reference half covers the keys that only
+#    appear inside another message's value (`{ layout-editor-merge-title }`).
+{
+    cat "$USED"
+    grep -rhoE '"[a-z][a-z0-9]*-[a-z0-9-]*"' crates src --include=*.rs | tr -d '"'
+    # The optional donation dialog is built only when `--cfg juanz` is on, and
+    # a checkout may not carry its module; its two keys stay defined for the
+    # builds that do, so they are named here rather than looked for. When the
+    # module is present, its sources are scanned alongside the rest.
+    if [ -d priv ]; then
+        grep -rhoE '"[a-z][a-z0-9]*-[a-z0-9-]*"' priv --include=*.rs | tr -d '"'
+    fi
+    printf '%s\n' about-donate-title about-donate-thanks
+    grep -hoE '\{[[:space:]]*[a-z][a-z0-9]*(-[a-z0-9]+)+[[:space:]]*\}' \
+        "$EN" langs/*.ftl | sed -E 's/^\{[[:space:]]*//; s/[[:space:]]*\}$//'
+} | sort -u > "$REFERENCED"
+comm -23 "$EN_KEYS" "$REFERENCED" > "$UNUSED"
+[ -s "$UNUSED" ] && report "defined in $EN but no code or message asks for:" "$UNUSED"
 
 [ "$STATUS" -eq 0 ] && echo "i18n: ok"
 exit "$STATUS"

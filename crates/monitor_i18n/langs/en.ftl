@@ -9,15 +9,12 @@
 
 ### name: English
 
-app-name = XGView
 greeting = Hello, { $name }!
 ok = OK
 cancel = Cancel
 save = Save
-close = Close
 
 ## Settings panel
-settings = Settings
 settings-language = Language
 settings-language-auto = Automatic (follow system)
 settings-language-hint = Interface language. Drop a .ftl file into the langs folder beside the executable, or into the configuration folder, to add one.
@@ -51,7 +48,6 @@ settings-osd-hint = What each corner of a tile shows. Press a button to cycle.
 settings-combined-info = Combined info
 settings-combined-info-slot = { $n }
 combined-info-title = Combined info { $n }
-combined-info-hint = Up/down to navigate, left/right to switch column, Enter or Space to toggle.
 combined-info-available = Available
 combined-info-selected = Selected
 settings-fullscreen = Full screen (F11)
@@ -108,7 +104,6 @@ key-fullscreen = full screen
 settings-actions = Actions
 
 ## Settings / Blackout
-settings-blackout = Blackout
 settings-blackout-hint = During these scheduled hours, the display wall goes fully dark and the viewer stops pulling every camera stream: connections are closed and decoding is halted to save resources. The cameras themselves and any recording are unaffected. This is not system standby or sleep.
 settings-blackout-on = Blackout during selected schedules
 settings-blackout-power-off = Turn the display off too
@@ -639,7 +634,6 @@ dialog-host = Host
 dialog-port = Port
 dialog-scheme = Scheme
 dialog-https = https
-dialog-account = Account
 dialog-fetch-cameras = Fetch cameras
 dialog-contacting-nas = contacting Surveillance Station...
 dialog-cameras-on-nas = Cameras on Surveillance Station ({ $count })

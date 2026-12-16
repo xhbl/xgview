@@ -7,15 +7,12 @@
 
 ### name: 简体中文
 
-app-name = XGView
 greeting = 你好，{ $name }！
 ok = 确定
 cancel = 取消
 save = 保存
-close = 关闭
 
 ## 设置面板
-settings = 设置
 settings-language = 语言
 settings-language-auto = 自动（跟随系统）
 settings-language-hint = 界面语言。将 .ftl 文件放入可执行文件旁的 langs 文件夹或配置目录即可新增语言。
@@ -49,7 +46,6 @@ settings-osd-hint = 每个格子四角显示的内容。按按钮循环切换。
 settings-combined-info = 组合信息
 settings-combined-info-slot = { $n }
 combined-info-title = 组合信息 { $n }
-combined-info-hint = 上下键移动焦点，左右键切换栏，Enter 或空格选择/取消。
 combined-info-available = 可用条目
 combined-info-selected = 已选条目
 settings-fullscreen = 全屏（F11）
@@ -106,7 +102,6 @@ key-fullscreen = 全屏
 settings-actions = 操作
 
 ## 设置 / 黑屏
-settings-blackout = 黑屏
 settings-blackout-hint = 在这些时段内，监控墙变黑，本程序停止拉取所有摄像头的码流：连接全部断开，解码停止，以节省系统资源。摄像头本身及其录像不受影响。此状态不属于系统待机或睡眠。
 settings-blackout-on = 在选择的时段黑屏
 settings-blackout-power-off = 同时关闭显示器
@@ -606,7 +601,6 @@ dialog-host = 主机
 dialog-port = 端口
 dialog-scheme = 协议
 dialog-https = https
-dialog-account = 账户
 dialog-fetch-cameras = 获取摄像头
 dialog-contacting-nas = 正在联系 Surveillance Station…
 dialog-cameras-on-nas = Surveillance Station 上的摄像头（{ $count }）

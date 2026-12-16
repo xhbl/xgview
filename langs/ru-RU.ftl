@@ -7,15 +7,12 @@
 
 ### name: Русский
 
-app-name = XGView
 greeting = Привет, { $name }!
 ok = ОК
 cancel = Отмена
 save = Сохранить
-close = Закрыть
 
 ## Настройки
-settings = Настройки
 settings-language = Язык
 settings-language-auto = Автоматически (язык системы)
 settings-language-hint = Язык интерфейса. Для добавления языка поместите файл .ftl в папку langs рядом с программой или в каталог конфигурации.
@@ -49,7 +46,6 @@ settings-osd-hint = Информация в четырёх углах каждо
 settings-combined-info = Составная информация
 settings-combined-info-slot = { $n }
 combined-info-title = Составная информация { $n }
-combined-info-hint = Стрелки вверх/вниз перемещают фокус, влево/вправо переключают столбец, Enter или пробел выбирает и отменяет выбор.
 combined-info-available = Доступные элементы
 combined-info-selected = Выбранные элементы
 settings-fullscreen = Полный экран (F11)
@@ -106,7 +102,6 @@ key-fullscreen = Полный экран
 settings-actions = Действия
 
 ## Настройки / энергосбережение
-settings-blackout = Режим энергосбережения
 settings-blackout-hint = В указанные периоды видеостена гаснет, а программа прекращает получение потоков со всех камер: соединения разрываются, декодирование останавливается, что экономит ресурсы. Работа самих камер и запись видео не затрагиваются. Это не спящий режим системы.
 settings-blackout-on = Включать режим энергосбережения по расписанию
 settings-blackout-power-off = Также выключать монитор
@@ -606,7 +601,6 @@ dialog-host = Сервер
 dialog-port = Порт
 dialog-scheme = Протокол
 dialog-https = https
-dialog-account = Учётная запись
 dialog-fetch-cameras = Получить список камер
 dialog-contacting-nas = Подключение к Surveillance Station…
 dialog-cameras-on-nas = Камеры Surveillance Station ({ $count })
