@@ -16,7 +16,7 @@
 %global __os_install_post %{nil}
 
 Name:           xgview
-Version:        2.4.79
+Version:        2.4.80
 Release:        1%{?dist}
 Summary:        A grid viewer for surveillance cameras
 License:        MIT
@@ -103,6 +103,8 @@ cp -a icons/hicolor/. %{buildroot}%{_datadir}/icons/hicolor/
 %{_datadir}/icons/hicolor/*/apps/xgview.png
 
 %changelog
+* Tue Dec 15 2026 XHBL <newxhbl@hotmail.com> - 2.4.80-1
+- XWayland option for Wayland desktops, remembered maximized windows, the fractional-scaling start-size fix, and the macOS window-memory fix.
 * Tue Dec 15 2026 XHBL <newxhbl@hotmail.com> - 2.4.79-1
 - Remember whether a window was maximized, alongside its normal rectangle.
 * Tue Dec 15 2026 XHBL <newxhbl@hotmail.com> - 2.4.78-1

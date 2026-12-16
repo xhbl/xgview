@@ -593,6 +593,47 @@ fn to_egui(rect: WindowRect, zoom: f32) -> egui::Rect {
     )
 }
 
+/// Whether the outer rectangle fills one of the displays' work areas.
+///
+/// A zoomed macOS window - the native green-button maximize - is exactly the
+/// screen's visible frame. This is what tells the window memory that macOS
+/// window is maximized. egui-winit only asks the platform for the maximized
+/// flag when a window is created (asking again mid-run can deadlock there),
+/// so that flag stays at whatever the window was born with and cannot say
+/// whether the viewer has zoomed or unzoomed it since.
+#[cfg(any(target_os = "macos", test))]
+fn fills_work_area(outer: Option<egui::Rect>, screens: &[Screen], zoom: f32) -> bool {
+    let Some(outer) = outer else {
+        return false;
+    };
+    let rect = to_desktop(outer, zoom);
+    screens.iter().any(|screen| {
+        let work = screen.work_in_points();
+        (rect.x - work.x).abs() <= 2.0
+            && (rect.y - work.y).abs() <= 2.0
+            && (rect.width - work.width).abs() <= 2.0
+            && (rect.height - work.height).abs() <= 2.0
+    })
+}
+
+/// Whether this viewport is maximized on the platform it runs on.
+///
+/// Windows, X11 and Wayland report it live through egui. On macOS that flag is
+/// frozen at window creation, so the window's own frame answers instead; see
+/// [`fills_work_area`].
+fn window_is_maximized(viewport: &egui::ViewportInfo, screens: &[Screen], zoom: f32) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = viewport.maximized;
+        fills_work_area(viewport.outer_rect, screens, zoom)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (screens, zoom);
+        viewport.maximized == Some(true)
+    }
+}
+
 impl XgViewApp {
     /// The interface scale egui is drawing this frame with.
     fn live_zoom(&self) -> f32 {
@@ -1069,21 +1110,27 @@ impl XgViewApp {
         if self.fullscreen {
             return None;
         }
+        let zoom = crate::zoom_or_one(ctx.zoom_factor());
         let (inner, outer, minimized, maximized, fullscreen, screen) = ctx.input(|input| {
             let viewport = input.viewport();
             (
                 viewport.inner_rect,
                 viewport.outer_rect,
                 viewport.minimized,
-                viewport.maximized,
+                window_is_maximized(viewport, &self.screens, zoom),
                 viewport.fullscreen,
                 input.screen_rect(),
             )
         });
-        if fullscreen == Some(true) || minimized == Some(true) || maximized == Some(true) {
+        // A minimized macOS window is not positioned at all (both rectangles
+        // are absent) and its minimized flag is frozen like the maximized one.
+        #[cfg(target_os = "macos")]
+        if inner.is_none() && outer.is_none() {
             return None;
         }
-        let zoom = crate::zoom_or_one(ctx.zoom_factor());
+        if fullscreen == Some(true) || minimized == Some(true) || maximized {
+            return None;
+        }
         let inner = inner.unwrap_or(screen);
         let width = (inner.width() * zoom).round();
         let height = (inner.height() * zoom).round();
@@ -1116,9 +1163,13 @@ impl XgViewApp {
             self.startup_maximize = None;
             return;
         }
+        let zoom = crate::zoom_or_one(ctx.zoom_factor());
         let (maximized, platform_fullscreen) = ctx.input(|input| {
             let viewport = input.viewport();
-            (viewport.maximized == Some(true), viewport.fullscreen == Some(true))
+            (
+                window_is_maximized(viewport, &self.screens, zoom),
+                viewport.fullscreen == Some(true),
+            )
         });
         if maximized && !platform_fullscreen {
             self.startup_maximize = None;
@@ -1146,11 +1197,12 @@ impl XgViewApp {
         if self.startup_maximize.is_some() {
             return;
         }
+        let zoom = crate::zoom_or_one(ctx.zoom_factor());
         let (minimized, maximized, platform_fullscreen) = ctx.input(|input| {
             let viewport = input.viewport();
             (
                 viewport.minimized == Some(true),
-                viewport.maximized == Some(true),
+                window_is_maximized(viewport, &self.screens, zoom),
                 viewport.fullscreen == Some(true),
             )
         });
@@ -1673,8 +1725,9 @@ impl XgViewApp {
                 // a maximized window answers with the screen's too, so its
                 // normal rectangle is kept while it is maximized.
                 if !window.fullscreen {
-                    let platform_maximized =
-                        child.input(|input| input.viewport().maximized == Some(true));
+                    let platform_maximized = child.input(|input| {
+                        window_is_maximized(input.viewport(), &self.screens, zoom)
+                    });
                     if window.maximize_pending {
                         if platform_maximized {
                             window.maximize_pending = false;
@@ -2360,6 +2413,33 @@ mod window_bar_tests {
             WindowRect { x: 80.0, y: 64.0, width: 1280.0, height: 720.0 }
         );
         assert_eq!(to_egui(desktop, f32::NAN), to_egui(desktop, 1.0));
+    }
+
+    /// macOS reports the maximized flag only once at window creation, so the
+    /// window memory reads the frame instead: a zoomed window fills its
+    /// display's work area exactly, and an ordinary one does not.
+    #[test]
+    fn a_maximized_macos_window_fills_the_work_area() {
+        use monitor_core::workspace::WindowRect;
+        let screen = Screen {
+            work: WindowRect { x: 0.0, y: 50.0, width: 2560.0, height: 1416.0 },
+            name: Some("Display 1".into()),
+            id: Some("cguuid:test".into()),
+            primary: true,
+            scale: 2.0,
+        };
+        // In desktop points the work area is 0,25 1280x708.
+        let filled = egui::Rect::from_min_size(egui::pos2(0.0, 25.0), egui::vec2(1280.0, 708.0));
+        assert!(fills_work_area(Some(filled), std::slice::from_ref(&screen), 1.0));
+        // The same frame at 125% interface zoom is in smaller egui points.
+        let zoomed = egui::Rect::from_min_size(
+            egui::pos2(0.0, 20.0),
+            egui::vec2(1024.0, 566.4),
+        );
+        assert!(fills_work_area(Some(zoomed), std::slice::from_ref(&screen), 1.25));
+        let normal = egui::Rect::from_min_size(egui::pos2(100.0, 100.0), egui::vec2(800.0, 500.0));
+        assert!(!fills_work_area(Some(normal), std::slice::from_ref(&screen), 1.0));
+        assert!(!fills_work_area(None, &[screen], 1.0));
     }
 
     fn key_event(key: egui::Key, pressed: bool, repeat: bool) -> egui::Event {

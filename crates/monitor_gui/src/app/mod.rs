@@ -10280,12 +10280,14 @@ mod tests {
         assert!(normal_body.contains("fullscreen == Some(true)"));
         assert!(normal_body.contains("inner.unwrap_or(screen)"));
         let sample = screens_src.find("pub(super) fn sample_main_memory(").unwrap();
-        let sample_body = &screens_src[sample..(sample + 2800).min(screens_src.len())];
+        let sample_body = &screens_src[sample..(sample + 3000).min(screens_src.len())];
         assert!(sample_body.contains("self.main_memory_pause"));
         assert!(sample_body.contains("workspace::screen_at(rect, &self.screens)"));
         assert!(sample_body.contains("workspace::fraction_of(rect, screen)"));
-        assert!(sample_body.contains("viewport.maximized == Some(true)"));
+        assert!(sample_body.contains("window_is_maximized(viewport, &self.screens, zoom)"));
         assert!(sample_body.contains("state.maximized = true"));
+        assert!(screens_src.contains("fn window_is_maximized("));
+        assert!(screens_src.contains("fn fills_work_area("));
         assert!(!screens_src.contains("WINDOWED_SIZE[0]"), "the old literal size path is gone");
 
         let snap = screens_src.find("fn window_snapshot(").unwrap();
