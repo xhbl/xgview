@@ -15,9 +15,11 @@
 #      COPR project).
 #
 # The local version check always runs; the tag and release-asset checks can be
-# skipped with --skip-checks. Then it runs `copr-cli buildscm`. It needs
-# ~/.config/copr (the default config file copr-cli reads) with a COPR API
-# token; see the COPR API page.
+# skipped with --skip-checks. Then it runs `copr-cli buildscm`. By default it
+# builds the release tag; set XGVIEW_COPR_COMMIT to build another committish
+# (for example master) while still checking the release asset named after the
+# tag. It needs ~/.config/copr (the default config file copr-cli reads) with a
+# COPR API token; see the COPR API page.
 #
 # Usage:
 #   scripts/publish-copr.sh              # trigger and wait; non-zero if a build fails
@@ -30,6 +32,7 @@
 #   XGVIEW_COPR_CLONE_URL  repository COPR clones (default: the GitHub URL)
 #   XGVIEW_COPR_CONFIG     alternative copr-cli config file
 #   XGVIEW_COPR_TAG        release tag            (default: xgview-v<version>)
+#   XGVIEW_COPR_COMMIT     committish to build    (default: $XGVIEW_COPR_TAG)
 #
 set -euo pipefail
 
@@ -107,11 +110,13 @@ if [[ "$CARGO_VERSION" != "$SPEC_VERSION" ]]; then
 fi
 
 TAG="${XGVIEW_COPR_TAG:-xgview-v$CARGO_VERSION}"
+COMMIT="${XGVIEW_COPR_COMMIT:-$TAG}"
 TARBALL_NAME="xgview-$CARGO_VERSION-linux-x86_64.tar.gz"
 ASSET_URL="$ASSET_URL_BASE/$TAG/$TARBALL_NAME"
 echo "==> Publishing $OWNER/$PROJECT from $SPEC_REL"
 echo "    version : $CARGO_VERSION"
 echo "    tag     : $TAG"
+echo "    commit  : $COMMIT"
 echo "    asset   : $ASSET_URL"
 
 if [[ "$SKIP_CHECKS" -eq 0 ]]; then
@@ -149,7 +154,7 @@ fi
 
 ARGS=(--config "$COPR_CONFIG" --no-color buildscm
     --clone-url "$CLONE_URL"
-    --commit "$TAG"
+    --commit "$COMMIT"
     --spec "$SPEC_REL"
     --type git)
 if [[ "$NOWAIT" -eq 1 ]]; then

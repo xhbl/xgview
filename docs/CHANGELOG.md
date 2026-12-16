@@ -3,7 +3,7 @@
 What each release changed, newest first. Releases before 1.2.98 are in the git
 history.
 
-## 2.4.80
+## 2.4.81
 
 Changes since 2.4.72.
 

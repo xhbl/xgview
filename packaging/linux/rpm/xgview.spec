@@ -16,15 +16,17 @@
 %global __os_install_post %{nil}
 
 Name:           xgview
-Version:        2.4.80
+Version:        2.4.81
 Release:        1%{?dist}
 Summary:        A grid viewer for surveillance cameras
 License:        MIT
 URL:            https://github.com/xhbl/xgview
 Source0:        https://github.com/xhbl/xgview/releases/download/xgview-v%{version}/xgview-%{version}-linux-x86_64.tar.gz
 
-# The bundle carries x86_64 binaries only.
-BuildArch:      x86_64
+# No BuildArch on purpose: COPR's rpkg SRPM step checks BuildArch against the
+# builder host and fails with "No compatible architectures found for build".
+# The project only builds x86_64 chroots, so the binary RPM gets the correct
+# architecture from the build target instead.
 
 # The bundle ships its own FFmpeg (8.0.3) and libva (2.22.0). Declare them
 # the way Fedora asks for bundled libraries.
@@ -103,6 +105,8 @@ cp -a icons/hicolor/. %{buildroot}%{_datadir}/icons/hicolor/
 %{_datadir}/icons/hicolor/*/apps/xgview.png
 
 %changelog
+* Wed Dec 16 2026 XHBL <newxhbl@hotmail.com> - 2.4.81-1
+- Version bump for the next release.
 * Tue Dec 15 2026 XHBL <newxhbl@hotmail.com> - 2.4.80-1
 - XWayland option for Wayland desktops, remembered maximized windows, the fractional-scaling start-size fix, and the macOS window-memory fix.
 * Tue Dec 15 2026 XHBL <newxhbl@hotmail.com> - 2.4.79-1
