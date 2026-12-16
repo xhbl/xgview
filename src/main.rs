@@ -33,6 +33,7 @@ Options:
   --config <PATH>      Use an explicit configuration file
   --fullscreen         Start in full screen (TV / kiosk deployment)
   --windowed           Start in a window even if the configuration asks for full screen
+  --size WxH           Open the main window at this size for this run only (desktop)
   --autostart          Marker used by the start-on-boot registration
   --install-autostart  Register XGView for start-on-boot and exit
   --remove-autostart   Remove the start-on-boot registration and exit
@@ -140,6 +141,13 @@ fn main() -> Result<()> {
     } else {
         args.iter().any(|arg| arg == "--fullscreen") || config.start_fullscreen
     };
+    let window_size = match flag_value(&args, "--size") {
+        Some(text) => Some(parse_size(&text)?),
+        None if args.iter().any(|arg| arg == "--size") => {
+            anyhow::bail!("--size needs a value, as WxH (for example --size 1600x900)");
+        }
+        None => None,
+    };
 
     tracing::info!(
         target: "xgview",
@@ -163,6 +171,7 @@ fn main() -> Result<()> {
         // Language packs live under the configuration directory here; only
         // Android names a second place a file transfer can reach.
         extra_lang_dir: None,
+        window_size,
     }) {
         Ok(()) => Ok(()),
         // No renderer to be had on this machine, which is one answer a restart
@@ -368,14 +377,55 @@ fn print_workspace(config: &AppConfig, path: &Path) {
 
     let sidecar = WindowsFile::beside(path);
     cli_print(&format!("\nwindow memory : {}\n", sidecar.display()));
-    if !config.multi_window {
-        cli_print("  additional windows are off; saved positions are kept but unused\n");
+    let remember = config.remember_window_geometry;
+    if !config.multi_window && !remember {
+        cli_print("  additional windows and remembered geometry are off; saved positions are kept but unused\n");
         return;
     }
-    let Some(file) = WindowsFile::load(&sidecar) else {
+    let Some(mut file) = WindowsFile::load(&sidecar) else {
         cli_print("  nothing remembered\n");
         return;
     };
+    file.migrate_legacy_units(config.ui_zoom);
+    if remember {
+        match &file.main {
+            Some(state) => {
+                let placement = if caps.remembers_place() {
+                    workspace::place_main_window(state, &screens)
+                } else {
+                    None
+                };
+                match placement {
+                    Some(placement) => cli_print(&format!(
+                        "  main window: screen #{} at ({}, {}) {}x{} pt{}\n",
+                        placement.screen,
+                        placement.rect.x.round(),
+                        placement.rect.y.round(),
+                        placement.rect.width.round(),
+                        placement.rect.height.round(),
+                        if placement.degraded { "  [fallback: its display is not here]" } else { "" }
+                    )),
+                    None => match state.geometry {
+                        Some(geometry) => cli_print(&format!(
+                            "  main window: {}x{} pt; the platform places it\n",
+                            geometry.width.round(),
+                            geometry.height.round()
+                        )),
+                        None => cli_print("  main window: nothing remembered\n"),
+                    },
+                }
+            }
+            None => cli_print("  main window: nothing remembered\n"),
+        }
+    } else if file.main.is_some() {
+        cli_print("  main window: remembering geometry is off; a saved record is kept but unused\n");
+    } else {
+        cli_print("  main window: remembering geometry is off\n");
+    }
+    if !config.multi_window {
+        cli_print("  additional windows are off; their saved positions are kept but unused\n");
+        return;
+    }
     cli_print(&format!("  {} window(s)\n", file.windows.len()));
     for index in 0..file.windows.len() {
         let state = &file.windows[index];
@@ -410,6 +460,42 @@ fn yes_no(value: bool) -> &'static str {
     }
 }
 
+/// Parses `--size WxH` (either `x` or `X`) into whole desktop points: physical
+/// pixels divided by the display's scaling, independent of the interface
+/// scale. A bad value is an error, not a silent fallback: a kiosk script that
+/// mistyped its size should say so; a value outside the accepted range is
+/// clamped.
+fn parse_size(text: &str) -> Result<[f32; 2]> {
+    let (width, height) = text
+        .split_once(['x', 'X'])
+        .ok_or_else(|| anyhow::anyhow!("--size expects WxH, got {text:?}"))?;
+    let parse = |part: &str| -> Result<f32> {
+        let value: f32 = part
+            .trim()
+            .parse()
+            .map_err(|_| anyhow::anyhow!("--size expects WxH with numbers, got {text:?}"))?;
+        if !value.is_finite() || value <= 0.0 {
+            anyhow::bail!("--size wants a width and height above zero, got {text:?}");
+        }
+        Ok(value)
+    };
+    let size = [parse(width)?, parse(height)?];
+    let min = monitor_core::config::WINDOW_SIZE_MIN;
+    let max = monitor_core::config::WINDOW_SIZE_MAX;
+    let clamped = [
+        size[0].round().clamp(min.0, max.0),
+        size[1].round().clamp(min.1, max.1),
+    ];
+    if clamped != [size[0].round(), size[1].round()] {
+        tracing::warn!(
+            target: "xgview",
+            ?size,
+            ?clamped,
+            "--size is outside the accepted range; clamping"
+        );
+    }
+    Ok(clamped)
+}
 
 /// Reads `--flag value` from the command line.
 fn flag_value(args: &[String], flag: &str) -> Option<String> {
@@ -417,6 +503,26 @@ fn flag_value(args: &[String], flag: &str) -> Option<String> {
         .position(|arg| arg == flag)
         .and_then(|index| args.get(index + 1))
         .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_size;
+
+    #[test]
+    fn the_size_switch_takes_wxh_and_refuses_nonsense() {
+        assert_eq!(parse_size("1600x900").unwrap(), [1600.0, 900.0]);
+        assert_eq!(parse_size("1600X900").unwrap(), [1600.0, 900.0]);
+        assert_eq!(parse_size("1600 x 900").unwrap(), [1600.0, 900.0]);
+        assert_eq!(parse_size("1600.4x900.6").unwrap(), [1600.0, 901.0]);
+        // Out of range is clamped, not refused; nonsense is refused.
+        assert_eq!(parse_size("100x99999").unwrap(), [560.0, 4320.0]);
+        assert!(parse_size("1600").is_err());
+        assert!(parse_size("widexhigh").is_err());
+        assert!(parse_size("0x900").is_err());
+        assert!(parse_size("-10x900").is_err());
+        assert!(parse_size("infx900").is_err());
+    }
 }
 
 /// Write to stdout and flush. `\n` alone is handed over: a console ends its own

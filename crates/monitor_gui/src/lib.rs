@@ -75,7 +75,7 @@ pub(crate) fn effective_ppp_milli(density_milli: u32, zoom: f32) -> u32 {
 
 #[cfg(test)]
 mod unit_tests {
-    use super::effective_ppp_milli;
+    use super::{effective_ppp_milli, native_options, StartGeometry};
 
     #[test]
     fn a_hundred_percent_keeps_the_density_exactly() {
@@ -92,6 +92,37 @@ mod unit_tests {
         assert_eq!(effective_ppp_milli(2000, 1.5), 3000);
         assert_eq!(effective_ppp_milli(2812, 0.5), 1406);
         assert_eq!(effective_ppp_milli(2000, 2.0), 4000);
+    }
+
+    /// The root window is born before the interface zoom reaches egui, so its
+    /// builder is in desktop points already: `--size 1600x900`, the fixed
+    /// 1280x720 and the remembered geometry are all passed through unchanged
+    /// and the interface scale never changes what size a window means.
+    #[test]
+    fn the_root_window_builder_uses_desktop_points() {
+        let start = StartGeometry { size: [1600.0, 900.0], position: Some([120.0, 80.0]) };
+        let options = native_options(false, Some(start));
+        let viewport = &options.viewport;
+        assert_eq!(viewport.inner_size, Some(egui::vec2(1600.0, 900.0)));
+        assert_eq!(viewport.position, Some(egui::pos2(120.0, 80.0)));
+        let min = monitor_core::config::WINDOW_SIZE_MIN;
+        assert_eq!(viewport.min_inner_size, Some(egui::vec2(min.0, min.1)));
+
+        // The fixed 1280x720 is in the same desktop points.
+        let fixed = native_options(false, None);
+        assert_eq!(fixed.viewport.inner_size, Some(egui::vec2(1280.0, 720.0)));
+
+        // A full-screen start still gets no size on the builder.
+        let full = native_options(true, Some(start));
+        if super::FULLSCREEN_ON_THE_BUILDER {
+            assert_eq!(full.viewport.fullscreen, Some(true));
+        }
+        assert_eq!(full.viewport.inner_size, None);
+
+        // Android passes no geometry: the builder keeps its old values.
+        let android = native_options(false, None);
+        assert_eq!(android.viewport.inner_size, Some(egui::vec2(1280.0, 720.0)));
+        assert_eq!(android.viewport.min_inner_size, Some(egui::vec2(min.0, min.1)));
     }
 }
 
@@ -120,6 +151,14 @@ pub struct RunOptions {
     /// there, which a file transfer can reach; the desktop has none of its own
     /// and passes `None`.
     pub extra_lang_dir: Option<PathBuf>,
+    /// `--size WxH`: the inner window size for this run only, in desktop
+    /// points (physical pixels divided by the display's scaling, independent
+    /// of the interface scale). Overrides the fixed 1280x720 and the
+    /// remembered one for this start. Never written back directly; when the
+    /// remember switch is on, the window's actual geometry (this size
+    /// included) is sampled into the memory as usual. Desktop only; Android
+    /// passes `None`.
+    pub window_size: Option<[f32; 2]>,
 }
 
 impl RunOptions {
@@ -167,7 +206,89 @@ fn build_runtime() -> anyhow::Result<tokio::runtime::Runtime> {
 /// The size the window is asked to open at when the viewer does not start full
 /// screen - and the size it is given back when full screen is left, if it was
 /// created full screen and so never had one.
-pub(crate) const WINDOWED_SIZE: [f32; 2] = [1280.0, 720.0];
+pub(crate) const WINDOWED_SIZE: [f32; 2] =
+    [monitor_core::config::WINDOW_SIZE_DEFAULT.0, monitor_core::config::WINDOW_SIZE_DEFAULT.1];
+
+/// Where the main window is asked to open, in desktop points, when it is not
+/// starting full screen: the size, and a position when the platform can be
+/// told one.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct StartGeometry {
+    pub size: [f32; 2],
+    pub position: Option<[f32; 2]>,
+}
+
+/// A usable interface zoom factor: finite and positive, else 1.0.
+pub(crate) fn zoom_or_one(zoom: f32) -> f32 {
+    if zoom.is_finite() && zoom > 0.0 {
+        zoom
+    } else {
+        1.0
+    }
+}
+
+/// Brings a window size into the range the configuration and the settings
+/// panel offer: whole desktop points, with a non-finite axis falling back to
+/// the default.
+pub(crate) fn clamp_window_size(size: [f32; 2]) -> [f32; 2] {
+    let default = monitor_core::config::WINDOW_SIZE_DEFAULT;
+    let min = monitor_core::config::WINDOW_SIZE_MIN;
+    let max = monitor_core::config::WINDOW_SIZE_MAX;
+    [
+        if size[0].is_finite() {
+            size[0].round().clamp(min.0, max.0)
+        } else {
+            default.0
+        },
+        if size[1].is_finite() {
+            size[1].round().clamp(min.1, max.1)
+        } else {
+            default.1
+        },
+    ]
+}
+
+/// Where the desktop window opens, from the command line, the remembered
+/// geometry and the fixed size, in that order.
+#[cfg(not(target_os = "android"))]
+fn start_geometry(options: &RunOptions) -> StartGeometry {
+    let fixed = StartGeometry { size: WINDOWED_SIZE, position: None };
+    if let Some(size) = options.window_size {
+        return StartGeometry { size: clamp_window_size(size), position: None };
+    }
+    if !options.config.remember_window_geometry {
+        return fixed;
+    }
+    let path = options.config_path();
+    let Some(mut file) = monitor_core::workspace::WindowsFile::load(
+        &monitor_core::workspace::WindowsFile::beside(&path),
+    ) else {
+        return fixed;
+    };
+    file.migrate_legacy_units(options.config.ui_zoom);
+    let Some(state) = file.main else {
+        return fixed;
+    };
+    let caps = monitor_core::workspace::caps();
+    if caps.remembers_place() {
+        let screens = if caps.can_enumerate { crate::displays::screens() } else { Vec::new() };
+        if let Some(placement) = monitor_core::workspace::place_main_window(&state, &screens) {
+            return StartGeometry {
+                size: [placement.rect.width, placement.rect.height],
+                position: Some([placement.rect.x, placement.rect.y]),
+            };
+        }
+    }
+    // No screen to place it on (a compositor that places windows itself, or a
+    // display list that is not available): remember the size alone.
+    if let Some(geometry) = state.geometry {
+        return StartGeometry {
+            size: clamp_window_size([geometry.width, geometry.height]),
+            position: None,
+        };
+    }
+    fixed
+}
 
 /// Whether a full-screen start is arranged on the viewport builder rather than
 /// from the app's first frame. Every desktop, and not Android: there the window
@@ -314,15 +435,34 @@ fn select_adapter(
 /// by hand. The command the app sends from its first frame, once the monitor is
 /// known, is still the one that gets that right, and the builder's request is
 /// what keeps the window from being seen as a window first.
-fn native_options(starts_fullscreen: bool) -> eframe::NativeOptions {
+fn native_options(
+    starts_fullscreen: bool,
+    start: Option<StartGeometry>,
+) -> eframe::NativeOptions {
     let fullscreen = starts_fullscreen && FULLSCREEN_ON_THE_BUILDER;
+    // Every size here is in desktop points: physical pixels divided by the
+    // display's scaling, independent of the interface scale. The root window
+    // is created by eframe *before* `XgViewApp::new` hands the saved interface
+    // zoom to egui, and egui-winit multiplies a builder's position and size by
+    // the live zoom when it creates a window - 1.0 at that moment - so the
+    // builder's desktop points reach the platform unchanged. A secondary
+    // window is created after the saved zoom is in force and converts its
+    // desktop geometry to egui points before handing it to its builder; the
+    // two end up on the desk the same size. Android passes no geometry: its
+    // window is the activity's and the builder does not size it.
+    let min = monitor_core::config::WINDOW_SIZE_MIN;
     let mut viewport = egui::ViewportBuilder::default()
         .with_title(monitor_core::APP_DISPLAY_NAME)
-        .with_min_inner_size([560.0, 360.0]);
+        .with_min_inner_size([min.0, min.1]);
     viewport = if fullscreen {
         viewport.with_fullscreen(true)
     } else {
-        viewport.with_inner_size(WINDOWED_SIZE)
+        let size = start.map(|geometry| geometry.size).unwrap_or(WINDOWED_SIZE);
+        let viewport = viewport.with_inner_size([size[0], size[1]]);
+        match start.and_then(|geometry| geometry.position) {
+            Some([x, y]) => viewport.with_position([x, y]),
+            None => viewport,
+        }
     };
 
     // The desktop window carries the same artwork the executable and the app
@@ -377,9 +517,18 @@ pub fn run(options: RunOptions) -> anyhow::Result<()> {
         }
     }
 
+    // Where the window opens: the command-line size for this run, else the
+    // remembered geometry when the configuration asks to remember it, else the
+    // configured fixed size. A full-screen start has no size on the builder;
+    // the geometry is used when full screen is first left.
+    #[cfg(not(target_os = "android"))]
+    let start = if options.fullscreen { None } else { Some(start_geometry(&options)) };
+    #[cfg(target_os = "android")]
+    let start: Option<StartGeometry> = None;
+
     let result = eframe::run_native(
         monitor_core::APP_DISPLAY_NAME,
-        native_options(options.fullscreen),
+        native_options(options.fullscreen, start),
         Box::new(move |cc| {
             Ok(Box::new(XgViewApp::new(
                 &cc.egui_ctx,
@@ -708,6 +857,7 @@ pub fn run_android(app: android_activity::AndroidApp) -> anyhow::Result<()> {
         // binary, so the viewer is never a supervisor's child here.
         supervised: false,
         extra_lang_dir,
+        window_size: None,
     };
 
     // Pick the backend before the event loop - and with it the renderer - is
@@ -789,7 +939,7 @@ pub fn run_android(app: android_activity::AndroidApp) -> anyhow::Result<()> {
     // Android's window is the activity's, and full screen there is the activity
     // being full screen: it is never created hidden, so the "show it again after
     // the full-screen command" half of `HIDE_UNTIL_FULLSCREEN` never applies.
-    let mut native = native_options(false);
+    let mut native = native_options(false, None);
     // The GL backend is asked for in the wgpu setup rather than through the
     // `WGPU_BACKEND` variable: setting that means `std::env::set_var`, which the
     // standard library does not promise is safe once the process has threads -

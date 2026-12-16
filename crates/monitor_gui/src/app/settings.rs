@@ -335,33 +335,91 @@ impl XgViewApp {
             }
         });
         ui.add_space(theme::space::S);
+        // Desktop: the full-screen switch and the two switches that follow it.
+        // Android keeps only the full-screen switch - the one control that
+        // means something there (the wall's own bars may hide or stay pinned);
+        // `start_fullscreen` is never read on Android and staying on top is
+        // unsupported there.
         let mut fullscreen = self.fullscreen;
         let full = self.nav.tracked(ui.checkbox(&mut fullscreen, monitor_i18n::tr("settings-fullscreen")));
         if full.changed() {
             self.set_fullscreen(ui.ctx(), fullscreen);
         }
-        let mut start_fullscreen = self.config.start_fullscreen;
-        let start = self.nav.tracked(ui.checkbox(&mut start_fullscreen, monitor_i18n::tr("settings-start-fullscreen")));
-        if start.changed() {
-            self.config.start_fullscreen = start_fullscreen;
-            dirty = true;
-        }
-        // Windows, macOS and X11 can hold a window above the others; a Wayland
-        // session and Android cannot. There it is greyed out rather than left to
-        // be a switch that does nothing, the way `monitor_core::power` treats the
-        // switches it cannot honour. See `crate::window`.
-        let on_top_supported = window::supported();
-        let mut on_top = self.config.always_on_top_fullscreen;
-        ui.add_enabled_ui(on_top_supported, |ui| {
-            let on_top_check = self.nav.tracked(ui.checkbox(&mut on_top, monitor_i18n::tr("settings-on-top")));
-            if on_top_check.changed() {
-                self.config.always_on_top_fullscreen = on_top;
-                self.apply_window_level(ui.ctx());
+        #[cfg(not(target_os = "android"))]
+        {
+            let mut start_fullscreen = self.config.start_fullscreen;
+            let start = self.nav.tracked(ui.checkbox(&mut start_fullscreen, monitor_i18n::tr("settings-start-fullscreen")));
+            if start.changed() {
+                self.config.start_fullscreen = start_fullscreen;
                 dirty = true;
             }
-        });
-        if !on_top_supported {
-            ui.label(RichText::new(monitor_i18n::tr("settings-on-top-unsupported")).small().color(theme::TEXT_DIM));
+            // Windows, macOS and X11 can hold a window above the others; a Wayland
+            // session and Android cannot. There it is greyed out rather than left to
+            // be a switch that does nothing, the way `monitor_core::power` treats the
+            // switches it cannot honour. See `crate::window`.
+            let on_top_supported = window::supported();
+            let mut on_top = self.config.always_on_top_fullscreen;
+            ui.add_enabled_ui(on_top_supported, |ui| {
+                let on_top_check = self.nav.tracked(ui.checkbox(&mut on_top, monitor_i18n::tr("settings-on-top")));
+                if on_top_check.changed() {
+                    self.config.always_on_top_fullscreen = on_top;
+                    self.apply_window_level(ui.ctx());
+                    dirty = true;
+                }
+            });
+            if !on_top_supported {
+                ui.label(RichText::new(monitor_i18n::tr("settings-on-top-unsupported")).small().color(theme::TEXT_DIM));
+            }
+
+            let mut remember = self.config.remember_window_geometry;
+            let remember_check = self.nav.tracked(ui.checkbox(
+                &mut remember,
+                monitor_i18n::tr("settings-window-remember"),
+            ));
+            self.name(&remember_check, "settings-window-remember");
+            if remember_check.changed() {
+                self.config.remember_window_geometry = remember;
+                if remember {
+                    // The line below is drawn this same frame: take the
+                    // current window's size and place now, not a frame later.
+                    self.sample_main_memory(ui.ctx());
+                }
+                dirty = true;
+            }
+            ui.label(
+                RichText::new(monitor_i18n::tr("settings-window-remember-hint"))
+                    .small()
+                    .color(theme::TEXT_DIM),
+            );
+            if !self.caps.remembers_place() {
+                ui.label(
+                    RichText::new(monitor_i18n::tr("settings-window-remember-hint-wayland"))
+                        .small()
+                        .color(theme::TEXT_DIM),
+                );
+            }
+            if remember {
+                if let Some(geometry) = self.main_memory.as_ref().and_then(|state| state.geometry) {
+                    let size = format!(
+                        "{} × {}",
+                        geometry.width.round() as i32,
+                        geometry.height.round() as i32
+                    );
+                    let text = if self.caps.remembers_place() {
+                        monitor_i18n::tr_args(
+                            "settings-window-remembered",
+                            &[
+                                ("size", size.into()),
+                                ("x", (geometry.x.round() as i32).to_string().into()),
+                                ("y", (geometry.y.round() as i32).to_string().into()),
+                            ],
+                        )
+                    } else {
+                        monitor_i18n::tr_args("settings-window-remembered-size", &[("size", size.into())])
+                    };
+                    ui.label(RichText::new(text).small().color(theme::TEXT_DIM));
+                }
+            }
         }
 
         // Android only: whether the navigation bar keeps its strip (the wall is

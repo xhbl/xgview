@@ -1922,6 +1922,11 @@ pub struct XgViewApp {
     main_rect: Option<Rect>,
     /// The ppp `main_rect` is measured in; see [`Self::swap_pointer`].
     main_ppp: f32,
+    /// The interface scale egui is drawing this frame with. Geometry sampled
+    /// from a viewport is in egui points; dividing by the display scale and
+    /// then multiplying by this gives the desktop points the window memory
+    /// and the placement rules work in.
+    zoom_live: f32,
     /// The displays the windows may stand on, as the platform last described
     /// them. Empty on a platform that places windows itself.
     screens: Vec<Screen>,
@@ -1944,6 +1949,21 @@ pub struct XgViewApp {
     windows_persisted: Option<monitor_core::workspace::WindowsFile>,
     /// When the window memory first differed from what is on disk.
     windows_dirty_at: Option<Instant>,
+    /// Where the main window was last seen in its normal windowed state, when
+    /// the configuration asks to remember it. `None` when nothing is
+    /// remembered, or on Android where the window is the activity's.
+    main_memory: Option<monitor_core::workspace::WindowState>,
+    /// A rectangle the main window must move away from before sampling starts
+    /// again: the startup fallback for a display that is gone. Keeps the old
+    /// memory from being overwritten on the very next frame.
+    main_memory_pause: Option<monitor_core::workspace::WindowRect>,
+    /// `--size WxH` for this run: it wins for the startup size and when full
+    /// screen is first left, but is not written back directly. With the
+    /// remember switch on, the actual window geometry is sampled as usual, so
+    /// this size lands in the memory and a later manual resize still wins.
+    window_size_override: Option<[f32; 2]>,
+    /// When the display list was last refreshed for the main window's memory.
+    screens_refresh_at: Instant,
     /// The control a form handed the focus to at the end of the last frame, to
     /// be scrolled into view on this one: it had already been drawn when the
     /// focus reached it. See [`Nav::next_in_scope`].
@@ -2281,7 +2301,8 @@ impl XgViewApp {
         config_path: PathBuf,
         handle: Handle,
     ) -> Self {
-        let RunOptions { config, fullscreen, extra_lang_dir, .. } = options;
+        let RunOptions { config, fullscreen, extra_lang_dir, window_size, .. } = options;
+        let window_size_override = window_size;
         let mut config = config;
 
         // Where this flag comes from is per platform, and reading it is what
@@ -2445,6 +2466,57 @@ impl XgViewApp {
         // come up on a surface that is unable to walk it. See `surface_scopes`.
         let scopes = surface_scopes();
 
+        // The window memory is read once at start, whichever modes are on: the
+        // secondary windows' rows belong to `multi_window`, the `main` row to
+        // `remember_window_geometry`, and each writer preserves the other's
+        // fields. On Android the window is the activity's and neither applies.
+        #[cfg(not(target_os = "android"))]
+        let (startup_windows, startup_main_memory, startup_main_pause) = {
+            let path = monitor_core::workspace::WindowsFile::beside(&config_path);
+            let mut loaded = monitor_core::workspace::WindowsFile::load(&path);
+            if let Some(file) = loaded.as_mut() {
+                file.migrate_legacy_units(config.ui_zoom);
+            }
+            // With the switch off nothing is restored from or tracked into
+            // `main`; the file's stale row stays unused until it is turned on.
+            let main_memory = config
+                .remember_window_geometry
+                .then(|| loaded.as_ref().and_then(|file| file.main.clone()))
+                .flatten();
+            let mut pause = None;
+            if config.remember_window_geometry {
+                if let Some(state) = &main_memory {
+                    let caps = workspace::caps();
+                    if caps.remembers_place() && caps.can_enumerate {
+                        let screens = crate::displays::screens();
+                        if let Some(placement) = workspace::place_main_window(state, &screens) {
+                            if placement.degraded {
+                                // The display this window belonged to is gone.
+                                // It lands on a fallback screen but must not be
+                                // written back over the memory it could not
+                                // honour until the viewer moves it.
+                                pause = Some(monitor_core::workspace::WindowRect {
+                                    x: placement.rect.x.round(),
+                                    y: placement.rect.y.round(),
+                                    width: placement.rect.width.round(),
+                                    height: placement.rect.height.round(),
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            let file = loaded.unwrap_or_else(|| monitor_core::workspace::WindowsFile {
+                version: monitor_core::workspace::WINDOWS_VERSION,
+                ..Default::default()
+            });
+            (Some(file), main_memory, pause)
+        };
+        #[cfg(target_os = "android")]
+        let (startup_windows, startup_main_memory, startup_main_pause) =
+            (None, None, None);
+
+        let startup_zoom = crate::zoom_or_one(config.ui_zoom);
         let mut app = Self {
             persisted: config.clone(),
             config,
@@ -2587,12 +2659,17 @@ impl XgViewApp {
             window_view: None,
             main_rect: None,
             main_ppp: 1.0,
+            zoom_live: startup_zoom,
             screens: Vec::new(),
             caps: workspace::caps(),
             restore_phase: RestorePhase::Initial,
             group_pages: Vec::new(),
-            windows_persisted: None,
+            windows_persisted: startup_windows,
             windows_dirty_at: None,
+            main_memory: startup_main_memory,
+            main_memory_pause: startup_main_pause,
+            window_size_override,
+            screens_refresh_at: Instant::now(),
             reveal_next: HashMap::new(),
             swallow_confirm: 0,
             restore_focus: None,
@@ -3637,6 +3714,7 @@ impl XgViewApp {
     }
 
     pub fn frame(&mut self, ctx: &egui::Context) {
+        self.zoom_live = crate::zoom_or_one(ctx.zoom_factor());
         self.swap_cursor(ctx);
         #[cfg(any(windows, target_os = "macos"))]
         if let Some(session) = self.media_souvlaki.as_mut() {
@@ -3745,6 +3823,7 @@ impl eframe::App for XgViewApp {
     }
 
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.zoom_live = crate::zoom_or_one(ctx.zoom_factor());
         // The window's X is an exit `quit()` never sees. It is read here rather
         // than in `on_exit` because that method's signature is the renderer's,
         // not this view's: with eframe's `glow` feature it takes a glow context
@@ -3763,6 +3842,13 @@ impl eframe::App for XgViewApp {
         // a new window is placed beside it rather than on top of it.
         self.main_rect = ctx.input(|input| input.viewport().inner_rect);
         self.main_ppp = ctx.pixels_per_point();
+        // Sample the main window's remembered geometry at the start of the
+        // frame, before the settings panel draws its live size and place: the
+        // line under the checkbox shows this frame's reading, not last
+        // frame's. Displays are refreshed here too so a window moved to
+        // another screen is recorded against the right one.
+        self.refresh_screens_periodically();
+        self.sample_main_memory(ctx);
         // Which window the remote is talking to. A pointer and the keyboard land
         // on the window the system has in front by themselves; this is for the
         // events that carry no window of their own. Focus on the wall answers
@@ -9440,7 +9526,7 @@ mod tests {
         let body = &app[at..(at + 500).min(app.len())];
         assert!(body.contains("swap_drag.as_ref().is_some_and(|drag| drag.active)"));
         assert!(body.contains("CursorIcon::Grabbing") && body.contains("CursorIcon::Default"));
-        assert!(app.contains("    pub fn frame(&mut self, ctx: &egui::Context) {\n        self.swap_cursor(ctx);"));
+        assert!(app.contains("    pub fn frame(&mut self, ctx: &egui::Context) {\n        self.zoom_live = crate::zoom_or_one(ctx.zoom_factor());\n        self.swap_cursor(ctx);"));
         let windows = include_str!("screens.rs");
         assert!(windows.contains("ctx.show_viewport_immediate(viewport, builder, |child, _class| {"));
         let at = windows.find("ctx.show_viewport_immediate").unwrap();
@@ -9570,15 +9656,15 @@ mod tests {
     }
 
     #[test]
-    fn a_remembered_geometry_is_restored_at_the_zoom_it_was_sampled() {
-        // A secondary window's geometry is stored in egui points: egui-winit
-        // divided the platform's physical rectangle by `zoom * native` when it
-        // reported it, and multiplies by the live zoom again when it creates
-        // the window. Those two ends are symmetric only if the zoom is already
-        // the saved one when the first viewport is created. Setting it inside
+    fn a_remembered_geometry_is_restored_with_the_live_zoom() {
+        // A secondary window's geometry is kept in desktop points, but a
+        // viewport builder is read in egui points: egui-winit multiplies its
+        // position and size by the live interface scale when it creates the
+        // window. That conversion is only right if the saved zoom is already
+        // the live one when the first viewport is created. Setting it inside
         // `sync_zoom` on the first frame is too late - egui applies a zoom
-        // change at the start of the *next* pass - so the window is born a
-        // whole zoom step too small, and every start shrinks it again.
+        // change at the start of the *next* pass - so the window would be born
+        // at the wrong scale, and every start would drift again.
         let app = include_str!("mod.rs");
         let app = &app[..app.find("#[cfg(test)]").unwrap_or(app.len())];
         let ctor = app.find("pub fn new(").unwrap();
@@ -9595,15 +9681,16 @@ mod tests {
         let screens = include_str!("screens.rs");
         let screens = &screens[..screens.find("#[cfg(test)]").unwrap_or(screens.len())];
         let at = screens.find("fn window_builder(").unwrap();
-        let builder = &screens[at..(at + 2200).min(screens.len())];
+        let builder = &screens[at..(at + 3200).min(screens.len())];
         assert!(
             builder.contains("with_position(geometry.min)")
-                && builder.contains("with_inner_size(geometry.size().max(MIN_SIZE))"),
-            "a remembered geometry is passed back in egui points, unscaled"
+                && builder.contains("with_inner_size(geometry.size().max(MIN_SIZE / zoom))"),
+            "a remembered geometry is in egui points; fixed sizes convert from desktop points"
         );
         assert!(
-            !builder.contains("zoom_factor"),
-            "no zoom conversion belongs in the viewport builder"
+            builder.contains("with_min_inner_size(MIN_SIZE / zoom)")
+                && builder.contains("with_inner_size(DEFAULT_SIZE / zoom)"),
+            "the fixed desktop sizes are handed to egui-winit in egui points"
         );
     }
 
@@ -9874,14 +9961,14 @@ mod tests {
         // snapshot written over the remembered windows would leave nothing for
         // `restore_windows` to bring back after the PIN, and the viewer would
         // come into an app with no second window and no way to get it back.
-        assert!(
-            screens.contains("if !self.config.multi_window || self.startup_locked {\n            return;\n        }"),
-            "neither the coalesced nor the forced window write may run during the lock"
-        );
         assert_eq!(
-            screens.matches("if !self.config.multi_window || self.startup_locked {").count(),
+            screens.matches("if !self.tracks_windows() || self.startup_locked {").count(),
             2,
             "both persist_windows and flush_windows must hold their pens"
+        );
+        assert!(
+            screens.contains("if !self.tracks_windows() || self.startup_locked {"),
+            "neither the coalesced nor the forced window write may run during the lock"
         );
     }
 
@@ -10082,5 +10169,110 @@ mod tests {
                 && !bars[portrait_end..next_fn].contains("apply_lock_button"),
             "the narrow bar has no padlock; the landscape bar and windows keep theirs"
         );
+    }
+
+    /// The remember switch sits below the three existing switches, on the
+    /// desktop only; there is no window section title, size box or buttons.
+    /// Android draws only Full screen, on its own.
+    #[test]
+    fn the_remember_switch_sits_under_keep_top_and_shows_live_geometry() {
+        let settings = include_str!("settings.rs");
+        let start = settings.find("pub(super) fn settings_display(").unwrap();
+        let end = settings.find("pub(super) fn settings_language(").unwrap();
+        let body = &settings[start..end];
+        let full = body.find("\"settings-fullscreen\"").unwrap();
+        let start_full = body.find("\"settings-start-fullscreen\"").unwrap();
+        let on_top = body.find("\"settings-on-top\"").unwrap();
+        let remember = body.find("\"settings-window-remember\"").unwrap();
+        assert!(full < start_full && start_full < on_top && on_top < remember);
+
+        // Everything after Full screen is desktop-only, remember included.
+        assert!(body[full..start_full].contains("#[cfg(not(target_os = \"android\"))]"));
+        assert!(!body[on_top..remember].contains("#[cfg("));
+        assert!(body[full..remember].contains("#[cfg(not(target_os = \"android\"))]"));
+
+        // The simplified controls: no title, no size fields, no reset or
+        // forget button, no separate remembered row with a button.
+        assert!(!body.contains("\"settings-window\""));
+        assert!(!body.contains("settings-window-size"));
+        assert!(!body.contains("settings-window-width"));
+        assert!(!body.contains("settings-window-height"));
+        assert!(!body.contains("settings-window-reset"));
+        assert!(!body.contains("settings-window-forget"));
+        assert!(!body.contains("drag_value("));
+        assert!(!body.contains("clear_main_memory"));
+        assert!(!body.contains("reset_window_settings"));
+
+        // Checking samples at once so the line below shows the live size and
+        // place in the same frame.
+        assert!(body.contains("self.sample_main_memory(ui.ctx())"));
+        assert!(body.contains("settings-window-remember-hint"));
+        assert!(body.contains("settings-window-remember-hint-wayland"));
+        assert!(body.contains("settings-window-remembered"));
+        assert!(body.contains("settings-window-remembered-size"));
+        assert!(body.contains("self.main_memory.as_ref().and_then(|state| state.geometry)"));
+    }
+
+    /// The main window's geometry comes from the command-line size, the
+    /// remembered value or the fixed 1280x720, in that order; the switch
+    /// controls sampling, and each memory writer keeps the other kind's rows.
+    #[test]
+    fn the_main_window_geometry_is_started_and_remembered_from_one_source() {
+        let lib = include_str!("../lib.rs");
+        assert!(lib.contains(
+            "fn native_options(\n    starts_fullscreen: bool,\n    start: Option<StartGeometry>,\n) -> eframe::NativeOptions"
+        ));
+        assert!(lib.contains("with_inner_size([size[0], size[1]])"));
+        assert!(lib.contains("with_position([x, y])"));
+        assert!(lib.contains("native_options(false, None)"));
+        assert!(!lib.contains("with_inner_size([size[0] * zoom"), "desktop points never scale with the interface");
+        assert!(lib.contains("start_geometry(&options)"));
+        let start = lib.find("fn start_geometry(").unwrap();
+        let start_body = &lib[start..(start + 1800).min(lib.len())];
+        assert!(start_body.contains("let fixed = StartGeometry { size: WINDOWED_SIZE, position: None };"));
+        assert!(start_body.contains("if let Some(size) = options.window_size"));
+        assert!(start_body.contains("place_main_window(&state, &screens)"));
+        assert!(start_body.contains("clamp_window_size([geometry.width, geometry.height])"));
+
+        let screens = include_str!("screens.rs");
+        let screens_src = &screens[..screens.find("#[cfg(test)]").unwrap_or(screens.len())];
+        let tracked = screens_src.find("pub(super) fn main_geometry_tracked(").unwrap();
+        let tracked_body = &screens_src[tracked..(tracked + 400).min(screens_src.len())];
+        assert!(tracked_body.contains("self.config.remember_window_geometry"));
+        assert!(
+            !tracked_body.contains("window_size_override"),
+            "--size must not stop sampling: its size is recorded like any other"
+        );
+        let normal = screens_src.find("fn normal_main_rect(").unwrap();
+        let normal_body = &screens_src[normal..(normal + 1600).min(screens_src.len())];
+        assert!(normal_body.contains("viewport.inner_rect"));
+        assert!(normal_body.contains("viewport.outer_rect"));
+        assert!(normal_body.contains("fullscreen == Some(true)"));
+        assert!(normal_body.contains("inner.unwrap_or(screen)"));
+        let sample = screens_src.find("pub(super) fn sample_main_memory(").unwrap();
+        let sample_body = &screens_src[sample..(sample + 2000).min(screens_src.len())];
+        assert!(sample_body.contains("self.main_memory_pause"));
+        assert!(sample_body.contains("workspace::screen_at(rect, &self.screens)"));
+        assert!(sample_body.contains("workspace::fraction_of(rect, screen)"));
+        assert!(!screens_src.contains("WINDOWED_SIZE[0]"), "the old literal size path is gone");
+
+        let snap = screens_src.find("fn window_snapshot(").unwrap();
+        let snap_body = &screens_src[snap..(snap + 3200).min(screens_src.len())];
+        assert!(snap_body.contains("if self.main_geometry_tracked()"));
+        assert!(snap_body.contains("file.main = persisted.main.clone()"));
+        assert!(snap_body.contains("file.page_windows = persisted.page_windows.clone()"));
+        let clearing = screens_src.find("pub(super) fn clear_window_memory(").unwrap();
+        let clearing_body = &screens_src[clearing..(clearing + 900).min(screens_src.len())];
+        assert!(clearing_body.contains("file.windows.clear()"));
+        assert!(clearing_body.contains("file.page_windows.clear()"));
+        assert!(!clearing_body.contains("file.main = None"));
+        assert!(!screens_src.contains("fn clear_main_memory("));
+        assert!(!screens_src.contains("fn reset_window_settings("));
+        assert!(!screens_src.contains("fn set_window_size("));
+        assert!(!screens_src.contains("fn effective_window_size("));
+        assert!(!screens_src.contains("self.config.window_size"));
+        let exit = screens_src.find("pub(super) fn windowed_start_geometry(").unwrap();
+        let exit_body = &screens_src[exit..(exit + 1400).min(screens_src.len())];
+        assert!(exit_body.contains("crate::StartGeometry { size: crate::WINDOWED_SIZE, position: None }"));
     }
 }

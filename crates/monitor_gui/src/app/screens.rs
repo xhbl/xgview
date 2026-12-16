@@ -27,7 +27,7 @@ use monitor_core::workspace::{
 /// to; a group without enough pages cannot reach it anyway.
 pub(super) const MAX_WINDOWS: usize = 4;
 
-/// The smallest a window may be.
+/// The smallest a window may be, in desktop points.
 ///
 /// The bar is one row of controls and needs this much before it would have to
 /// wrap; a wrapped bar costs a row of the wall to say nothing more. The number
@@ -38,7 +38,7 @@ const MIN_SIZE: egui::Vec2 = egui::vec2(
     monitor_core::workspace::MIN_WINDOW.1,
 );
 
-/// The size a window opens at.
+/// The size a window opens at, in desktop points.
 const DEFAULT_SIZE: egui::Vec2 = egui::vec2(
     monitor_core::workspace::DEFAULT_WINDOW.0,
     monitor_core::workspace::DEFAULT_WINDOW.1,
@@ -287,7 +287,7 @@ impl WallWindow {
     /// said about it: a display switched off at the plug is not a wall
     /// rearranged, and writing the fallback down would lose the arrangement for
     /// good (6.4.1 ⑥). Once the viewer has moved it, their hands win.
-    fn state(&self, screens: &[Screen], remembers_place: bool) -> WindowState {
+    fn state(&self, screens: &[Screen], remembers_place: bool, zoom: f32) -> WindowState {
         if !remembers_place {
             // Nothing was positioned by this program, so there is nothing to
             // remember about where it stands - and recording a rectangle that
@@ -303,11 +303,14 @@ impl WallWindow {
         // so a window that has not moved comes back a little different every
         // start - which would be a write for nothing, and a file that never
         // settles. A point is finer than anyone can see.
-        let geometry = self.geometry.map(|rect| WindowRect {
-            x: rect.min.x.round(),
-            y: rect.min.y.round(),
-            width: rect.width().round(),
-            height: rect.height().round(),
+        let geometry = self.geometry.map(|rect| {
+            let desktop = to_desktop(rect, zoom);
+            WindowRect {
+                x: desktop.x.round(),
+                y: desktop.y.round(),
+                width: desktop.width.round(),
+                height: desktop.height.round(),
+            }
         });
         let mut state = WindowState {
             geometry,
@@ -322,21 +325,27 @@ impl WallWindow {
                 let screen = &screens[index];
                 state.monitor = screen.name.clone();
                 state.monitor_edid = screen.id.clone();
-                state.monitor_rect =
-                    Some([screen.work.x, screen.work.y, screen.work.width, screen.work.height]);
+                let work = screen.work_in_points();
+                state.monitor_rect = Some([work.x, work.y, work.width, work.height]);
                 state.fraction = Some(workspace::fraction_of(rect, screen));
             }
         }
         state
     }
 
-    fn restore(id: u64, page: usize, state: &WindowState, remembers_place: bool) -> Self {
+    fn restore(
+        id: u64,
+        page: usize,
+        state: &WindowState,
+        remembers_place: bool,
+        zoom: f32,
+    ) -> Self {
         let mut window = Self::new(id, page);
         // A compositor that places windows itself would ignore the request, so
         // the window is not given one: only the count, the page and the full
         // screen flag are honoured there, and those it can honour.
         if remembers_place {
-            window.geometry = state.geometry.map(rect_to_egui);
+            window.geometry = state.geometry.map(|rect| to_egui(rect, zoom));
         }
         window.fullscreen = state.fullscreen;
         window.saved = Some(state.clone());
@@ -349,8 +358,8 @@ impl WallWindow {
     /// the platform creates the window on the screen that rectangle names - so
     /// nothing has to be moved afterwards, and a start does not show a window
     /// jumping into place.
-    fn place(&mut self, placement: Placement) {
-        self.geometry = Some(rect_to_egui(placement.rect));
+    fn place(&mut self, placement: Placement, zoom: f32) {
+        self.geometry = Some(to_egui(placement.rect, zoom));
         self.screen = Some(placement.screen);
         self.degraded = placement.degraded;
         self.moved = false;
@@ -391,12 +400,13 @@ impl WallWindow {
         born: Option<egui::Rect>,
         placement: Placement,
         beside: Option<f32>,
+        zoom: f32,
     ) {
         if beside.map_or(true, |beside| (placement.scale - beside).abs() < 0.01) {
-            self.place(placement);
+            self.place(placement, zoom);
             return;
         }
-        self.geometry = Some(rect_to_egui(placement.rect));
+        self.geometry = Some(to_egui(placement.rect, zoom));
         self.screen = Some(placement.screen);
         self.degraded = placement.degraded;
         self.moved = false;
@@ -414,7 +424,7 @@ impl WallWindow {
     }
 
     /// Moves a window that is already up, for a display that turned up late.
-    fn move_to(&mut self, placement: Placement) {
+    fn move_to(&mut self, placement: Placement, zoom: f32) {
         // A full screen window has to leave full screen to be moved: the
         // platform will not move one, and its rectangle is the screen's.
         if self.fullscreen {
@@ -429,7 +439,7 @@ impl WallWindow {
         if self.fullscreen {
             self.pending.push(egui::ViewportCommand::Fullscreen(true));
         }
-        self.geometry = Some(rect_to_egui(placement.rect));
+        self.geometry = Some(to_egui(placement.rect, zoom));
         self.screen = Some(placement.screen);
         self.degraded = placement.degraded;
         self.moved = false;
@@ -531,20 +541,37 @@ const SCALE_WAIT_FRAMES: u32 = 120;
 /// the count already reached, so it can go full screen on its first frame.
 const FULLSCREEN_SETTLE_FRAMES: u32 = 2;
 
-fn rect_of(rect: egui::Rect) -> WindowRect {
+/// An egui rectangle in desktop points: egui points are physical pixels
+/// divided by `display scale * interface scale`, so multiplying by the live
+/// interface scale brings the geometry back to the unit it is stored and
+/// placed in.
+fn to_desktop(rect: egui::Rect, zoom: f32) -> WindowRect {
+    let zoom = crate::zoom_or_one(zoom);
     WindowRect {
-        x: rect.min.x,
-        y: rect.min.y,
-        width: rect.width(),
-        height: rect.height(),
+        x: rect.min.x * zoom,
+        y: rect.min.y * zoom,
+        width: rect.width() * zoom,
+        height: rect.height() * zoom,
     }
 }
 
-fn rect_to_egui(rect: WindowRect) -> egui::Rect {
+/// A desktop rectangle in egui points, for a builder or viewport command:
+/// egui-winit multiplies those by the live interface scale when it applies
+/// them, so dividing here keeps the window the size and place it has on the
+/// desk whatever the interface scale is.
+fn to_egui(rect: WindowRect, zoom: f32) -> egui::Rect {
+    let zoom = crate::zoom_or_one(zoom);
     egui::Rect::from_min_size(
-        egui::pos2(rect.x, rect.y),
-        egui::vec2(rect.width, rect.height),
+        egui::pos2(rect.x / zoom, rect.y / zoom),
+        egui::vec2(rect.width / zoom, rect.height / zoom),
     )
+}
+
+impl XgViewApp {
+    /// The interface scale egui is drawing this frame with.
+    fn live_zoom(&self) -> f32 {
+        crate::zoom_or_one(self.zoom_live)
+    }
 }
 
 impl XgViewApp {
@@ -601,6 +628,7 @@ impl XgViewApp {
         // A display may have been plugged in since the last look: the window
         // should go where the desk is now, not where it was at start up.
         self.refresh_screens();
+        let zoom = self.live_zoom();
         let id = self.next_window_id;
         self.next_window_id += 1;
         let group = self.config.active_index();
@@ -615,7 +643,8 @@ impl XgViewApp {
             .cloned();
         let mut window = match remembered.as_ref() {
             Some(state) => {
-                let mut window = WallWindow::restore(id, page, state, self.caps.remembers_place());
+                let mut window =
+                    WallWindow::restore(id, page, state, self.caps.remembers_place(), zoom);
                 if window.fullscreen && self.window_hides_on_fullscreen() {
                     window.bars_hidden_now = true;
                 }
@@ -631,25 +660,24 @@ impl XgViewApp {
             .windows
             .iter()
             .filter_map(|other| other.geometry)
-            .map(rect_of)
+            .map(|rect| to_desktop(rect, zoom))
             .collect();
+        let main = self.main_rect.map(|rect| to_desktop(rect, zoom));
         let placement = remembered
             .as_ref()
             .and_then(|state| workspace::place_window(state, &self.screens))
-            .or_else(|| {
-                workspace::place_new_window(&self.screens, self.main_rect.map(rect_of), &open)
-            });
+            .or_else(|| workspace::place_new_window(&self.screens, main, &open));
         match placement {
             Some(placement) => {
                 let beside = self.wall_scaling();
-                window.place_on_arrival(self.main_rect, placement, beside);
+                window.place_on_arrival(self.main_rect, placement, beside, zoom);
             }
             None => {
                 if let (Some(main), true) = (self.main_rect, self.caps.remembers_place()) {
-                    let step = 32.0 * (self.windows.len() as f32 + 1.0);
+                    let step = 32.0 * (self.windows.len() as f32 + 1.0) / zoom;
                     let rect = egui::Rect::from_min_size(
                         main.min + egui::vec2(step, step),
-                        DEFAULT_SIZE,
+                        DEFAULT_SIZE / zoom,
                     );
                     window.geometry = Some(rect);
                 }
@@ -668,9 +696,10 @@ impl XgViewApp {
     /// decides whether it can be made where it belongs or has to be carried
     /// there.
     fn wall_scaling(&self) -> Option<f32> {
+        let zoom = self.live_zoom();
         let index = self
             .main_rect
-            .and_then(|rect| workspace::screen_at(rect_of(rect), &self.screens))
+            .and_then(|rect| workspace::screen_at(to_desktop(rect, zoom), &self.screens))
             .or_else(|| self.screens.iter().position(|screen| screen.primary));
         self.screens.get(index?).map(|screen| screen.scale)
     }
@@ -872,19 +901,22 @@ impl XgViewApp {
         }
         self.refresh_screens();
         let path = self.windows_path();
-        let Some(file) = WindowsFile::load(&path) else {
+        let Some(mut file) = WindowsFile::load(&path) else {
             self.windows_persisted = Some(WindowsFile::default());
             return;
         };
+        file.migrate_legacy_units(self.config.ui_zoom);
         self.group_pages = file.group_pages.clone();
         let pages = file.pages(self.config.active_index()).to_vec();
         let total = self.scheduler.page_count();
         let beside = self.wall_scaling();
+        let zoom = self.live_zoom();
         for (index, state) in file.windows.iter().enumerate() {
             let page = pages.get(index).copied().unwrap_or(0).min(total.saturating_sub(1));
             let id = self.next_window_id;
             self.next_window_id += 1;
-            let mut window = WallWindow::restore(id, page, state, self.caps.remembers_place());
+            let mut window =
+                WallWindow::restore(id, page, state, self.caps.remembers_place(), zoom);
             // Only the windows restored as a batch at startup stand down from
             // the foreground. `open_window` also uses `restore` when a page has
             // a remembered geometry, but that is a window the viewer just
@@ -899,7 +931,7 @@ impl XgViewApp {
                 // A start has no wall rectangle yet, so a window of another
                 // scaling is made wherever the platform puts it and carried
                 // from there - hidden, so a start still looks settled.
-                window.place_on_arrival(self.main_rect, placement, beside);
+                window.place_on_arrival(self.main_rect, placement, beside, zoom);
             }
             self.windows.push(window);
         }
@@ -954,6 +986,7 @@ impl XgViewApp {
             return;
         }
         self.screens = fresh;
+        let zoom = self.live_zoom();
         for window in &mut self.windows {
             if window.moved {
                 continue;
@@ -968,11 +1001,12 @@ impl XgViewApp {
             if placement.degraded || window.screen == Some(placement.screen) {
                 continue;
             }
+            let target = to_egui(placement.rect, zoom);
             let same_place = window
                 .geometry
                 .map(|rect| {
-                    (rect.min.x - placement.rect.x).abs() < 0.5
-                        && (rect.min.y - placement.rect.y).abs() < 0.5
+                    (rect.min.x - target.min.x).abs() < 0.5
+                        && (rect.min.y - target.min.y).abs() < 0.5
                 })
                 .unwrap_or(false);
             if same_place {
@@ -988,8 +1022,136 @@ impl XgViewApp {
             );
             // The page it shows does not change, so the plan does not either:
             // only the screen it is drawn on.
-            window.move_to(placement);
+            window.move_to(placement, zoom);
         }
+    }
+
+    /// Whether the main window's geometry is being tracked for this run: on
+    /// the desktop with the remember switch on. `--size` does not stop this:
+    /// it only picks the opening size, which the regular sampling then
+    /// records like any other size.
+    pub(super) fn main_geometry_tracked(&self) -> bool {
+        !cfg!(target_os = "android") && self.config.remember_window_geometry
+    }
+
+    /// The main window's rectangle in its normal windowed state, in points, or
+    /// `None` while it is full screen, maximized, minimized or the platform
+    /// gives no size. `inner` gives the size and `outer.min` the place; a
+    /// platform without a position (Wayland) still reports the size through
+    /// the screen rectangle, and the place becomes zero - unused there.
+    fn normal_main_rect(&self, ctx: &egui::Context) -> Option<WindowRect> {
+        if self.fullscreen {
+            return None;
+        }
+        let (inner, outer, minimized, maximized, fullscreen, screen) = ctx.input(|input| {
+            let viewport = input.viewport();
+            (
+                viewport.inner_rect,
+                viewport.outer_rect,
+                viewport.minimized,
+                viewport.maximized,
+                viewport.fullscreen,
+                input.screen_rect(),
+            )
+        });
+        if fullscreen == Some(true) || minimized == Some(true) || maximized == Some(true) {
+            return None;
+        }
+        let zoom = crate::zoom_or_one(ctx.zoom_factor());
+        let inner = inner.unwrap_or(screen);
+        let width = (inner.width() * zoom).round();
+        let height = (inner.height() * zoom).round();
+        let min = monitor_core::workspace::MAIN_MIN_WINDOW;
+        if !width.is_finite() || !height.is_finite() || width < min.0 || height < min.1 {
+            return None;
+        }
+        let origin = outer.map(|rect| rect.min).unwrap_or(egui::Pos2::ZERO);
+        Some(WindowRect {
+            x: (origin.x * zoom).round(),
+            y: (origin.y * zoom).round(),
+            width,
+            height,
+        })
+    }
+
+    /// Samples the main window's normal-state geometry once a frame while the
+    /// configuration asks to remember it. Full screen, maximized and minimized
+    /// are not normal states: their rectangle is the screen's, and keeping the
+    /// last normal value lets leaving them restore what was there.
+    pub(super) fn sample_main_memory(&mut self, ctx: &egui::Context) {
+        if !self.main_geometry_tracked() || self.startup_locked {
+            return;
+        }
+        let Some(rect) = self.normal_main_rect(ctx) else {
+            return;
+        };
+        if let Some(pause) = self.main_memory_pause {
+            let same = (rect.x - pause.x).abs() <= 2.0
+                && (rect.y - pause.y).abs() <= 2.0
+                && (rect.width - pause.width).abs() <= 2.0
+                && (rect.height - pause.height).abs() <= 2.0;
+            if same {
+                return;
+            }
+            self.main_memory_pause = None;
+        }
+        let mut state = WindowState { geometry: Some(rect), ..Default::default() };
+        if let Some(index) = workspace::screen_at(rect, &self.screens) {
+            let screen = &self.screens[index];
+            state.monitor = screen.name.clone();
+            state.monitor_edid = screen.id.clone();
+            let work = screen.work_in_points();
+            state.monitor_rect = Some([work.x, work.y, work.width, work.height]);
+            state.fraction = Some(workspace::fraction_of(rect, screen));
+        }
+        if self.main_memory.as_ref() != Some(&state) {
+            self.main_memory = Some(state);
+        }
+    }
+
+    /// Asks the platform which displays are here now and then while the main
+    /// window's geometry is being remembered, so the memory records the display
+    /// the window is on even when no secondary window asks for a refresh.
+    pub(super) fn refresh_screens_periodically(&mut self) {
+        if !self.main_geometry_tracked() || !self.caps.can_enumerate {
+            return;
+        }
+        if Instant::now() < self.screens_refresh_at {
+            return;
+        }
+        self.screens_refresh_at = Instant::now() + Duration::from_secs(2);
+        let fresh = crate::displays::screens();
+        if fresh != self.screens {
+            self.screens = fresh;
+        }
+    }
+
+    /// The geometry the main window should take when full screen is left:
+    /// the command-line size, else the remembered geometry (placed on the
+    /// displays when the platform can do so), else the fixed 1280x720.
+    pub(super) fn windowed_start_geometry(&self) -> crate::StartGeometry {
+        if let Some(size) = self.window_size_override {
+            return crate::StartGeometry { size, position: None };
+        }
+        if self.config.remember_window_geometry {
+            if let Some(state) = &self.main_memory {
+                if self.caps.remembers_place() && !self.screens.is_empty() {
+                    if let Some(placement) = workspace::place_main_window(state, &self.screens) {
+                        return crate::StartGeometry {
+                            size: [placement.rect.width, placement.rect.height],
+                            position: Some([placement.rect.x, placement.rect.y]),
+                        };
+                    }
+                }
+                if let Some(geometry) = state.geometry {
+                    return crate::StartGeometry {
+                        size: crate::clamp_window_size([geometry.width, geometry.height]),
+                        position: None,
+                    };
+                }
+            }
+        }
+        crate::StartGeometry { size: crate::WINDOWED_SIZE, position: None }
     }
 
     /// Where the window memory lives: beside the configuration.
@@ -997,58 +1159,129 @@ impl XgViewApp {
         WindowsFile::beside(&self.config_path)
     }
 
-    /// Forgets where the windows stood, on the viewer's word.
-    ///
-    /// The windows themselves stay where they are: what is cleared is the
-    /// memory, so the next start lays them out afresh instead of putting them
-    /// back somewhere the desk no longer has. The file and both of its copies
-    /// go, because a `.prev` left behind would be read as the memory.
-    pub(super) fn clear_window_memory(&mut self) {
+    /// Writes or removes the window memory file from a complete snapshot.
+    /// An empty file is removed rather than left behind: a wall with nothing
+    /// remembered has no memory on disk.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    fn store_memory_file(&mut self, mut file: WindowsFile) {
         let path = self.windows_path();
-        for extension in ["json", "json.prev", "json.tmp"] {
-            match std::fs::remove_file(path.with_extension(extension)) {
-                Ok(()) => {}
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(err) => tracing::warn!(
-                    target: "xgview::workspace",
-                    path = %path.display(),
-                    %err,
-                    "cannot forget the window memory"
-                ),
-            }
-        }
-        // Whatever is on screen now is the new truth, and it will be written
-        // again as soon as it changes.
-        self.windows_persisted = None;
+        file.normalize();
         self.windows_dirty_at = None;
+        if file.is_empty() {
+            for extension in ["json", "json.prev", "json.tmp"] {
+                match std::fs::remove_file(path.with_extension(extension)) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => tracing::warn!(
+                        target: "xgview::workspace",
+                        path = %path.display(),
+                        %err,
+                        "cannot forget the window memory"
+                    ),
+                }
+            }
+            self.windows_persisted = Some(WindowsFile {
+                version: monitor_core::workspace::WINDOWS_VERSION,
+                ..Default::default()
+            });
+            return;
+        }
+        file.version = monitor_core::workspace::WINDOWS_VERSION;
+        match file.save(&path) {
+            Ok(()) => {
+                self.windows_persisted = Some(file);
+            }
+            Err(err) => tracing::warn!(
+                target: "xgview::workspace",
+                path = %path.display(),
+                %err,
+                "cannot write the window memory"
+            ),
+        }
+    }
+
+    /// Forgets where the secondary windows stood, on the viewer's word, while
+    /// keeping the main window's memory. The windows themselves stay where they
+    /// are: what is cleared is the memory, so the next start lays the secondary
+    /// windows out afresh instead of putting them back somewhere the desk no
+    /// longer has.
+    #[cfg_attr(target_os = "android", allow(dead_code))]
+    pub(super) fn clear_window_memory(&mut self) {
+        let mut file = self.windows_persisted.clone().unwrap_or_else(|| WindowsFile {
+            version: monitor_core::workspace::WINDOWS_VERSION,
+            ..Default::default()
+        });
+        file.windows.clear();
+        file.group_pages.clear();
+        file.page_windows.clear();
+        if self.main_geometry_tracked() {
+            file.main = self.main_memory.clone();
+        }
+        file.normalize();
+        self.store_memory_file(file);
         self.flash(monitor_i18n::tr("settings-clear-window-positions-forgotten"), ToastKind::Info);
     }
 
     /// What the wall would write right now.
     fn window_snapshot(&self) -> WindowsFile {
-        let mut file = WindowsFile::default();
+        let mut file = WindowsFile {
+            version: monitor_core::workspace::WINDOWS_VERSION,
+            ..Default::default()
+        };
         let remembers_place = self.caps.remembers_place();
-        let group = self.config.active_index();
-        file.set_windows(
-            self.windows
-                .iter()
-                .map(|window| window.state(&self.screens, remembers_place))
-                .collect(),
-        );
-        file.group_pages = self.group_pages.clone();
-        // A page keeps its window even after that window closes, so start from
-        // the remembered rows and let the windows standing now replace their
-        // own page. A window on a fallback display reports what the file said,
-        // so it cannot overwrite a memory it could not honour.
-        if let Some(persisted) = &self.windows_persisted {
+        let zoom = self.live_zoom();
+        if self.config.multi_window {
+            let group = self.config.active_index();
+            file.set_windows(
+                self.windows
+                    .iter()
+                    .map(|window| window.state(&self.screens, remembers_place, zoom))
+                    .collect(),
+            );
+            file.group_pages = self.group_pages.clone();
+            // A page keeps its window even after that window closes, so start
+            // from the remembered rows and let the windows standing now
+            // replace their own page. A window on a fallback display reports
+            // what the file said, so it cannot overwrite a memory it could not
+            // honour.
+            if let Some(persisted) = &self.windows_persisted {
+                file.page_windows = persisted.page_windows.clone();
+            }
+            for (index, window) in self.windows.iter().enumerate() {
+                file.set_page(group, index, window.wanted_page);
+                file.set_page_window(
+                    group,
+                    window.wanted_page,
+                    window.state(&self.screens, remembers_place, zoom),
+                );
+            }
+        } else if let Some(persisted) = &self.windows_persisted {
+            // The secondary windows are not tracked now, but what was
+            // remembered for them stays in the file for when the mode is
+            // turned on again.
+            file.windows = persisted.windows.clone();
+            file.group_pages = persisted.group_pages.clone();
             file.page_windows = persisted.page_windows.clone();
         }
-        for (index, window) in self.windows.iter().enumerate() {
-            file.set_page(group, index, window.wanted_page);
-            file.set_page_window(group, window.wanted_page, window.state(&self.screens, remembers_place));
+        // The main window's record: sampled while the remember switch is on,
+        // and otherwise whatever the file already held - switching the switch
+        // off must not erase what is there, even though nothing reads it.
+        if self.main_geometry_tracked() {
+            if self.main_memory.is_some() {
+                file.main = self.main_memory.clone();
+            } else if let Some(persisted) = &self.windows_persisted {
+                file.main = persisted.main.clone();
+            }
+        } else if let Some(persisted) = &self.windows_persisted {
+            file.main = persisted.main.clone();
         }
         file.normalize();
         file
+    }
+
+    /// Whether either kind of window memory is being tracked this run.
+    fn tracks_windows(&self) -> bool {
+        self.config.multi_window || self.main_geometry_tracked()
     }
 
     /// Writes the window memory when it has changed and has been quiet for a
@@ -1058,7 +1291,7 @@ impl XgViewApp {
     /// every frame, and a write per frame would be a file churned in the
     /// thousands while the viewer slides a window across the desk.
     pub(super) fn persist_windows(&mut self) {
-        if !self.config.multi_window || self.startup_locked {
+        if !self.tracks_windows() || self.startup_locked {
             return;
         }
         let snapshot = self.window_snapshot();
@@ -1076,7 +1309,7 @@ impl XgViewApp {
     /// Writes the window memory now, for the moments a wait cannot be taken:
     /// the wall is being closed, the group is changing, the mode is going off.
     pub(super) fn flush_windows(&mut self) {
-        if !self.config.multi_window || self.startup_locked {
+        if !self.tracks_windows() || self.startup_locked {
             return;
         }
         let snapshot = self.window_snapshot();
@@ -1168,6 +1401,7 @@ impl XgViewApp {
             let builder = self.window_builder(&window, index);
             let mut closed = false;
             ctx.show_viewport_immediate(viewport, builder, |child, _class| {
+                let zoom = self.live_zoom();
                 // The system cursor is global, but each viewport holds its own
                 // `cursor_icon` across frames. Without this, a window that
                 // painted during a swap keeps re-applying the hand on every
@@ -1248,7 +1482,7 @@ impl XgViewApp {
                         )));
                         moving.positioned = true;
                         window.pending_move = Some(moving);
-                    } else if (now - moving.scale).abs() > 0.01
+                    } else if (now - moving.scale * zoom).abs() > 0.01
                         && moving.waited < SCALE_WAIT_FRAMES
                     {
                         // It has arrived, but the platform has not said yet
@@ -1263,7 +1497,8 @@ impl XgViewApp {
                         // scaling is that screen's: the size it should have is
                         // the one the placement asked for, in those points.
                         child.send_viewport_cmd(egui::ViewportCommand::InnerSize(
-                            egui::vec2(moving.rect.width, moving.rect.height).max(MIN_SIZE),
+                            egui::vec2(moving.rect.width, moving.rect.height).max(MIN_SIZE)
+                                / zoom,
                         ));
                         // It is where it belongs and the size it belongs at: it
                         // can be looked at. A window that was already on screen
@@ -1356,7 +1591,8 @@ impl XgViewApp {
                         // feeding an outer size into an inner one makes every
                         // frame's window bigger than the last by its decorations.
                         let rect = egui::Rect::from_min_size(outer.min, inner.size());
-                        if rect.width() >= MIN_SIZE.x && rect.height() >= MIN_SIZE.y {
+                        let desktop = to_desktop(rect, zoom);
+                        if desktop.width >= MIN_SIZE.x && desktop.height >= MIN_SIZE.y {
                             let known = window.geometry;
                             let moved_away = known.is_some_and(|known| {
                                 (known.min.x - rect.min.x).abs() > MOVED_TOLERANCE
@@ -1616,7 +1852,8 @@ impl XgViewApp {
                 // here and flush before the seat is removed.
                 if self.config.multi_window {
                     let group = self.config.active_index();
-                    let state = window.state(&self.screens, self.caps.remembers_place());
+                    let state =
+                        window.state(&self.screens, self.caps.remembers_place(), self.live_zoom());
                     if let Some(persisted) = self.windows_persisted.as_mut() {
                         persisted.set_page_window(group, window.wanted_page, state);
                     } else {
@@ -1670,13 +1907,20 @@ impl XgViewApp {
     }
 
     fn window_builder(&self, window: &WallWindow, index: usize) -> egui::ViewportBuilder {
+        // The window's geometry is kept in desktop points; a viewport builder
+        // is read in egui points, which egui-winit multiplies by the live
+        // interface scale. Converting the fixed sizes here keeps them the same
+        // size on the desk whatever that scale is; positions and sizes that
+        // came from a remembered geometry were already converted to egui
+        // points by `to_egui`.
+        let zoom = self.live_zoom();
         let mut builder = egui::ViewportBuilder::default()
             .with_title(monitor_i18n::tr_args(
                 "window-title",
                 &[("page", (window.page + 1).into())],
             ))
-            .with_min_inner_size(MIN_SIZE)
-            .with_inner_size(DEFAULT_SIZE);
+            .with_min_inner_size(MIN_SIZE / zoom)
+            .with_inner_size(DEFAULT_SIZE / zoom);
         // A window on its way to a display of another scaling stays out of
         // sight until it is there: it is the wrong size in the wrong place on
         // the way, and nobody wants to watch that.
@@ -1694,7 +1938,7 @@ impl XgViewApp {
         if let Some(born) = window.born {
             return builder
                 .with_position(born.min)
-                .with_inner_size(born.size().max(MIN_SIZE));
+                .with_inner_size(born.size().max(MIN_SIZE / zoom));
         }
         // A start has no wall rectangle to be made beside: the platform decides
         // where it appears, and the move carries it from there.
@@ -1708,13 +1952,13 @@ impl XgViewApp {
         if let Some(geometry) = window.geometry {
             builder = builder
                 .with_position(geometry.min)
-                .with_inner_size(geometry.size().max(MIN_SIZE));
+                .with_inner_size(geometry.size().max(MIN_SIZE / zoom));
             return builder;
         }
         // Centred on the wall and stepped, so a window never opens exactly on
         // top of it - that is a window the viewer cannot find.
         if let Some(main) = self.main_rect {
-            let step = 32.0 * (index as f32 + 1.0);
+            let step = 32.0 * (index as f32 + 1.0) / zoom;
             builder = builder.with_position(main.min + egui::vec2(step, step));
         }
         builder
@@ -1981,6 +2225,24 @@ impl XgViewApp {
 mod window_bar_tests {
     use super::*;
 
+    /// Window geometry is stored in desktop points and converted to egui
+    /// points only at the boundaries that hand it to egui-winit, which applies
+    /// the live interface scale itself.
+    #[test]
+    fn geometry_converts_between_desktop_and_egui_points_by_the_interface_scale() {
+        let desktop = WindowRect { x: 100.0, y: 80.0, width: 1600.0, height: 900.0 };
+        let ui = to_egui(desktop, 1.25);
+        assert_eq!((ui.min.x, ui.min.y), (80.0, 64.0));
+        assert_eq!((ui.width(), ui.height()), (1280.0, 720.0));
+        assert_eq!(to_desktop(ui, 1.25), desktop);
+        // A bad zoom falls back to 1.0 instead of producing non-finite geometry.
+        assert_eq!(
+            to_desktop(ui, 0.0),
+            WindowRect { x: 80.0, y: 64.0, width: 1280.0, height: 720.0 }
+        );
+        assert_eq!(to_egui(desktop, f32::NAN), to_egui(desktop, 1.0));
+    }
+
     fn key_event(key: egui::Key, pressed: bool, repeat: bool) -> egui::Event {
         egui::Event::Key {
             key,
@@ -2214,7 +2476,7 @@ mod window_bar_tests {
             fresh.contains("arrives_inactive: false"),
             "a window the viewer opens still arrives active"
         );
-        let restored = source.find("fn restore(id: u64").unwrap();
+        let restored = source.find("fn restore(").unwrap();
         let restored = &source[restored..(restored + 700).min(source.len())];
         assert!(
             !restored.contains("arrives_inactive"),
@@ -2238,7 +2500,7 @@ mod window_bar_tests {
         // platform request: the wall stays in front because no viewport is
         // created active behind its back.
         let builder = source.find("fn window_builder(").unwrap();
-        let builder = &source[builder..(builder + 1200).min(source.len())];
+        let builder = &source[builder..(builder + 2400).min(source.len())];
         assert!(
             builder.contains("if window.arrives_inactive")
                 && builder.contains("builder.with_active(false)"),

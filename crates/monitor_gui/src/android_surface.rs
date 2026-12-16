@@ -972,6 +972,7 @@ fn run() -> anyhow::Result<()> {
         from_autostart: false,
         supervised: false,
         extra_lang_dir: Some(external.join("langs")),
+        window_size: None,
     };
 
     // The interface language, before anything can need it. The app initialises

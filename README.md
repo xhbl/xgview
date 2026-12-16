@@ -430,6 +430,18 @@ windows and is shown only there:
   remember which display each one was on. **Clear window positions** forgets
   that memory; windows still open will be remembered again shortly.
 
+Below these switches, on the desktop only, is **Remember windowed size and
+position**, off by default. While it is checked, the main window's normal
+windowed size and position are sampled as they change and written to the
+`main` row of the same `xgvconfig.windows.json`, each kind of memory preserving
+the other's. The hint under the checkbox shows the remembered size and place
+live. The next windowed start opens there, and leaving full screen comes back
+there; full screen, maximized and minimized states are not recorded because
+their rectangle is the screen's. On native Wayland, where a program cannot
+place its windows, only the size is remembered. Turning the switch off stops
+the sampling but leaves the saved record on disk, unused, for turning it on
+again; the window itself never moves when the switch changes.
+
 The two are independent: a single-window wall can still give each page a
 different grid, and additional windows can be opened with all pages sharing
 one grid - in that case a layout press applies to every page and every window.
@@ -684,7 +696,7 @@ as a portable monitoring screen:
 
 | Tab      | What it holds                                                                                                                                                                                                        |
 | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Display  | Interface **language**, grid (presets and four viewer-drawn **custom grids** with rows/columns or merged cells), **Separate layout for each page** and **Enable additional windows** on the desktop (each with a clear button shown while the switch is on), the four OSD corners and the items behind the combined ones, **Clean View** (hide the bars after an idle delay, in full screen and/or in a window, optionally taking the corner OSD with them), full screen at start-up, staying on top in full screen, the Android navigation bar |
+| Display  | Interface **language**, grid (presets and four viewer-drawn **custom grids** with rows/columns or merged cells), **Separate layout for each page** and **Enable additional windows** on the desktop (each with a clear button shown while the switch is on), the four OSD corners and the items behind the combined ones, **Clean View** (hide the bars after an idle delay, in full screen and/or in a window, optionally taking the corner OSD with them), **Full screen**, **Open in full screen at start-up**, **Keep the window on top in full screen**, and **Remember windowed size and position** (the hint under it shows the live remembered size and place while checked); Android shows only **Full screen** (whether the wall's own bars may hide), and the Android navigation bar |
 | Cameras  | The group strip, and the group on the wall: its camera list (add, edit, reorder, remove; a display aspect for each orientation, the stream each tile pulls and the RTSP transport per camera), its name, Set as Default and Remove. An edit or a removal acts on the row the list shows, not on the first entry the identifier finds; with more than one group, the removal's heading names the group the camera is leaving |
 | Streams  | Reconnect timings (first retry, first-frame retry, max delay, handshake timeout, backoff factor / jitter / spread, attempts) and the hardware-decoding preference                                                    |
 | Blackout | The blank schedule: on/off, the periods (weekday, start, end), and how long the wall stays back after input                                                                                                          |
@@ -985,6 +997,7 @@ xgview [OPTIONS]
   --config <PATH>      Use an explicit configuration file
   --fullscreen         Start in full screen (TV / kiosk deployment)
   --windowed           Start in a window even if the configuration asks for full screen
+  --size WxH           Open the main window at this size for this run only (desktop)
   --autostart          Marker used by the start-on-boot registration
   --install-autostart  Register XGView for start-on-boot and exit
   --remove-autostart   Remove the start-on-boot registration and exit
@@ -1003,8 +1016,24 @@ stream.
 
 `--workspace-doctor` is the matching check for a multi-display box: it lists the
 displays and their work areas, the saved window memory and where each saved
-window would be placed. When additional windows are off it still names the
-saved memory and says that it is kept but unused.
+window would be placed. The main window's remembered geometry is listed while
+**Remember windowed size and position** is on - the screen and rectangle it
+would take, or only its size where the platform places windows itself; with
+the switch off its saved record is named as kept but unused. When additional
+windows are off it still names their saved memory and says that it is kept but
+unused; with both off it still says that any saved positions are kept and
+unused.
+
+`--size WxH` (for example `--size 1600x900`) opens the main window at that size
+for this run; the window then behaves as usual. The size is in system logical
+points (scaled by the display's own scaling, not by the interface scale), so
+`--size 1600x900` is the same size on the desk at any interface scale. With
+**Remember windowed size and position** off nothing is written back. With it
+on, the actual startup geometry (including this size) is sampled into the
+remembered size, and a later manual resize or move overwrites it like any
+other. A malformed value is an error; a value outside 560×360–7680×4320 is
+clamped. On a full-screen start the size is used when full screen is first
+left.
 
 `--supervise` keeps the viewer up rather than watching it once; see
 [Keep it running](#keep-it-running).

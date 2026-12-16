@@ -533,9 +533,21 @@ impl XgViewApp {
         // started full screen came back at whatever size the compositor had.
         if owes_windowed_size(window, enabled, self.windowed_size_pending) {
             self.windowed_size_pending = false;
+            self.refresh_screens();
+            let geometry = self.windowed_start_geometry();
+            // The geometry is in desktop points; viewport commands are in egui
+            // points, which egui-winit multiplies by the live interface scale
+            // when it applies them.
+            let zoom = crate::zoom_or_one(ctx.zoom_factor());
+            if let Some([x, y]) = geometry.position {
+                ctx.send_viewport_cmd(egui::ViewportCommand::OuterPosition(egui::pos2(
+                    x / zoom,
+                    y / zoom,
+                )));
+            }
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                crate::WINDOWED_SIZE[0],
-                crate::WINDOWED_SIZE[1],
+                geometry.size[0] / zoom,
+                geometry.size[1] / zoom,
             )));
         }
         // Leaving full screen brings the bars back on an explicit action, not

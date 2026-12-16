@@ -28,9 +28,15 @@ use crate::error::Result;
 /// The file's name, beside the configuration it belongs with.
 pub const WINDOWS_FILE_NAME: &str = "xgvconfig.windows.json";
 
-/// The layout of this file. Bumped if a later release cannot read the old one;
+/// The layout of this file. Bumped when the meaning of the numbers changes;
 /// unknown fields are kept, so adding one does not need a bump.
-pub const WINDOWS_VERSION: u32 = 1;
+///
+/// Version 2 is the first written in desktop points. Version 1 held egui
+/// points - physical pixels divided by both the display scale and the
+/// interface scale - so a window saved at an interface scale other than 100%
+/// would come back at the wrong size once the reading side stopped dividing by
+/// it. [`WindowsFile::migrate_legacy_units`] carries those files over on load.
+pub const WINDOWS_VERSION: u32 = 2;
 
 /// The most windows the wall may open, mirrored from the interface.
 ///
@@ -39,7 +45,10 @@ pub const WINDOWS_VERSION: u32 = 1;
 /// cannot honour.
 pub const MAX_WINDOWS: usize = 4;
 
-/// A rectangle on the desktop, in points.
+/// A rectangle on the desktop, in desktop points: physical pixels divided by
+/// the display's scaling. This is the unit a window builder takes, and the unit
+/// a window's size and place mean on the desk - independent of the interface
+/// scale, which only changes how large the interface inside the window is.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WindowRect {
     pub x: f32,
@@ -108,6 +117,11 @@ pub const MIN_WINDOW: (f32, f32) = (420.0, 270.0);
 /// The size a window opens at when nothing is remembered.
 pub const DEFAULT_WINDOW: (f32, f32) = (960.0, 540.0);
 
+/// The main window's own floors and default, kept beside the secondary
+/// windows' so the placement rules and the settings panel read one source.
+pub const MAIN_MIN_WINDOW: (f32, f32) = crate::config::WINDOW_SIZE_MIN;
+pub const MAIN_DEFAULT_WINDOW: (f32, f32) = crate::config::WINDOW_SIZE_DEFAULT;
+
 /// One display, as the platform describes it.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Screen {
@@ -133,7 +147,9 @@ pub struct Screen {
 }
 
 impl Screen {
-    /// The work area in points, which is what a window builder takes.
+    /// The work area in desktop points: physical pixels divided by the
+    /// display's scaling. Placement and remembered window geometry are both in
+    /// this unit.
     pub fn work_in_points(&self) -> WindowRect {
         self.work.scaled(1.0 / self.points_per_physical())
     }
@@ -146,9 +162,9 @@ impl Screen {
         }
     }
 
-    /// How much of `rect` this screen shows.
+    /// How much of `rect` (in desktop points) this screen shows.
     pub fn overlap(&self, rect: WindowRect) -> f32 {
-        self.work.overlap(rect)
+        self.work_in_points().overlap(rect)
     }
 }
 
@@ -231,7 +247,7 @@ pub fn caps() -> Caps {
 /// Where a window goes, and whether it went there because it belongs there.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct Placement {
-    /// In desktop points: what `with_position` and `with_inner_size` take.
+    /// In desktop points: where the window goes and how large its inside is.
     pub rect: WindowRect,
     /// Which of the screens it landed on.
     pub screen: usize,
@@ -254,9 +270,10 @@ pub struct Placement {
 /// One window, as it was left.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct WindowState {
-    /// Where the window stood, in desktop points. Absent for a window that has
-    /// never been placed by the viewer - the platform decides, as it does for
-    /// the first one.
+    /// Where the window stood, in desktop points (physical pixels divided by
+    /// the display's scaling, independent of the interface scale). Absent for a
+    /// window that has never been placed by the viewer - the platform decides,
+    /// as it does for the first one.
     ///
     /// Not written while the window is full screen: the full-screen rectangle
     /// is the screen, and saving it would take the window's own size and place
@@ -274,8 +291,8 @@ pub struct WindowState {
     /// The display's own identifier, the one that survives a restart.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub monitor_edid: Option<String>,
-    /// The work area of that display when the window was left, in physical
-    /// pixels. Used when neither the identity nor the name can be matched:
+    /// The work area of that display when the window was left, in desktop
+    /// points. Used when neither the identity nor the name can be matched:
     /// the display with the same size and the nearest centre is taken to be
     /// the same one, which is what a machine whose displays were renumbered
     /// needs.
@@ -286,8 +303,8 @@ pub struct WindowState {
     ///
     /// This is what makes a window land in the same relative place after the
     /// display is set to another resolution, or the system's scaling is
-    /// changed: the absolute rectangle is in points and means something else
-    /// once a point is a different number of pixels.
+    /// changed: the absolute rectangle is in desktop points and means
+    /// something else once a point is a different number of pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fraction: Option<[f32; 4]>,
 }
@@ -319,10 +336,39 @@ pub struct WindowsFile {
     /// forward until the viewer clears the memory.
     #[serde(default)]
     pub page_windows: Vec<Vec<(usize, WindowState)>>,
+    /// The main window's remembered size and place. Kept beside the secondary
+    /// windows' memory in the same file, each writer preserving the other's
+    /// fields. Absent until the viewer asks to remember it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub main: Option<WindowState>,
 }
 
 fn default_version() -> u32 {
     WINDOWS_VERSION
+}
+
+/// Drops the parts of a remembered window that a hand-edited file cannot mean:
+/// a rectangle that is not a sane size, a display rectangle that is not one,
+/// and a fraction outside the screen it is a fraction of.
+fn normalize_state(state: &mut WindowState) {
+    if state.geometry.is_some_and(|geometry| !geometry.is_sane()) {
+        state.geometry = None;
+    }
+    if state.monitor_rect.is_some_and(|rect| {
+        !rect.iter().all(|value| value.is_finite()) || rect[2] < 1.0 || rect[3] < 1.0
+    }) {
+        state.monitor_rect = None;
+    }
+    // A fraction covers a screen, so every number is in `0..=1` and the size is
+    // not zero: anything else is a hand-edited file that would place a window
+    // nowhere, or inside out.
+    if state.fraction.is_some_and(|fraction| {
+        !fraction.iter().all(|value| value.is_finite() && (0.0..=1.0).contains(value))
+            || fraction[2] <= 0.0
+            || fraction[3] <= 0.0
+    }) {
+        state.fraction = None;
+    }
 }
 
 impl WindowsFile {
@@ -385,24 +431,13 @@ impl WindowsFile {
     pub fn normalize(&mut self) {
         self.windows.truncate(MAX_WINDOWS);
         for window in &mut self.windows {
-            if window.geometry.is_some_and(|geometry| !geometry.is_sane()) {
-                window.geometry = None;
-            }
-            if window.monitor_rect.is_some_and(|rect| {
-                !rect.iter().all(|value| value.is_finite()) || rect[2] < 1.0 || rect[3] < 1.0
-            }) {
-                window.monitor_rect = None;
-            }
-            // A fraction covers a screen, so every number is in `0..=1` and the
-            // size is not zero: anything else is a hand-edited file that would
-            // place a window nowhere, or inside out.
-            if window.fraction.is_some_and(|fraction| {
-                !fraction.iter().all(|value| value.is_finite() && (0.0..=1.0).contains(value))
-                    || fraction[2] <= 0.0
-                    || fraction[3] <= 0.0
-            }) {
-                window.fraction = None;
-            }
+            normalize_state(window);
+        }
+        if let Some(main) = &mut self.main {
+            normalize_state(main);
+            // The main window's full-screen state belongs to `start_fullscreen`,
+            // never to this record.
+            main.fullscreen = false;
         }
         for row in &mut self.group_pages {
             row.truncate(MAX_PAGES);
@@ -422,21 +457,7 @@ impl WindowsFile {
         for row in &mut self.page_windows {
             for (page, state) in row.iter_mut() {
                 *page = (*page).min(MAX_PAGES - 1);
-                if state.geometry.is_some_and(|geometry| !geometry.is_sane()) {
-                    state.geometry = None;
-                }
-                if state.monitor_rect.is_some_and(|rect| {
-                    !rect.iter().all(|value| value.is_finite()) || rect[2] < 1.0 || rect[3] < 1.0
-                }) {
-                    state.monitor_rect = None;
-                }
-                if state.fraction.is_some_and(|fraction| {
-                    !fraction.iter().all(|value| value.is_finite() && (0.0..=1.0).contains(value))
-                        || fraction[2] <= 0.0
-                        || fraction[3] <= 0.0
-                }) {
-                    state.fraction = None;
-                }
+                normalize_state(state);
             }
         }
         if self.page_windows.len() > MAX_PAGES {
@@ -452,6 +473,42 @@ impl WindowsFile {
         self.windows.is_empty()
             && self.group_pages.iter().all(Vec::is_empty)
             && self.page_windows.iter().all(Vec::is_empty)
+            && self.main.is_none()
+    }
+
+    /// Carries a version-1 file's window geometry into the unit version 2
+    /// uses: desktop points, independent of the interface scale.
+    ///
+    /// Version 1 held egui points, so the real desktop rectangle was
+    /// `geometry * ui_zoom`. The fraction and the display rectangle cannot be
+    /// carried over faithfully - the fraction was taken against the same mixed
+    /// units and the display rectangle was stored in physical pixels - so both
+    /// are dropped and the next placement starts from the converted geometry.
+    /// A file already at the current version is left alone.
+    pub fn migrate_legacy_units(&mut self, ui_zoom: f32) {
+        if self.version >= WINDOWS_VERSION {
+            return;
+        }
+        let zoom = if ui_zoom.is_finite() && ui_zoom > 0.0 { ui_zoom } else { 1.0 };
+        let migrate = |state: &mut WindowState| {
+            if let Some(geometry) = state.geometry {
+                state.geometry = Some(geometry.scaled(zoom));
+            }
+            state.fraction = None;
+            state.monitor_rect = None;
+        };
+        for state in &mut self.windows {
+            migrate(state);
+        }
+        for row in &mut self.page_windows {
+            for (_, state) in row {
+                migrate(state);
+            }
+        }
+        if let Some(main) = &mut self.main {
+            migrate(main);
+        }
+        self.version = WINDOWS_VERSION;
     }
 
     /// Where the window saved as `index` belongs, on the screens there are now.
@@ -589,12 +646,27 @@ pub fn screen_at(rect: WindowRect, screens: &[Screen]) -> Option<usize> {
 /// When none of the first two answers, what is placed is a fallback: the caller
 /// must not write it back over the file.
 pub fn place_window(state: &WindowState, screens: &[Screen]) -> Option<Placement> {
+    place_with(state, screens, MIN_WINDOW, DEFAULT_WINDOW)
+}
+
+/// Where the main window saved as `state` belongs now. The same rules as
+/// [`place_window`], with the main window's own floor and default size.
+pub fn place_main_window(state: &WindowState, screens: &[Screen]) -> Option<Placement> {
+    place_with(state, screens, MAIN_MIN_WINDOW, MAIN_DEFAULT_WINDOW)
+}
+
+fn place_with(
+    state: &WindowState,
+    screens: &[Screen],
+    min: (f32, f32),
+    default_size: (f32, f32),
+) -> Option<Placement> {
     // No screens at all is a platform that places windows itself.
     screens.first()?;
     let (index, matched) = pick_screen(state, screens);
     let screen = &screens[index];
-    let mut rect = landing(state, screen, matched);
-    rect = fit(rect, screen);
+    let mut rect = landing(state, screen, matched, default_size);
+    rect = fit(rect, screen, min);
     // A window that never named a display has nothing to miss: it came from a
     // file written before displays were remembered, or from a platform that
     // does not report them. Only a window whose own display is gone is a
@@ -634,7 +706,7 @@ fn pick_screen(state: &WindowState, screens: &[Screen]) -> (usize, bool) {
     if let Some(saved) = state.monitor_rect {
         let same_size: Vec<usize> = (0..screens.len())
             .filter(|index| {
-                let work = screens[*index].work;
+                let work = screens[*index].work_in_points();
                 (work.width - saved[2]).abs() <= 1.0 && (work.height - saved[3]).abs() <= 1.0
             })
             .collect();
@@ -664,7 +736,7 @@ fn nearest_by_rect(candidates: &[usize], screens: &[Screen], rect: Option<[f32; 
         .copied()
         .min_by(|left, right| {
             let distance = |index: usize| {
-                let (cx, cy) = screens[index].work.center();
+                let (cx, cy) = screens[index].work_in_points().center();
                 (cx - x).powi(2) + (cy - y).powi(2)
             };
             distance(*left).total_cmp(&distance(*right))
@@ -672,13 +744,18 @@ fn nearest_by_rect(candidates: &[usize], screens: &[Screen], rect: Option<[f32; 
 }
 
 /// The rectangle a window takes on `screen`, in points, before it is fitted.
-fn landing(state: &WindowState, screen: &Screen, matched: bool) -> WindowRect {
+fn landing(
+    state: &WindowState,
+    screen: &Screen,
+    matched: bool,
+    default_size: (f32, f32),
+) -> WindowRect {
     let work = screen.work_in_points();
     let default = WindowRect {
-        x: work.x + (work.width - DEFAULT_WINDOW.0) / 2.0,
-        y: work.y + (work.height - DEFAULT_WINDOW.1) / 2.0,
-        width: DEFAULT_WINDOW.0,
-        height: DEFAULT_WINDOW.1,
+        x: work.x + (work.width - default_size.0) / 2.0,
+        y: work.y + (work.height - default_size.1) / 2.0,
+        width: default_size.0,
+        height: default_size.1,
     };
     // A fraction is what survives a change of resolution or of the system's
     // scaling, so it is preferred whenever there is one.
@@ -708,9 +785,9 @@ fn landing(state: &WindowState, screen: &Screen, matched: bool) -> WindowRect {
 
 /// Squeezes a rectangle into a screen's work area: a window that is not on any
 /// screen is a window nobody can reach.
-fn fit(rect: WindowRect, screen: &Screen) -> WindowRect {
+fn fit(rect: WindowRect, screen: &Screen, min: (f32, f32)) -> WindowRect {
     let work = screen.work_in_points();
-    let rect = rect.with_size_clamped(MIN_WINDOW, (work.width, work.height));
+    let rect = rect.with_size_clamped(min, (work.width, work.height));
     let x = rect.x.clamp(work.x, work.x + (work.width - rect.width).max(0.0));
     let y = rect.y.clamp(work.y, work.y + (work.height - rect.height).max(0.0));
     WindowRect { x, y, ..rect }
@@ -753,7 +830,7 @@ pub fn place_new_window(
         .filter(|rect| screen.overlap(**rect) > 0.0)
         .count();
     Some(Placement {
-        rect: fit(cascade(&screen.work_in_points(), taken), screen),
+        rect: fit(cascade(&screen.work_in_points(), taken), screen, MIN_WINDOW),
         screen: index,
         scale: screen.points_per_physical(),
         degraded: false,
@@ -1145,4 +1222,133 @@ mod tests {
         let blind = place_new_window(&screens, None, &[]).unwrap();
         assert_eq!(blind.screen, 0);
     }
+
+    /// The main window's memory travels in the same file as the secondary
+    /// windows', is validated the same way, and counts as something to keep.
+    #[test]
+    fn the_main_window_memory_round_trips_and_is_normalised() {
+        let mut file = WindowsFile {
+            main: Some(WindowState {
+                geometry: Some(WindowRect { x: 120.0, y: 80.0, width: 1600.0, height: 900.0 }),
+                fullscreen: true,
+                monitor: Some("\\\\.\\DISPLAY1".into()),
+                fraction: Some([0.06, 0.08, 0.83, 0.88]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        assert!(!file.is_empty());
+        file.normalize();
+        assert!(!file.main.as_ref().unwrap().fullscreen, "full screen belongs to the switch");
+        let text = serde_json::to_string(&file).unwrap();
+        assert!(text.contains("\"main\""));
+        let back: WindowsFile = serde_json::from_str(&text).unwrap();
+        assert_eq!(back, file);
+
+        // A hand-edited file with a nonsense rectangle loses it.
+        let mut broken = WindowsFile {
+            main: Some(WindowState {
+                geometry: Some(WindowRect { x: 0.0, y: 0.0, width: 0.0, height: -1.0 }),
+                fraction: Some([1.5, 0.0, 0.5, 0.5]),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        broken.normalize();
+        let main = broken.main.as_ref().unwrap();
+        assert!(main.geometry.is_none());
+        assert!(main.fraction.is_none());
+    }
+
+    /// The main window's placement uses the main window's own default and
+    /// floor, not the secondary windows'.
+    #[test]
+    fn the_main_window_lands_at_the_main_windows_size() {
+        let screens = vec![Screen { primary: true, ..screen(0.0, 0.0, 1920.0, 1040.0, 1.0, "a") }];
+        let placed = place_main_window(&WindowState::default(), &screens).unwrap();
+        assert_eq!(placed.rect.width, 1280.0);
+        assert_eq!(placed.rect.height, 720.0);
+        assert_eq!((placed.rect.x, placed.rect.y), (320.0, 160.0));
+        assert!(!placed.degraded);
+
+        let tiny = vec![Screen { primary: true, ..screen(0.0, 0.0, 900.0, 600.0, 1.0, "tiny") }];
+        let fitted = place_main_window(&WindowState::default(), &tiny).unwrap();
+        assert_eq!(fitted.rect.width, 900.0, "squeezed into the work area");
+        assert!(fitted.rect.height >= MAIN_MIN_WINDOW.1);
+        assert_eq!(place_main_window(&WindowState::default(), &[]), None);
+    }
+
+    /// Version-1 files held egui points; reading them at the interface scale
+    /// they were saved with brings the desktop rectangle back, and a second
+    /// migration must not scale it again.
+    #[test]
+    fn a_legacy_file_is_migrated_from_egui_points_to_desktop_points() {
+        let mut file = WindowsFile {
+            version: 1,
+            windows: vec![WindowState {
+                geometry: Some(WindowRect { x: 100.0, y: 80.0, width: 1280.0, height: 720.0 }),
+                monitor_rect: Some([0.0, 0.0, 1920.0, 1080.0]),
+                fraction: Some([0.1, 0.1, 0.5, 0.5]),
+                ..Default::default()
+            }],
+            main: Some(WindowState {
+                geometry: Some(WindowRect { x: 20.0, y: 30.0, width: 800.0, height: 600.0 }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        file.set_page_window(
+            0,
+            2,
+            WindowState {
+                geometry: Some(WindowRect { x: 40.0, y: 50.0, width: 400.0, height: 300.0 }),
+                ..Default::default()
+            },
+        );
+        file.migrate_legacy_units(1.25);
+        assert_eq!(file.version, WINDOWS_VERSION);
+        let window = &file.windows[0];
+        let window_geometry = window.geometry.unwrap();
+        assert_eq!(window_geometry.width, 1600.0);
+        assert_eq!(window_geometry.height, 900.0);
+        assert_eq!((window_geometry.x, window_geometry.y), (125.0, 100.0));
+        assert!(window.fraction.is_none());
+        assert!(window.monitor_rect.is_none());
+        let main_geometry = file.main.as_ref().unwrap().geometry.unwrap();
+        assert_eq!((main_geometry.width, main_geometry.height), (1000.0, 750.0));
+        let page_geometry = file.page_window(0, 2).unwrap().geometry.unwrap();
+        assert_eq!((page_geometry.width, page_geometry.height), (500.0, 375.0));
+
+        file.migrate_legacy_units(1.25);
+        assert_eq!(file.windows[0].geometry.unwrap().width, 1600.0, "migrated once");
+    }
+
+    /// Screen matching and placement work in desktop points, not in the
+    /// physical pixels a scaled display reports.
+    #[test]
+    fn screen_matching_and_placement_use_desktop_points() {
+        let screens = vec![
+            Screen { primary: true, ..screen(0.0, 0.0, 3840.0, 2160.0, 2.0, "hi") },
+        ];
+        assert_eq!(
+            screen_at(WindowRect { x: 100.0, y: 100.0, width: 800.0, height: 600.0 }, &screens),
+            Some(0)
+        );
+        // 2500 is inside the 3840 physical pixels but outside the 1920 points
+        // the display actually offers.
+        assert_eq!(
+            screen_at(WindowRect { x: 2500.0, y: 100.0, width: 400.0, height: 300.0 }, &screens),
+            None
+        );
+        let state = WindowState {
+            monitor_edid: Some("hi".into()),
+            geometry: Some(WindowRect { x: 1500.0, y: 500.0, width: 800.0, height: 600.0 }),
+            ..Default::default()
+        };
+        let placed = place_window(&state, &screens).unwrap();
+        assert_eq!(placed.screen, 0);
+        assert!(placed.rect.x + placed.rect.width <= 1920.0 + 0.5);
+        assert!(placed.rect.y + placed.rect.height <= 1080.0 + 0.5);
+    }
+
 }

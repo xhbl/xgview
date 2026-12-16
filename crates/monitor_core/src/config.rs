@@ -18,6 +18,14 @@ pub const CONFIG_VERSION: u32 = 1;
 pub const UI_ZOOM_MIN: f32 = 0.5;
 pub const UI_ZOOM_MAX: f32 = 2.0;
 
+/// The main window's geometry: the fixed size it opens at when nothing is
+/// remembered, the smallest size the placement rules accept, and the largest a
+/// `--size` value may ask for. Shared by the placement rules, the window
+/// builder and the command line so the three cannot drift apart.
+pub const WINDOW_SIZE_DEFAULT: (f32, f32) = (1280.0, 720.0);
+pub const WINDOW_SIZE_MIN: (f32, f32) = (560.0, 360.0);
+pub const WINDOW_SIZE_MAX: (f32, f32) = (7680.0, 4320.0);
+
 /// Exponential backoff parameters used when a stream has to be reconnected.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -771,6 +779,12 @@ pub struct AppConfig {
     pub autostart: bool,
     /// Open the window in full screen (TV / kiosk deployment).
     pub start_fullscreen: bool,
+    /// Remember the main window's size and place while windowed as it was
+    /// last closed, in `xgvconfig.windows.json`, and come back there on the
+    /// next start. Off by default: the window opens at the fixed 1280x720 with
+    /// the window manager's placement, as before.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub remember_window_geometry: bool,
     /// Keep the window above the others while it is full screen, so nothing the
     /// machine puts up - a panel, a notification, another window - covers the
     /// wall. A preference the desktop may ignore, and one only the platforms
@@ -937,6 +951,7 @@ impl Default for AppConfig {
             active_group: 0,
             autostart: false,
             start_fullscreen: false,
+            remember_window_geometry: false,
             always_on_top_fullscreen: false,
             single_instance: true,
             reserve_navigation_bar: false,
@@ -3184,5 +3199,25 @@ mod tests {
         config.per_page_layouts = false;
         config.normalize();
         assert_eq!(config.group().page, 1);
+    }
+
+    /// The remember switch for the main window's geometry: absent keys mean
+    /// off, and the switch survives a write and a read while off stays out of
+    /// the file.
+    #[test]
+    fn remember_window_geometry_round_trips() {
+        let fresh = AppConfig::default();
+        assert!(!fresh.remember_window_geometry);
+        let json = fresh.to_json().unwrap();
+        assert!(!json.contains("\"remember_window_geometry\""), "the switch is not written while off");
+        let legacy = AppConfig::from_json(r#"{"version":1,"cameras":[]}"#).unwrap();
+        assert!(!legacy.remember_window_geometry);
+        let set = AppConfig::from_json(
+            r#"{"version":1,"cameras":[],"remember_window_geometry":true}"#,
+        )
+        .unwrap();
+        assert!(set.remember_window_geometry);
+        let back = AppConfig::from_json(&set.to_json().unwrap()).unwrap();
+        assert!(back.remember_window_geometry);
     }
 }
