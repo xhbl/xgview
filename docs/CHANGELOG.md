@@ -3,6 +3,18 @@
 What each release changed, newest first. Releases before 1.2.98 are in the git
 history.
 
+## 2.4.76
+
+Changes since 2.4.72.
+
+- **The main window's size and position can be remembered.** A new switch in Display settings, **Remember windowed size and position**, saves the wall's geometry while it is in an ordinary window and puts it back on the next start; full screen, maximized and minimized states are not recorded. Native Wayland remembers only the size. The switch is off by default and changes nothing until ticked; the hint under it shows the remembered size and position as they are saved.
+- **Start the wall at a fixed size** with `--size WxH` on the command line. It is a per-run override and is not written back by itself; with remembering on, the actual start geometry is sampled into the memory like any other, and later manual resizing replaces it.
+- **Window geometry is now measured in desktop points**, independent of the interface scale: physical pixels divided by the display's scaling only. `--size`, the default window size and remembered positions mean the same rectangle at every interface zoom, and multi-display placement matches the displays in the same unit. Existing `xgvconfig.windows.json` files are migrated on load; the fraction and display rectangle are re-derived on the next placement.
+- **Secondary windows no longer drift** when the interface zoom is not 100%: a remembered window is restored at the scale it was saved with, and a window moved between displays keeps its desktop position. Leaving full screen for the first time restores the same geometry the window would have started with.
+- **Linux native packages.** The release now ships a `.deb` for Debian and Ubuntu and a `.rpm` for Fedora and the RPM family, alongside the universal tarball; Fedora users can also install and upgrade through the COPR repository `newxhbl/xgview`. Both packages install the same self-contained bundle under `/usr/lib/xgview` or `/usr/lib64/xgview`, link `/usr/bin/xgview`, and register the desktop entry and icons.
+- **Android** shows only **Full screen** in Display settings; the desktop-only window controls and start-up/stay-on-top switches are no longer drawn there, since the activity owns the window.
+- **Language packs were audited**: six unreferenced keys were removed, and `scripts/check-i18n.sh` now fails when an English key is neither asked for by code nor referenced by another message.
+
 ## 2.4.72
 
 Changes since 2.4.56.
