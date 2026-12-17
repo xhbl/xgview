@@ -1,9 +1,10 @@
 //! Whether each Frigate camera is recording at this moment.
 //!
 //! A red square beside the live dot says the camera is being recorded. Frigate
-//! writes its recordings in segments of about ten seconds, and a segment only
-//! appears once the recorder has finished it, so the square is a short-lag
-//! answer to "is it recording *now*" rather than the exact instant. A camera
+//! writes its recordings in segments whose length depends on its configuration
+//! (commonly ten to thirty seconds), and a segment only appears once the
+//! recorder has finished it, so the square is a short-lag answer to "is it
+//! recording *now*" rather than the exact instant. A camera
 //! with no Frigate origin has no answer at all and draws no square; one whose
 //! query failed keeps its last answer, or shows the grey square if it never
 //! had one.
@@ -25,17 +26,18 @@ use crate::dialogs::BackgroundEvent;
 
 /// How far back the segment list is read, in seconds.
 ///
-/// A little wider than the active window below so that a segment whose start
-/// is just outside the window is still returned and can be judged by its end.
-pub(super) const LOOKBACK: i64 = 25;
+/// Wider than the active window below so that a segment that started earlier
+/// is still returned and can be judged by its end.
+pub(super) const LOOKBACK: i64 = 60;
 
 /// A segment ending within this many seconds of now counts as recording.
 ///
-/// The recorder writes about every ten seconds and a segment is visible only
-/// once written, so a live camera's newest segment ends a few seconds ago.
-/// Fifteen seconds covers that lag without holding the red square for long
-/// after a motion-only camera stops.
-pub(super) const ACTIVE: i64 = 15;
+/// The recorder writes in segments whose length is configurable (ten to thirty
+/// seconds in common setups) and a segment is visible only once written, so a
+/// live camera's newest segment can already be tens of seconds old. Forty-five
+/// seconds covers a twenty-second segment and its write delay without holding
+/// the red square for long after a motion-only camera stops.
+pub(super) const ACTIVE: i64 = 45;
 
 /// Whether the segment list says the camera is recording at `now`.
 ///
@@ -112,7 +114,8 @@ mod tests {
     fn a_recent_segment_means_recording() {
         let now = 1000;
         assert!(is_recording(&[segment(985, 996)], now), "ended 4s ago");
-        assert!(is_recording(&[segment(970, 985)], now), "ended 15s ago, edge");
+        assert!(is_recording(&[segment(930, 980)], now), "ended 20s ago, 20s segment");
+        assert!(is_recording(&[segment(940, 955)], now), "ended 45s ago, edge");
         assert!(is_recording(&[segment(960, 999)], now), "still being written");
     }
 
@@ -120,7 +123,7 @@ mod tests {
     fn an_old_or_empty_list_is_not_recording() {
         let now = 1000;
         assert!(!is_recording(&[], now), "nothing recorded in the window");
-        assert!(!is_recording(&[segment(950, 984)], now), "ended 16s ago");
+        assert!(!is_recording(&[segment(910, 954)], now), "ended 46s ago");
         assert!(!is_recording(&[segment(900, 910)], now), "a finished recording");
     }
 
