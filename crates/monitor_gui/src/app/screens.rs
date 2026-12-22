@@ -158,6 +158,9 @@ pub(super) struct WallWindow {
     /// against `geometry` (the frame) and turned into a local point with this
     /// one, so a cross-window drop lands on the right cell.
     pub(super) inner: Option<egui::Rect>,
+    /// Whether this window was minimized when it was last drawn. The streams are
+    /// paused only while every window is; see `crate::minimized`.
+    pub(super) minimized: bool,
     /// The ppp `inner` was measured in. A global pointer is in the scale of
     /// the display it is over, which can differ from a window's own ppp on a
     /// mixed-DPI wall; converting by the wrong one slides a dragged thumbnail
@@ -515,6 +518,7 @@ impl WallWindow {
             idle_since: Instant::now(),
             geometry: None,
             inner: None,
+            minimized: false,
             ppp: 1.0,
             focus_pending: false,
             saved: None,
@@ -1562,6 +1566,7 @@ impl XgViewApp {
                 // another surface. Unlike the placement memory below, a hit
                 // test wants the rectangle even when the window is full screen.
                 window.inner = child.input(|input| input.viewport().inner_rect);
+                window.minimized = child.input(|input| crate::minimized::is_minimized(input.viewport()));
                 window.ppp = child.pixels_per_point();
                 // The blank is one state shared by every viewport, but
                 // `begin_frame` reads only the wall's context. A tap or a key

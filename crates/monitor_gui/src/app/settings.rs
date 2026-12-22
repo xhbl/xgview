@@ -421,6 +421,21 @@ impl XgViewApp {
                 }
             }
 
+            // Greyed out where a minimized window is not reported, for the reason
+            // the on-top switch above is.
+            let pause_supported = crate::minimized::supported();
+            let mut pause = self.config.pause_when_minimized;
+            ui.add_enabled_ui(pause_supported, |ui| {
+                let check = self.nav.tracked(ui.checkbox(&mut pause, monitor_i18n::tr("settings-pause-minimized")));
+                self.name(&check, "settings-pause-minimized");
+                if check.changed() {
+                    self.config.pause_when_minimized = pause;
+                    dirty = true;
+                }
+            });
+            let note = if pause_supported { "settings-pause-minimized-hint" } else { "settings-pause-minimized-unsupported" };
+            ui.label(RichText::new(monitor_i18n::tr(note)).small().color(theme::TEXT_DIM));
+
             // Linux on a Wayland desktop: let the viewer choose XWayland,
             // because only an X11 client can be given a position there. The
             // switch shows only where it means something, and a change is for

@@ -749,7 +749,7 @@ as a portable monitoring screen:
 
 | Tab      | What it holds                                                                                                                                                                                                        |
 | -------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Display  | Interface **language**, grid (presets and four viewer-drawn **custom grids** with rows/columns or merged cells), **Separate layout for each page** and **Enable additional windows** on the desktop (each with a clear button shown while the switch is on), the four OSD corners and the items behind the combined ones, **Clean View** (hide the bars after an idle delay, in full screen and/or in a window, optionally taking the corner OSD with them), **Full screen**, **Open in full screen at start-up**, **Keep the window on top in full screen**, **Remember windowed size and position** (the hint under it shows the live remembered size and place while checked) and, on Linux Wayland desktops, **Use XWayland under Wayland** (runs the next start as an X11 client through XWayland so window positions are remembered, with its trade-offs and restart hint shown below it); Android shows only **Full screen** (whether the wall's own bars may hide), and the Android navigation bar |
+| Display  | Interface **language**, grid (presets and four viewer-drawn **custom grids** with rows/columns or merged cells), **Separate layout for each page** and **Enable additional windows** on the desktop (each with a clear button shown while the switch is on), the four OSD corners and the items behind the combined ones, **Clean View** (hide the bars after an idle delay, in full screen and/or in a window, optionally taking the corner OSD with them), **Full screen**, **Open in full screen at start-up**, **Keep the window on top in full screen**, **Pause the streams while minimized**, **Remember windowed size and position** (the hint under it shows the live remembered size and place while checked) and, on Linux Wayland desktops, **Use XWayland under Wayland** (runs the next start as an X11 client through XWayland so window positions are remembered, with its trade-offs and restart hint shown below it); Android shows only **Full screen** (whether the wall's own bars may hide), and the Android navigation bar |
 | Cameras  | The group strip, and the group on the wall: its camera list (add, edit, reorder, remove; a display aspect for each orientation, the stream each tile pulls and the RTSP transport per camera), its name, Set as Default and Remove. An edit or a removal acts on the row the list shows, not on the first entry the identifier finds; with more than one group, the removal's heading names the group the camera is leaving |
 | Streams  | Reconnect timings (first retry, first-frame retry, max delay, handshake timeout, backoff factor / jitter / spread, attempts) and the hardware-decoding preference                                                    |
 | Blackout | The blank schedule: on/off, the periods (weekday, start, end), and how long the wall stays back after input                                                                                                          |
@@ -927,6 +927,17 @@ be honoured the switch is greyed out rather than offered and ignored. It is also
 set aside by itself while a link opens a page in the browser in front of the
 wall; the viewer's own file window is drawn inside the wall and needs no such
 handover.
+
+### Pause while minimized
+
+A minimized viewer keeps its streams by default. With **Pause the streams while
+minimized** on the **Display** tab, the cameras are disconnected and their
+decoders dropped once every window has been minimized for ten seconds, and
+connected again when one of them is restored. It does not happen while you are
+listening to a magnified camera or talking to one, and a recording that is
+playing or being downloaded carries on. It is offered where the platform reports
+a minimized window: Windows, macOS and X11. A Wayland session and Android do not,
+so there the switch is greyed out.
 
 ### One instance per configuration
 

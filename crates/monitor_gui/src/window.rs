@@ -73,7 +73,7 @@ fn detect() -> bool {
 /// rather than looking for an X server is what keeps this answer matching what
 /// will actually happen.
 #[cfg(all(unix, not(any(target_os = "macos", target_os = "android"))))]
-fn wayland_session() -> bool {
+pub(crate) fn wayland_session() -> bool {
     ["WAYLAND_DISPLAY", "WAYLAND_SOCKET"]
         .iter()
         .any(|name| std::env::var(name).is_ok_and(|value| !value.is_empty()))

@@ -793,6 +793,11 @@ pub struct AppConfig {
     /// default. See `monitor_gui::xwayland`.
     #[serde(default, skip_serializing_if = "is_false")]
     pub use_xwayland: bool,
+    /// Disconnect the cameras while every window is minimized, and connect them
+    /// again when one is restored. Off by default: a minimized viewer keeps its
+    /// streams, as before. See `monitor_gui::minimized`.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub pause_when_minimized: bool,
     /// Keep the window above the others while it is full screen, so nothing the
     /// machine puts up - a panel, a notification, another window - covers the
     /// wall. A preference the desktop may ignore, and one only the platforms
@@ -961,6 +966,7 @@ impl Default for AppConfig {
             start_fullscreen: false,
             remember_window_geometry: false,
             use_xwayland: false,
+            pause_when_minimized: false,
             always_on_top_fullscreen: false,
             single_instance: true,
             reserve_navigation_bar: false,
@@ -3244,5 +3250,21 @@ mod tests {
         assert!(set.use_xwayland);
         let back = AppConfig::from_json(&set.to_json().unwrap()).unwrap();
         assert!(back.use_xwayland);
+    }
+
+    /// The pause while minimized: off by default and left out of the file while
+    /// off, read back when the viewer turned it on, absent from older files.
+    #[test]
+    fn pause_when_minimized_round_trips() {
+        let fresh = AppConfig::default();
+        assert!(!fresh.pause_when_minimized);
+        let json = fresh.to_json().unwrap();
+        assert!(!json.contains("\"pause_when_minimized\""), "the switch is not written while off");
+        let legacy = AppConfig::from_json(r#"{"version":1,"cameras":[]}"#).unwrap();
+        assert!(!legacy.pause_when_minimized);
+        let set = AppConfig::from_json(r#"{"version":1,"cameras":[],"pause_when_minimized":true}"#).unwrap();
+        assert!(set.pause_when_minimized);
+        let back = AppConfig::from_json(&set.to_json().unwrap()).unwrap();
+        assert!(back.pause_when_minimized);
     }
 }
