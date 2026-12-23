@@ -13,6 +13,18 @@ fn sound_is_wanted(zoomed: bool, sound_on: bool, call_mutes: bool) -> bool {
     zoomed && sound_on && !call_mutes
 }
 
+/// Whether somebody is listening to a magnified camera or talking to one, so
+/// the pause while minimized has to leave the streams up.
+fn listening(
+    talking: bool,
+    zoomed: bool,
+    sound_on: bool,
+    call_mutes: bool,
+    magnified_has_audio: bool,
+) -> bool {
+    talking || (sound_is_wanted(zoomed, sound_on, call_mutes) && magnified_has_audio)
+}
+
 impl XgViewApp {
     /// Opens or lets go of the output device to match what can be heard.
     ///
@@ -525,9 +537,13 @@ impl XgViewApp {
     /// the screen. A magnified camera that has said it carries no sound is not
     /// being listened to, whatever the sound switch says.
     pub(super) fn someone_is_listening(&self) -> bool {
-        self.talking
-            || (sound_is_wanted(self.any_zoomed(), self.sound_on, self.call_mutes_speaker())
-                && self.magnified_has_audio())
+        listening(
+            self.talking,
+            self.any_zoomed(),
+            self.sound_on,
+            self.call_mutes_speaker(),
+            self.magnified_has_audio(),
+        )
     }
 
     /// Whether the magnified camera offers a talk-back media.
@@ -557,7 +573,7 @@ impl XgViewApp {
 
 #[cfg(test)]
 mod tests {
-    use super::sound_is_wanted;
+    use super::{listening, sound_is_wanted};
 
     /// A device is only worth opening where a listener could hear it. Playback
     /// is not a separate case: it happens in the magnified viewport.
@@ -567,5 +583,15 @@ mod tests {
         assert!(!sound_is_wanted(true, false, false), "the sound switch is off");
         assert!(!sound_is_wanted(true, true, true), "a call mutes the speaker");
         assert!(sound_is_wanted(true, true, false), "a magnified picture can play");
+    }
+
+    #[test]
+    fn a_listener_or_a_call_keeps_the_streams_up() {
+        assert!(listening(true, false, false, false, false), "talking keeps the stream");
+        assert!(listening(false, true, true, false, true), "listening to a magnified camera");
+        assert!(!listening(false, true, true, false, false), "no audio track to listen to");
+        assert!(!listening(false, true, false, false, true), "the sound switch is off");
+        assert!(!listening(false, true, true, true, true), "a call mutes the speaker");
+        assert!(!listening(false, false, true, false, true), "the grid routes no audio");
     }
 }

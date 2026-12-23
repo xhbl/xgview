@@ -928,6 +928,19 @@ set aside by itself while a link opens a page in the browser in front of the
 wall; the viewer's own file window is drawn inside the wall and needs no such
 handover.
 
+### Pause while minimized
+
+Once every window has been minimized for ten seconds, the cameras are
+disconnected and their decoders released, and they are connected again when one
+of the windows is restored. The grace avoids a reconnect when you only hide the
+wall for a moment. It does not pause while you are listening to a magnified
+camera or talking to one, and a recording that is playing or being downloaded
+carries on. This applies where the platform reports a minimized window: Windows,
+macOS and X11, including an XWayland session under Wayland. A native Wayland
+session and Android do not report it, so the pause stays off there. There is no
+setting for it: ten seconds out of sight is already a clear enough signal, and
+restoring a window reconnects in about a second.
+
 ### One instance per configuration
 
 A second launch of the same configuration does not open a second wall: it finds

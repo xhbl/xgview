@@ -59,6 +59,13 @@ pub fn is_minimized(viewport: &egui::ViewportInfo) -> bool {
     }
 }
 
+/// Whether the whole wall is out of sight: the main window and every
+/// additional window. They share the channels, so one left up would freeze
+/// with the paused wall.
+pub fn all_minimized(main: bool, secondary: impl IntoIterator<Item = bool>) -> bool {
+    main && secondary.into_iter().all(|minimized| minimized)
+}
+
 /// What one frame did to the pause.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Change {
@@ -151,5 +158,14 @@ mod tests {
         // A backend that says nothing must not park the wall.
         #[cfg(not(target_os = "macos"))]
         assert!(!is_minimized(&egui::ViewportInfo::default()));
+    }
+
+    #[test]
+    fn the_wall_is_out_of_sight_only_when_every_window_is() {
+        assert!(all_minimized(true, []));
+        assert!(!all_minimized(false, []));
+        assert!(all_minimized(true, [true, true]));
+        assert!(!all_minimized(true, [true, false]), "one window up keeps the streams");
+        assert!(!all_minimized(false, [true, true]), "the main window is up");
     }
 }

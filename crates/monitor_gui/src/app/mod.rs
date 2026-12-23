@@ -342,16 +342,24 @@ impl Default for ChannelUi {
 
 impl ChannelUi {
     /// Forgets the session that was just let go of, so that the tile does not
-    /// call an old picture live. What the camera is known to carry stays: it is
-    /// the same camera when it comes back.
+    /// call an old picture live or show the old codec and resolution while it
+    /// says "Connecting" again. What the camera is known to carry stays: its
+    /// audio capability and its recording mark belong to the camera, not to
+    /// the session that ended.
     fn park(&mut self) {
         if self.state != ConnectionState::Idle {
             self.state = ConnectionState::Suspended;
         }
         self.detail = None;
         self.switching_from = None;
+        self.codec = None;
+        self.hardware = false;
+        self.width = None;
+        self.height = None;
+        self.main_size = None;
         self.fps = 0.0;
         self.bitrate_kbps = 0.0;
+        self.total_frames = 0;
     }
 
     fn apply(&mut self, event: StreamEvent) {
@@ -3423,10 +3431,12 @@ impl XgViewApp {
     /// that is still up would freeze with the wall. A viewer who is listening or
     /// talking has not left, so neither is cut off.
     fn update_minimized_pause(&mut self, ctx: &egui::Context) -> bool {
-        use crate::minimized::{is_minimized, supported, Change, GRACE_SECS};
+        use crate::minimized::{all_minimized, is_minimized, supported, Change, GRACE_SECS};
         let wanted = supported()
-            && ctx.input(|input| is_minimized(input.viewport()))
-            && self.windows.iter().all(|window| window.minimized)
+            && all_minimized(
+                ctx.input(|input| is_minimized(input.viewport())),
+                self.windows.iter().map(|window| window.minimized),
+            )
             && !self.someone_is_listening();
         let change = self.minimized.update(wanted, self.time, GRACE_SECS);
         let paused = self.minimized.is_paused();
@@ -6260,6 +6270,43 @@ fn bands_around(outer: Rect, inner: Rect) -> Vec<Rect> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn parking_forgets_the_session_but_keeps_the_camera() {
+        let mut channel = ChannelUi {
+            state: ConnectionState::Streaming,
+            detail: Some(Diagnostic::NothingThere),
+            stream: Some(StreamKind::Main),
+            codec: Some("h264".into()),
+            hardware: true,
+            audio: true,
+            audio_known: true,
+            width: Some(1280),
+            height: Some(720),
+            main_size: Some((1920, 1080)),
+            fps: 25.0,
+            bitrate_kbps: 2000.0,
+            total_frames: 1234,
+            recording: Some(true),
+            switching_from: Some(StreamKind::Sub),
+            ..Default::default()
+        };
+        channel.park();
+        assert_eq!(channel.state, ConnectionState::Suspended);
+        assert!(channel.detail.is_none());
+        assert!(channel.switching_from.is_none());
+        assert!(channel.codec.is_none());
+        assert!(!channel.hardware);
+        assert!(channel.width.is_none());
+        assert!(channel.height.is_none());
+        assert!(channel.main_size.is_none());
+        assert_eq!(channel.fps, 0.0);
+        assert_eq!(channel.bitrate_kbps, 0.0);
+        assert_eq!(channel.total_frames, 0);
+        // Camera facts outlive the session.
+        assert!(channel.audio && channel.audio_known);
+        assert_eq!(channel.recording, Some(true));
+    }
+
     #[test]
     fn network_traffic_rates_come_from_byte_differences() {
         let start = Instant::now();
