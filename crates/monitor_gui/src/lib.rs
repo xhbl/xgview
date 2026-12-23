@@ -9,6 +9,7 @@
 //! * [`icons`]   – the shapes the controls carry.
 //! * [`instance`] – one window per configuration.
 //! * [`keyboard`] – the soft keyboard on Android (Android only).
+//! * [`minimized`] – parks the streams while every window is minimized.
 //! * [`nav`]     – explicit directional navigation for a remote control.
 //! * [`theme`]   – colour palette and typography.
 //! * [`tilebar`] – the floating bar of the magnified viewport.
@@ -49,6 +50,7 @@ pub mod media_evdev;
 #[cfg(any(windows, target_os = "macos"))]
 pub mod media_souvlaki;
 pub mod mic;
+pub mod minimized;
 pub mod nav;
 pub mod theme;
 pub mod tilebar;

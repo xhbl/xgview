@@ -521,6 +521,15 @@ impl XgViewApp {
         })
     }
 
+    /// Whether somebody may be listening or talking right now, whatever is on
+    /// the screen. A magnified camera that has said it carries no sound is not
+    /// being listened to, whatever the sound switch says.
+    pub(super) fn someone_is_listening(&self) -> bool {
+        self.talking
+            || (sound_is_wanted(self.any_zoomed(), self.sound_on, self.call_mutes_speaker())
+                && self.magnified_has_audio())
+    }
+
     /// Whether the magnified camera offers a talk-back media.
     ///
     /// The answer comes from a probe of the camera, not from the picture's

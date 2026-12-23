@@ -341,6 +341,19 @@ impl Default for ChannelUi {
 }
 
 impl ChannelUi {
+    /// Forgets the session that was just let go of, so that the tile does not
+    /// call an old picture live. What the camera is known to carry stays: it is
+    /// the same camera when it comes back.
+    fn park(&mut self) {
+        if self.state != ConnectionState::Idle {
+            self.state = ConnectionState::Suspended;
+        }
+        self.detail = None;
+        self.switching_from = None;
+        self.fps = 0.0;
+        self.bitrate_kbps = 0.0;
+    }
+
     fn apply(&mut self, event: StreamEvent) {
         match event {
             StreamEvent::State { state, detail, .. } => {
@@ -1546,6 +1559,8 @@ pub struct XgViewApp {
     /// Whether the wall was blank on the last frame, so that going into and out
     /// of it is acted on once rather than on every frame of it.
     blackout_on: bool,
+    /// The pause while every window is minimized.
+    minimized: crate::minimized::MinimizePause,
     /// Whether this run is still behind the start-up PIN. The wall, the bars
     /// and the secondary windows are not drawn until the PIN checks out; only
     /// the verification keypad is. It is set once in `new` from the settings
@@ -2604,6 +2619,7 @@ impl XgViewApp {
             discovery,
             blackout: crate::blackout::BlackoutState::new(),
             blackout_on: false,
+            minimized: crate::minimized::MinimizePause::default(),
             startup_locked: false,
             startup_maximize,
             startup_maximize_sent: false,
@@ -3361,6 +3377,9 @@ impl XgViewApp {
         if self.startup_locked {
             return;
         }
+        // Asked on every frame, blank or not: a wall minimized under a blank has
+        // to stay parked when the blank ends.
+        let paused = self.update_minimized_pause(ctx);
         let mut on = self.blackout.evaluate(&self.config.blackout, self.time);
         if on && self.blackout.notice_input(ctx, self.time) {
             // Input asks for the wall back, and how long it stays back is the
@@ -3372,7 +3391,7 @@ impl XgViewApp {
         // rather than done to the channels, so they are parked the way a page
         // turn parks them, and the same diff brings back what the grid is
         // showing once the blank ends.
-        if self.scheduler.set_suspended(on) {
+        if self.scheduler.set_suspended(on || paused) {
             self.needs_sync = true;
         }
         if self.blackout_on != on {
@@ -3395,6 +3414,48 @@ impl XgViewApp {
             // seen, and the pointer should not be there to aim with either.
             ctx.input_mut(|input| input.events.clear());
             ctx.set_cursor_icon(egui::CursorIcon::None);
+        }
+    }
+
+    /// Whether the streams are paused because nobody can see the wall.
+    ///
+    /// Every window has to be minimized: they show the same channels, and one
+    /// that is still up would freeze with the wall. A viewer who is listening or
+    /// talking has not left, so neither is cut off.
+    fn update_minimized_pause(&mut self, ctx: &egui::Context) -> bool {
+        use crate::minimized::{is_minimized, supported, Change, GRACE_SECS};
+        let wanted = supported()
+            && ctx.input(|input| is_minimized(input.viewport()))
+            && self.windows.iter().all(|window| window.minimized)
+            && !self.someone_is_listening();
+        let change = self.minimized.update(wanted, self.time, GRACE_SECS);
+        let paused = self.minimized.is_paused();
+        if change != Change::None {
+            tracing::info!(target: "xgview::gui", paused, "the pause while minimized changed");
+        }
+        // On every paused frame and on the one that ends it, not only on the
+        // first: suspending is asynchronous, and a frame or a state still on its
+        // way from the old session would put the picture back.
+        if paused || change == Change::Resumed {
+            self.drop_camera_pictures();
+        }
+        paused
+    }
+
+    /// Lets go of every camera's last picture and of what its tile says about
+    /// it. The recording's channel lies past the cameras and is left alone.
+    fn drop_camera_pictures(&mut self) {
+        let cameras = self.scheduler.channel_count();
+        for (index, channel) in &mut self.channels {
+            if *index < cameras {
+                channel.park();
+            }
+        }
+        for index in 0..cameras {
+            self.manager.frames().clear_picture(index);
+            if self.textures.remove(&index).is_some() {
+                self.video.release(index);
+            }
         }
     }
 
@@ -5219,7 +5280,16 @@ impl XgViewApp {
         // The wall keeps its timer. The same change measured nothing the eye
         // could see on ten small tiles, and cost a third of a core: a tile hides
         // an uneven step that a magnified picture shows.
-        if self.paints_one_picture() {
+        if self.minimized.is_paused() && self.playback.is_none() {
+            // Nothing is streaming and nobody can see the wall, so nothing is
+            // worth animating. A window restored a moment ago was read after the
+            // pause was settled for this frame: the next one has to come now.
+            if self.windows.iter().any(|window| !window.minimized) {
+                ctx.request_repaint();
+            } else {
+                ctx.request_repaint_after(Duration::from_millis(500));
+            }
+        } else if self.paints_one_picture() {
             ctx.request_repaint();
         } else {
             let animation = self.needs_animation();
