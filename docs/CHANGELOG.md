@@ -3,6 +3,13 @@
 What each release changed, newest first. Releases before 1.2.98 are in the git
 history.
 
+## 2.4.85
+
+Changes since 2.4.81.
+
+- **The streams pause once every window has been minimized for ten seconds.** Cameras are disconnected and their decoders released after the grace period, and connected again when any window is restored. The pause does not engage while you are listening to a magnified camera or talking to one, and a recording that is playing or being downloaded carries on. It applies where the platform reports a minimized window - Windows, macOS and X11, including an XWayland session under Wayland - while a native Wayland session and Android do not report it, so it stays off there. There is no setting: restoring a window reconnects in about a second. Adapted from PR #14.
+- **Fixed:** the recording indicator no longer flickers grey and red with twenty-second recording segments. The lookback and active windows were widened to suit segments from ten to thirty seconds.
+
 ## 2.4.81
 
 Changes since 2.4.72.

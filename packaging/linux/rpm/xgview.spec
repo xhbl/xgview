@@ -16,7 +16,7 @@
 %global __os_install_post %{nil}
 
 Name:           xgview
-Version:        2.4.81
+Version:        2.4.85
 Release:        1%{?dist}
 Summary:        A grid viewer for surveillance cameras
 License:        MIT
@@ -105,6 +105,8 @@ cp -a icons/hicolor/. %{buildroot}%{_datadir}/icons/hicolor/
 %{_datadir}/icons/hicolor/*/apps/xgview.png
 
 %changelog
+* Wed Dec 23 2026 XHBL <newxhbl@hotmail.com> - 2.4.85-1
+- Pause the streams once every window has been minimized for ten seconds on platforms that report minimization, and tolerate twenty-second recording segments in the recording mark.
 * Wed Dec 16 2026 XHBL <newxhbl@hotmail.com> - 2.4.81-1
 - Version bump for the next release.
 * Tue Dec 15 2026 XHBL <newxhbl@hotmail.com> - 2.4.80-1
